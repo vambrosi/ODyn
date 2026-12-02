@@ -160,37 +160,63 @@ def frame_means(
     path: str | Path,
     channel: str,
     column: str,
-    windows: list[tuple[int, float, int, int]],
+    bursts: list[tuple[int, int, float, int, int]],
 ) -> list[np.ndarray]:
     """
     The mean of a column of `channel` (one of its `column_names`) during each
-    frame of each window, as float32. A window `(start_sample, period_s,
-    first, stop)` is a burst whose frame 0 begins at `start_sample` and the
-    next ones every `period_s`, of which frames `first` to `stop - 1` are
-    wanted. Frames the recording ends before are NaN.
+    frame of each burst, as float32. A burst `(start_sample, frame_count,
+    period_s, first, stop)` is one of the frame clock (a `SyncBlock`), of
+    which frames `first` to `stop - 1` are wanted. A frame lasts from its
+    rising edge to the next, the last one as long as the average: the
+    median period is in whole samples, so frames placed by it drift (by a
+    third of a frame over 400 frames at 5 kHz). Frames the recording ends
+    before are NaN.
 
-    Only the samples of the frames wanted are read, never a whole session.
+    Only the samples of the bursts are read, never a whole session.
     """
     with h5py.File(path, "r") as f:
         rate = float(f.attrs["rate_hz"])
+        clock = f[FRAME_CHANNEL]
         dataset = f[channel]
         index = list(_plain(dataset.attrs["column_names"])).index(column)
         recorded = dataset.shape[0]
         means = []
 
-        for start, period, first, stop in windows:
-            frames = np.arange(first, stop + 1)
-            edges = start + np.round(frames * period * rate).astype(np.int64)
-            end = int(min(edges[-1], recorded))
-            values = np.asarray(dataset[int(edges[0]) : end, index], np.float64)
+        for start, count, period, first, stop in bursts:
+            mean = np.full(stop - first, np.nan, np.float32)
 
-            # Cumulative sums, so each frame takes exactly its own samples
-            sums = np.concatenate([[0.0], np.cumsum(values)])
-            mean = np.full(len(frames) - 1, np.nan, np.float32)
-            whole = edges[1:] <= end
-            low = edges[:-1][whole] - edges[0]
-            high = edges[1:][whole] - edges[0]
-            mean[whole] = (sums[high] - sums[low]) / (high - low)
+            # From the sample before the burst (its first edge is the first
+            # high sample) to a little past its end, as if low before that,
+            # so a burst at the very start of the file has its first edge
+            low = max(start - 1, 0)
+            reach = min(start + int(np.ceil((count + 2) * period * rate)), recorded)
+            signal = np.asarray(clock[low:reach])
+            signal = signal if signal.ndim == 1 else signal[:, 0]
+            edges = rising_edges(np.append(0.0, signal)) - 1 + low
+            edges = edges[edges >= start][:count]
+
+            if not edges.size:
+                means.append(mean)
+                continue
+
+            if edges.size > 1:
+                interval = (edges[-1] - edges[0]) / (edges.size - 1)
+            else:
+                interval = period * rate
+
+            bounds = np.append(edges, edges[-1] + int(round(interval)))
+            frames = np.arange(first, min(stop, edges.size))
+            frames = frames[bounds[frames + 1] <= recorded]
+
+            if frames.size:
+                begin, end = int(bounds[frames[0]]), int(bounds[frames[-1] + 1])
+                values = np.asarray(dataset[begin:end, index], np.float64)
+
+                # Cumulative sums, so each frame takes exactly its own samples
+                sums = np.concatenate([[0.0], np.cumsum(values)])
+                lows, highs = bounds[frames] - begin, bounds[frames + 1] - begin
+                mean[frames - first] = (sums[highs] - sums[lows]) / (highs - lows)
+
             means.append(mean)
 
     return means

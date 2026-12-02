@@ -3863,9 +3863,10 @@ class Group(CallRecorder):
         for stream_id, bursts in blocks.groupby("stream_id"):
             stream = self.streams.loc[int(stream_id)]
             path = self.db.main_folder / str(stream["file_path"])
-            windows = [
+            frames = [
                 (
                     int(burst.sync_start_sample),
+                    int(burst.sync_frame_count),
                     float(burst.sync_frame_period_s),
                     int(burst.sync_odor_on_frame) + first,
                     int(burst.sync_odor_on_frame) + last + 1,
@@ -3874,7 +3875,7 @@ class Group(CallRecorder):
             ]
 
             try:
-                means = frame_means(path, ENCODER_CHANNEL, WHEEL_SPEED, windows)
+                means = frame_means(path, ENCODER_CHANNEL, WHEEL_SPEED, frames)
 
             except (OSError, KeyError, ValueError) as error:
                 logger.warning(f"No wheel speed from '{path.name}': {error}")

@@ -85,13 +85,21 @@ def with_onsets(db, frame=2, programs=False):
             )
 
 
-def write_sync(path, samples, rate=1000):
-    """A sync file laid out as the rig writes it, its wheel speed the time."""
+def write_sync(path, samples, bursts=(), rate=1000):
+    """
+    A sync file laid out as the rig writes it, its wheel speed the time, and
+    on its frame clock a short pulse at each edge of `bursts` (samples).
+    """
     encoder = np.zeros((samples, 3), np.float32)
     encoder[:, 2] = np.arange(samples) / rate
+    clock = np.zeros(samples, np.float32)
+
+    for edge in np.concatenate([np.asarray(edges) for edges in bursts] or [[]]):
+        clock[int(edge) : int(edge) + 5] = 5.0
 
     with h5py.File(path, "w") as handle:
         handle.attrs["rate_hz"] = rate
+        handle.create_dataset("2pFrameSync", data=clock)
         channel = handle.create_dataset("encoder", data=encoder)
         channel.attrs["column_names"] = ["EncoderA", "EncoderB", "Velocity"]
 
@@ -124,7 +132,8 @@ def behaving(tmp_path):
     The group of `group` with its trials, in two programs, and a sync file
     that ends during the last acquisition, after 4 of its frames.
     """
-    write_sync(tmp_path / "sync.h5", 20000 + 4 * 70)
+    edges = [start + 70 * np.arange(FRAMES) for start in (0, 10000, 20000)]
+    write_sync(tmp_path / "sync.h5", 20000 + 4 * 70, [e[e < 20280] for e in edges])
 
     return make_group(tmp_path, programs=True)
 
@@ -243,18 +252,26 @@ def test_frame_means_take_the_samples_of_each_frame_until_the_recording_ends(
     tmp_path,
 ):
     path = tmp_path / "sync.h5"
-    write_sync(path, 1000)
+    even = 100 + 70 * np.arange(5)
+    uneven = 460 + np.array([0, 70, 141, 211, 282, 352])  # 70.4 samples apart
+    write_sync(path, 1000, [even, uneven, [900, 970, 1040]])
 
-    # Frames 70 samples apart from sample 100, of which 2 to 4 are wanted
-    [means] = frame_means(path, "encoder", "Velocity", [(100, 0.07, 2, 5)])
+    # Frames 70 samples apart, of which 2 to 4 are wanted
+    [means] = frame_means(path, "encoder", "Velocity", [(100, 5, 0.07, 2, 5)])
     np.testing.assert_allclose(means, (100 + 70 * np.arange(2, 5) + 34.5) / 1000)
 
+    # Each frame from its own edge, though the median period says 70 samples;
+    # the last as long as the average
+    [drifting] = frame_means(path, "encoder", "Velocity", [(460, 6, 0.07, 0, 6)])
+    bounds = np.append(uneven, uneven[-1] + 70)
+    np.testing.assert_allclose(drifting, (bounds[:-1] + bounds[1:] - 1) / 2000)
+
     # From sample 900, only the first frame ends before the recording does
-    [late] = frame_means(path, "encoder", "Velocity", [(900, 0.07, 0, 3)])
+    [late] = frame_means(path, "encoder", "Velocity", [(900, 3, 0.07, 0, 3)])
     assert np.isfinite(late[0]) and np.isnan(late[1:]).all()
 
     with pytest.raises(ValueError):
-        frame_means(path, "encoder", "Speed", [(0, 0.07, 0, 1)])
+        frame_means(path, "encoder", "Speed", [(100, 5, 0.07, 0, 1)])
 
 
 def nearest(labels, cells, gap, count=None):
