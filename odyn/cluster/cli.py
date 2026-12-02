@@ -21,10 +21,12 @@ from .mcor import (
     run_mcor_test,
     submit_mcor_sweep,
     submit_mcor_test,
+    submit_traces,
 )
 from .messages import REQUESTABLE, send_request
 from .records import (
     experiment_owner,
+    groups_with_stale_traces,
     groups_without_cellpose_candidates,
     groups_without_full_report,
     groups_without_mean_images,
@@ -163,7 +165,20 @@ def main(argv: None | list[str] = None) -> int:
         "traces", help="save the ROI traces of a group, on the last mask imported"
     )
     traces.add_argument("--group", type=int, action="append", default=[])
-    traces.add_argument("--user", help="whose (default: who added the experiment)")
+    traces.add_argument(
+        "--stale",
+        action="store_true",
+        help="list the groups whose traces lack what newer ones have",
+    )
+    traces.add_argument(
+        "--submit",
+        action="store_true",
+        help="a job for each group given and each stale one, instead of here",
+    )
+    traces.add_argument(
+        "--user",
+        help="whose (default: who made the stale ones, or added the experiment)",
+    )
 
     ask = commands.add_parser("request", help="leave a request for the next tick")
     ask.add_argument("method", choices=REQUESTABLE)
@@ -290,11 +305,25 @@ def main(argv: None | list[str] = None) -> int:
 
     elif args.command == "traces":
         db = Database(args.main_folder, project=args.project)
+        stale = groups_with_stale_traces(db) if args.stale else []
+        owners = {group_id: user for group_id, _, _, user in stale}
+
+        for group_id, where, version, user in stale:
+            print(f"  group {group_id}: {where} (version {version}, by {user})")
 
         for group_id in args.group:
-            user = args.user or experiment_owner(db, group_id)
-            mine = Database(args.main_folder, project=args.project, user=user)
-            print(f"Wrote {mine.groups[group_id].save_roi_traces()}")
+            owners[group_id] = experiment_owner(db, group_id)
+
+        for group_id, owner in owners.items():
+            user = args.user or owner
+
+            if args.submit:
+                job = submit_traces(args.main_folder, args.project, group_id, user=user)
+                print(f"  group {group_id}: job {job}")
+
+            elif group_id in args.group:
+                mine = Database(args.main_folder, project=args.project, user=user)
+                print(f"Wrote {mine.groups[group_id].save_roi_traces()}")
 
     elif args.command == "run-mcor-sweep":
         folder = run_mcor_sweep(args.sweep, args.task)

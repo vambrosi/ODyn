@@ -51,6 +51,7 @@ from .utils import (
 )
 from .utils import _method_calls_dataframe, _read_table
 from .shared import atomic_write, read_json, write_json
+from .sync import ENCODER_CHANNEL, WHEEL_SPEED, frame_means
 
 # caiman is imported where it is used, since it is slow to import.
 if TYPE_CHECKING:
@@ -175,6 +176,12 @@ NEUROPIL_AREA_UM2 = 350.0
 # Frames read at a time when saving traces, so no movie is ever whole in RAM
 TRACE_CHUNK_FRAMES = 32
 
+# What a traces file holds, by version: 1 the traces of the ROIs and of their
+# neuropil, the ROI table, and the odors; 2 also the wheel speed during each
+# frame, when each odor stopped, and the program of each acquisition. Files
+# without a version are 1.
+TRACES_VERSION = 2
+
 
 def neuropil_masks(
     labels_image: np.ndarray,
@@ -278,7 +285,11 @@ class RoiTraces:
     `neuropil_masks`), `None` in files saved without it. Nothing here
     subtracts it (suite2p uses `F - 0.7 * Fneu`);
     - `rois`: the table of the ROIs the mask file had (from the curation:
-    kind, pixels, area, seed), with the pixels of each neuropil, or `None`.
+    kind, pixels, area, seed), with the pixels of each neuropil, or `None`;
+    - `wheel`: the wheel speed during each frame (cm/s), acquisition x frame,
+    NaN where the sync file has none, `None` in files saved before it;
+    - `odor_off`: when the odor stopped, in seconds from its onset, one per
+    acquisition, `None` in files saved before it.
 
     **EXAMPLE**
     ```python
@@ -300,6 +311,8 @@ class RoiTraces:
     method_call_id: int
     Fneu: None | np.ndarray = None
     rois: None | pd.DataFrame = None
+    wheel: None | np.ndarray = None
+    odor_off: None | np.ndarray = None
 
     @property
     def acq_ids(self) -> np.ndarray:
@@ -3836,6 +3849,42 @@ class Group(CallRecorder):
 
         return path, onset_frame + first, onset_frame + last + 1
 
+    def _wheel_speeds(self, acq_ids: list[int], first: int, last: int) -> np.ndarray:
+        """
+        The wheel speed (cm/s) during the frames of each acquisition that
+        `save_roi_traces` keeps (`first` to `last` from its odor onset), from
+        the sync file of its experiment: acquisition x frame, NaN where that
+        file or its encoder is missing.
+        """
+        speeds = np.full((len(acq_ids), last - first + 1), np.nan, np.float32)
+        row = {acq_id: index for index, acq_id in enumerate(acq_ids)}
+        blocks = self.acquisitions.loc[acq_ids]
+
+        for stream_id, bursts in blocks.groupby("stream_id"):
+            stream = self.streams.loc[int(stream_id)]
+            path = self.db.main_folder / str(stream["file_path"])
+            windows = [
+                (
+                    int(burst.sync_start_sample),
+                    float(burst.sync_frame_period_s),
+                    int(burst.sync_odor_on_frame) + first,
+                    int(burst.sync_odor_on_frame) + last + 1,
+                )
+                for burst in bursts.itertuples()
+            ]
+
+            try:
+                means = frame_means(path, ENCODER_CHANNEL, WHEEL_SPEED, windows)
+
+            except (OSError, KeyError, ValueError) as error:
+                logger.warning(f"No wheel speed from '{path.name}': {error}")
+                continue
+
+            for acq_id, mean in zip(bursts.index, means):
+                speeds[row[acq_id]] = mean
+
+        return speeds
+
     def z_score_acquisition(
         self,
         *,
@@ -3906,8 +3955,14 @@ class Group(CallRecorder):
         - `acq_ids` and `roi_labels`, saying what the other two axes are;
         - `odor_ids` and `odors`, the odor of each acquisition (its id and
         name; -1 and empty for none);
+        - `wheel`, the wheel speed during each frame (cm/s), acquisition x
+        frame, from the sync file of the experiment (NaN without one);
+        - `odor_off`, when each odor stopped, in seconds from its onset;
+        - `program_ids` and `programs/` (the id, name, and start of each), the
+        olfactometer program of each acquisition (-1 for none);
         - `rois/`, the table of the ROIs from the mask file when it has one
-        (curated sets do), with `neuropil_pixels`.
+        (curated sets do), with `neuropil_pixels`;
+        - the attribute `version`, `TRACES_VERSION`.
 
         Returns the path of the file; `roi_traces()` reads the last one.
 
@@ -4019,11 +4074,26 @@ class Group(CallRecorder):
 
         around[:, :, np.array([not len(pixels) for pixels in neuropils])] = np.nan
 
-        odor_ids = self.acquisition_trials.reindex(chosen)["odor_id"]
+        # From the sync file of each experiment, on the same frames
+        wheel = self._wheel_speeds(chosen, first, last)
+        onsets = usable.loc[chosen, "sync_odor_on_frame"].to_numpy(float)
+        offsets = usable.loc[chosen, "sync_odor_off_frame"].to_numpy(float)
+        odor_off = (offsets - onsets) / frame_rate
+
+        trials = self.acquisition_trials.reindex(chosen)
+        odor_ids = trials["odor_id"]
         names = self.db.odors["odor_name"]
         odors = [
             "" if pd.isna(odor) else str(names.get(int(odor), "")) for odor in odor_ids
         ]
+        programs = self.programs.sort_values("program_start")
+        program_table = pd.DataFrame(
+            {
+                "program_id": programs.index.to_numpy(np.int64),
+                "program_name": programs["program_name"].astype(str).to_numpy(object),
+                "program_start": programs["program_start"].astype(str).to_numpy(object),
+            }
+        )
         table = pd.DataFrame({"label": labels.astype(np.int64)})
 
         if rois is not None and "label" in rois.columns:
@@ -4049,8 +4119,16 @@ class Group(CallRecorder):
                     data=np.asarray(odors, dtype=object),
                     dtype=h5py.string_dtype(),
                 )
+                handle.create_dataset("wheel", data=wheel)
+                handle.create_dataset("odor_off", data=odor_off)
+                handle.create_dataset(
+                    "program_ids",
+                    data=trials["program_id"].fillna(-1).to_numpy(dtype=np.int64),
+                )
+                write_table(handle.create_group("programs"), program_table)
                 write_table(handle.create_group("rois"), table)
 
+                handle.attrs["version"] = TRACES_VERSION
                 handle.attrs["group_id"] = self.group_id
                 handle.attrs["frame_rate"] = frame_rate
                 handle.attrs["photobleach_s"] = photobleach_window_s
@@ -4129,9 +4207,12 @@ class Group(CallRecorder):
             saved_group = int(handle.attrs["group_id"])
             frame_rate = float(handle.attrs["frame_rate"])
             mask_path = str(handle.attrs["mask_path"])
-            # Files saved before the neuropil have neither
+            # Files saved before the neuropil have neither, nor the wheel speed
+            # and odor offsets those saved before version 2
             around = np.asarray(handle["Fneu"]) if "Fneu" in handle else None
             rois = read_table(handle["rois"]) if "rois" in handle else None
+            wheel = np.asarray(handle["wheel"]) if "wheel" in handle else None
+            odor_off = np.asarray(handle["odor_off"]) if "odor_off" in handle else None
 
         if saved_group != self.group_id:
             raise ValueError(
@@ -4149,6 +4230,8 @@ class Group(CallRecorder):
             method_call_id=int(newest),
             Fneu=around,
             rois=rois,
+            wheel=wheel,
+            odor_off=odor_off,
         )
 
     def _describe(self, acq_ids: np.ndarray) -> pd.DataFrame:

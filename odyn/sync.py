@@ -6,6 +6,8 @@ the olfactometer's odor valve, the camera strobe, the respiration probe and the
 wheel encoder. This module turns the frame clock and the valve into
 per-acquisition numbers (`SyncBlock`s) without touching the database;
 `Database.process_sync` matches them to acquisitions and trials and stores them.
+It also averages another channel over each frame (`frame_means`), as the ROI
+traces do with the wheel speed.
 
 The file layout is the writer's (`record_behavior.py` on the rig): root
 attributes `mouse`, `experiment`, `rate_hz`, `start_time`, and after Stop
@@ -45,6 +47,11 @@ FRAGMENT_FRACTION = 0.5
 FRAME_CHANNEL = "2pFrameSync"
 ODOR_CHANNEL = "odorPulse"
 CAMERA_CHANNEL = "cameraFrameSync"
+
+# The encoder has the two pulse channels and the wheel speed the writer works
+# out from them (cm/s, smoothed), each named in its `column_names`
+ENCODER_CHANNEL = "encoder"
+WHEEL_SPEED = "Velocity"
 
 
 @dataclass
@@ -147,6 +154,46 @@ def read_channel(path: str | Path, name: str) -> np.ndarray:
         data = f[name][:]
 
     return np.asarray(data if data.ndim == 1 else data[:, 0], dtype=np.float32)
+
+
+def frame_means(
+    path: str | Path,
+    channel: str,
+    column: str,
+    windows: list[tuple[int, float, int, int]],
+) -> list[np.ndarray]:
+    """
+    The mean of a column of `channel` (one of its `column_names`) during each
+    frame of each window, as float32. A window `(start_sample, period_s,
+    first, stop)` is a burst whose frame 0 begins at `start_sample` and the
+    next ones every `period_s`, of which frames `first` to `stop - 1` are
+    wanted. Frames the recording ends before are NaN.
+
+    Only the samples of the frames wanted are read, never a whole session.
+    """
+    with h5py.File(path, "r") as f:
+        rate = float(f.attrs["rate_hz"])
+        dataset = f[channel]
+        index = list(_plain(dataset.attrs["column_names"])).index(column)
+        recorded = dataset.shape[0]
+        means = []
+
+        for start, period, first, stop in windows:
+            frames = np.arange(first, stop + 1)
+            edges = start + np.round(frames * period * rate).astype(np.int64)
+            end = int(min(edges[-1], recorded))
+            values = np.asarray(dataset[int(edges[0]) : end, index], np.float64)
+
+            # Cumulative sums, so each frame takes exactly its own samples
+            sums = np.concatenate([[0.0], np.cumsum(values)])
+            mean = np.full(len(frames) - 1, np.nan, np.float32)
+            whole = edges[1:] <= end
+            low = edges[:-1][whole] - edges[0]
+            high = edges[1:][whole] - edges[0]
+            mean[whole] = (sums[high] - sums[low]) / (high - low)
+            means.append(mean)
+
+    return means
 
 
 def _attrs(node) -> Object:

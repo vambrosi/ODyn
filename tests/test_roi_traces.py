@@ -1,7 +1,8 @@
 """
 `Group.save_roi_traces` and `Group.roi_traces`: the traces of ROIs and of
-the neuropil around them, on movies known pixel by pixel, and the neuropil
-as the free pixels nearest each ROI (`neuropil_masks`).
+the neuropil around them, on movies known pixel by pixel, the neuropil as
+the free pixels nearest each ROI (`neuropil_masks`), and the wheel speed of
+each frame from the sync file (`frame_means`).
 """
 
 import json
@@ -14,8 +15,10 @@ import tifffile
 
 from test_add_mcor_files import FRAMES, HEIGHT, WIDTH, build, write_mcor
 
-from odyn.groups import neuropil_masks
-from odyn.segmentation import Curated, Edits
+from odyn.cluster import groups_with_stale_traces
+from odyn.groups import TRACES_VERSION, neuropil_masks
+from odyn.segmentation import Curated, Edits, read_table
+from odyn.sync import frame_means
 
 # Where the two ROIs and a cell not kept are (rows, columns)
 FIRST = (slice(10, 14), slice(10, 14))
@@ -23,8 +26,13 @@ SECOND = (slice(40, 46), slice(50, 55))
 OTHER = (slice(10, 14), slice(18, 21))  # near the first, inside its neuropil
 
 
-def with_onsets(db, frame=2):
-    """Every acquisition of the group with its odor on at `frame`."""
+def with_onsets(db, frame=2, programs=False):
+    """
+    Every acquisition of the group with its odor on at `frame` and off 3
+    frames later, in bursts 10 s apart in `sync.h5` (at 1 kHz, frames 70
+    samples apart); with `programs`, also a trial each, the first two in
+    one program and the last in another.
+    """
     with db._locked() as con, con:
         con.execute("""
             INSERT INTO method_calls
@@ -44,11 +52,48 @@ def with_onsets(db, frame=2):
                 INSERT INTO sync_blocks
                     ( stream_id, sync_block, acq_id, sync_start_sample
                     , sync_frame_count, sync_frame_period_s, sync_odor_pulses
-                    , sync_odor_on_frame, method_call_id )
-                    VALUES (1, ?, ?, 0, ?, 0.07, 1, ?, 900);
+                    , sync_odor_on_frame, sync_odor_off_frame, method_call_id )
+                    VALUES (1, ?, ?, ?, ?, 0.07, 1, ?, ?, 900);
                 """,
-                [acq_id, acq_id, FRAMES, frame],
+                [acq_id, acq_id, (acq_id - 1) * 10000, FRAMES, frame, frame + 3],
             )
+
+        if not programs:
+            return
+
+        for program_id, name, start in [(1, "pre", "10:00"), (2, "post", "11:00")]:
+            con.execute(
+                """
+                INSERT INTO programs
+                    ( program_id, exp_id, program_name, program_type
+                    , program_start, program_path )
+                    VALUES (?, 1, ?, 'passive', ?, 'program.json');
+                """,
+                [program_id, name, f"2026-01-01 {start}:00"],
+            )
+
+        for acq_id, program_id in [(1, 1), (2, 1), (3, 2)]:
+            at = f"2026-01-01 10:0{acq_id}:00"
+            con.execute(
+                """
+                INSERT INTO trials
+                    ( trial_id, trial_start, trial_odor_start, trial_odor_end
+                    , odor_id, outcome, acq_id, program_id, exp_id )
+                    VALUES (?, ?, ?, ?, ?, 'na', ?, ?, 1);
+                """,
+                [acq_id, at, at, at, acq_id - 1, acq_id, program_id],
+            )
+
+
+def write_sync(path, samples, rate=1000):
+    """A sync file laid out as the rig writes it, its wheel speed the time."""
+    encoder = np.zeros((samples, 3), np.float32)
+    encoder[:, 2] = np.arange(samples) / rate
+
+    with h5py.File(path, "w") as handle:
+        handle.attrs["rate_hz"] = rate
+        channel = handle.create_dataset("encoder", data=encoder)
+        channel.attrs["column_names"] = ["EncoderA", "EncoderB", "Velocity"]
 
 
 def movie(acq_id: int) -> np.ndarray:
@@ -70,8 +115,23 @@ def movie(acq_id: int) -> np.ndarray:
 @pytest.fixture
 def group(tmp_path):
     """A group of three approved acquisitions with odor onsets and ROIs."""
+    return make_group(tmp_path)
+
+
+@pytest.fixture
+def behaving(tmp_path):
+    """
+    The group of `group` with its trials, in two programs, and a sync file
+    that ends during the last acquisition, after 4 of its frames.
+    """
+    write_sync(tmp_path / "sync.h5", 20000 + 4 * 70)
+
+    return make_group(tmp_path, programs=True)
+
+
+def make_group(tmp_path, programs=False):
     db, group = build(tmp_path)
-    with_onsets(db)  # before the group reads its tables
+    with_onsets(db, programs=programs)  # before the group reads its tables
 
     for acq_id in (1, 2, 3):
         tifffile.imwrite(write_mcor(tmp_path, acq_id), movie(acq_id))
@@ -123,6 +183,11 @@ def test_the_traces_of_rois_and_their_neuropil_are_saved_per_call(group):
             "area_um2": 350.0,
             "um_per_px": [1.0, 1.0],
         }
+        assert handle.attrs["version"] == TRACES_VERSION
+
+    # No sync file here, so no wheel speed; the file is up to date
+    assert np.isnan(traces.wheel).all()
+    assert groups_with_stale_traces(group.db) == []
 
     # A second call keeps the first file; the last one is read
     again = group.save_roi_traces(photobleach_window_s=0.0)
@@ -135,6 +200,61 @@ def test_the_traces_of_rois_and_their_neuropil_are_saved_per_call(group):
     imported = group.latest_calls("import_mask").index[0]
     approved = group.latest_calls("approve_mcor_files").index[0]
     assert {int(imported), int(approved)} <= set(consumed)
+
+
+def test_the_traces_keep_the_wheel_speed_and_the_odor_and_program_of_each(
+    behaving,
+):
+    path = behaving.save_roi_traces(photobleach_window_s=0.0)
+    traces = behaving.roi_traces()
+
+    # The mean wheel speed of each frame kept (the time here), bursts 10 s
+    # apart; none once the recording has ended
+    starts = np.array([[0], [10000], [20000]])
+    expected = (starts + 70 * np.arange(FRAMES) + 34.5) / 1000
+    expected[2, 4:] = np.nan
+    np.testing.assert_allclose(traces.wheel, expected, rtol=1e-5)
+
+    # Off 3 frames after it was on, at 14 frames a second
+    np.testing.assert_allclose(traces.odor_off, [3 / 14] * 3)
+
+    with h5py.File(path) as handle:
+        assert list(handle["odors"].asstr()[()]) == [
+            "mineral oil",
+            "eugenol",
+            "methyl salicylate",
+        ]
+        assert list(handle["program_ids"]) == [1, 1, 2]
+        programs = read_table(handle["programs"])
+        assert list(programs["program_name"]) == ["pre", "post"]
+
+
+def test_traces_saved_by_an_older_version_are_listed_as_stale(group):
+    path = group.save_roi_traces(photobleach_window_s=0.0)
+
+    with h5py.File(path, "r+") as handle:  # as saved before the wheel speed
+        del handle.attrs["version"]
+
+    [(group_id, where, version, user)] = groups_with_stale_traces(group.db)
+    assert (group_id, version) == (group.group_id, 1) and where and user
+
+
+def test_frame_means_take_the_samples_of_each_frame_until_the_recording_ends(
+    tmp_path,
+):
+    path = tmp_path / "sync.h5"
+    write_sync(path, 1000)
+
+    # Frames 70 samples apart from sample 100, of which 2 to 4 are wanted
+    [means] = frame_means(path, "encoder", "Velocity", [(100, 0.07, 2, 5)])
+    np.testing.assert_allclose(means, (100 + 70 * np.arange(2, 5) + 34.5) / 1000)
+
+    # From sample 900, only the first frame ends before the recording does
+    [late] = frame_means(path, "encoder", "Velocity", [(900, 0.07, 0, 3)])
+    assert np.isfinite(late[0]) and np.isnan(late[1:]).all()
+
+    with pytest.raises(ValueError):
+        frame_means(path, "encoder", "Speed", [(0, 0.07, 0, 1)])
 
 
 def nearest(labels, cells, gap, count=None):

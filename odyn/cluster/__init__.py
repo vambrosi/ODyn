@@ -57,6 +57,7 @@ python -m odyn.cluster <main_folder> mean-images --missing
 python -m odyn.cluster <main_folder> cellpose --group 7 [--model cpsam] [--tile-um 200]
 python -m odyn.cluster <main_folder> cellpose --missing
 python -m odyn.cluster <main_folder> traces --group 7 [--group 8 ...]
+python -m odyn.cluster <main_folder> traces --stale [--submit]
 ```
 `full-previews` writes the full run's videos of a group corrected before
 they were written (`Group.save_full_previews`), and `full-report` the
@@ -73,7 +74,9 @@ others, unless `--model` says. Run it on a node too (a GPU is not needed).
 After an approval in the app, the tick runs both for the group, as one job.
 `traces` saves the ROI traces of a group, on the last mask imported
 (`Group.save_roi_traces`); the tick runs it after it records ROIs submitted
-in the app.
+in the app. `--stale` lists the groups whose newest traces an older version
+saved (`TRACES_VERSION`), and `--submit` sends a job for each group given or
+listed instead of running here.
 
 The code, by part: `config` (folders and settings), `slurm` (jobs and
 their states), `messages` (requests and claims), `records` (the test and
@@ -105,6 +108,7 @@ from .messages import apply_claims, pending_requests, send_request
 from .records import (
     archive_approved,
     experiment_owner,
+    groups_with_stale_traces,
     groups_without_cellpose_candidates,
     groups_without_full_report,
     groups_without_mean_images,
@@ -157,6 +161,7 @@ __all__ = [
     "cluster_folder",
     "crashed",
     "experiment_owner",
+    "groups_with_stale_traces",
     "groups_without_cellpose_candidates",
     "groups_without_full_report",
     "groups_without_mean_images",
