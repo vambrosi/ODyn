@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, IntFlag
 from typing import cast, Final, TYPE_CHECKING
@@ -33,7 +34,9 @@ from .utils import (
     METHOD_CALLS,
     ODYN_FOLDER,
     OUTPUTS,
+    OUTPUTS_FOLDER,
     PROGRAMS,
+    PROJECTS_FOLDER,
     SESSIONS,
     STREAMS,
     SYNC_BLOCKS,
@@ -173,6 +176,10 @@ class McorFlag(IntFlag):
 NEUROPIL_GAP_UM = 2.0
 NEUROPIL_AREA_UM2 = 350.0
 
+# How much of its neuropil `RoiTraces.corrected` takes out of a ROI unless
+# told (as suite2p does)
+NEUROPIL_FACTOR = 0.7
+
 # Frames read at a time when saving traces, so no movie is ever whole in RAM
 TRACE_CHUNK_FRAMES = 32
 
@@ -274,7 +281,7 @@ def _averaging(pixel_sets: Sequence[np.ndarray], size: int):
 @dataclass
 class RoiTraces:
     """
-    Return type of `Group.roi_traces`.
+    Return type of `Group.roi_traces` and `RoiTraces.read`.
 
     - `F`: brightness, with shape acquisition x frame x ROI;
     - `times`: when each frame happened, in seconds from the odor onset;
@@ -282,14 +289,22 @@ class RoiTraces:
     - `acquisitions`: odor, program and outcome of each acquisition, in the
     order of the first axis;
     - `Fneu`: the brightness of the neuropil around each ROI, as `F` (see
-    `neuropil_masks`), `None` in files saved without it. Nothing here
-    subtracts it (suite2p uses `F - 0.7 * Fneu`);
+    `neuropil_masks`), `None` in files saved without it. `corrected` takes
+    it out (suite2p uses `F - 0.7 * Fneu`);
     - `rois`: the table of the ROIs the mask file had (from the curation:
-    kind, pixels, area, seed), with the pixels of each neuropil, or `None`;
+    kind, pixels, area, seed), with how many pixels each neuropil has, or
+    `None`;
     - `wheel`: the wheel speed during each frame (cm/s), acquisition x frame,
     NaN where the sync file has none, `None` in files saved before it;
     - `odor_off`: when the odor stopped, in seconds from its onset, one per
-    acquisition, `None` in files saved before it.
+    acquisition, `None` in files saved before it;
+    - `programs`: the olfactometer programs, by `program_id`, in the order
+    they ran (`program_name`, `program_start`), `None` in files saved before
+    them;
+    - `group_id`, and `version`, that of the file (`TRACES_VERSION`);
+    - `neuropil`: how the neuropil was found (`gap_um`, `area_um2`, and
+    `um_per_px`, as `neuropil_masks` takes them), `None` in files saved
+    without it.
 
     **EXAMPLE**
     ```python
@@ -313,13 +328,97 @@ class RoiTraces:
     rois: None | pd.DataFrame = None
     wheel: None | np.ndarray = None
     odor_off: None | np.ndarray = None
+    programs: None | pd.DataFrame = None
+    group_id: None | int = None
+    version: int = 1
+    neuropil: None | dict = None
+
+    @classmethod
+    def read(cls, path: str | Path) -> RoiTraces:
+        """
+        The ROI traces in the file `path` (`Group.save_roi_traces`), read
+        without the database: the odor (`odor_id` and `odor`) and the
+        `program_id` of each acquisition are as the file has them, from when
+        it was saved (`Group.roi_traces` reads them from the database).
+
+        **USAGE**
+        ```python
+            traces = RoiTraces.read("projects/main/outputs/Group_7_...h5")
+        ```
+        """
+        from .segmentation import read_table
+
+        def optional(name: str) -> None | np.ndarray:
+            return np.asarray(handle[name]) if name in handle else None
+
+        with h5py.File(path, "r") as handle:
+            acq_ids = np.asarray(handle["acq_ids"])
+            # The ids of the odors and programs are -1 for none
+            odor_ids = optional("odor_ids")
+            odors = handle["odors"].asstr()[()] if "odors" in handle else None
+            program_ids = optional("program_ids")
+            programs = read_table(handle["programs"]) if "programs" in handle else None
+            neuropil = handle.attrs.get("neuropil")
+
+            traces = cls(
+                F=np.asarray(handle["F"]),
+                times=np.asarray(handle["times"]),
+                roi_labels=np.asarray(handle["roi_labels"]),
+                acquisitions=pd.DataFrame(
+                    {
+                        "odor_id": _known(odor_ids, len(acq_ids)),
+                        "odor": (
+                            [None] * len(acq_ids)
+                            if odors is None
+                            else [str(odor) or None for odor in odors]
+                        ),
+                        "program_id": _known(program_ids, len(acq_ids)),
+                    },
+                    index=pd.Index(acq_ids, name="acq_id"),
+                ),
+                frame_rate=float(handle.attrs["frame_rate"]),
+                mask_path=str(handle.attrs["mask_path"]),
+                method_call_id=int(handle.attrs["method_call_id"]),
+                Fneu=optional("Fneu"),
+                rois=read_table(handle["rois"]) if "rois" in handle else None,
+                wheel=optional("wheel"),
+                odor_off=optional("odor_off"),
+                group_id=int(handle.attrs["group_id"]),
+                version=int(handle.attrs.get("version", 1)),
+                neuropil=None if neuropil is None else json.loads(neuropil),
+            )
+
+        if programs is not None:
+            programs["program_start"] = pd.to_datetime(programs["program_start"])
+            traces.programs = programs.set_index("program_id")
+
+        return traces
 
     @property
     def acq_ids(self) -> np.ndarray:
         """The acquisition of each row of the first axis."""
         return self.acquisitions.index.to_numpy()
 
-    def z_scores(self, baseline: None | np.ndarray = None) -> np.ndarray:
+    def corrected(self, neuropil: float = NEUROPIL_FACTOR) -> np.ndarray:
+        """
+        `F - neuropil * Fneu`: the brightness of each ROI with that much of
+        the neuropil around it taken out (NaN for a ROI with no neuropil),
+        or a copy of `F` for none. Same shape as `F`.
+        """
+        if not neuropil:
+            return self.F.copy()
+
+        if self.Fneu is None:
+            raise ValueError(
+                f"These traces have no neuropil to take {neuropil} of. Save them "
+                "again ('save_roi_traces()')."
+            )
+
+        return self.F - np.float32(neuropil) * self.Fneu
+
+    def z_scores(
+        self, baseline: None | np.ndarray = None, neuropil: float = 0.0
+    ) -> np.ndarray:
         """
         `F` in units of how much it usually varies before the odor
 
@@ -332,15 +431,19 @@ class RoiTraces:
         **PARAMETERS**
         - `baseline`: which frames to compare against, as a mask over `times`.
         Every frame before the odor by default.
+        - `neuropil`: how much of `Fneu` to take out of `F` first
+        (`corrected`). None by default.
 
         Each acquisition and each ROI is compared to its own baseline, so a
-        value of 2 means twice that ROI's usual wobble in that acquisition,
-        whatever the acquisition's brightness. Same shape as `F`.
+        value of 2 means twice the usual wobble of that ROI in that
+        acquisition, whatever the brightness of the acquisition. Same shape as
+        `F`.
         """
         if baseline is None:
             baseline = self.times < 0
 
-        before = self.F[:, baseline, :]
+        signal = self.corrected(neuropil) if neuropil else self.F
+        before = signal[:, baseline, :]
 
         if before.shape[1] < 2:
             raise ValueError(
@@ -353,7 +456,41 @@ class RoiTraces:
 
         # A ROI that never moves would divide by zero, and it has no wobble to
         # measure against, so it stays at its own distance from the middle
-        return (self.F - middle) / np.where(spread > 0, spread, 1)
+        return (signal - middle) / np.where(spread > 0, spread, 1)
+
+
+def _known(ids: None | np.ndarray, count: int) -> pd.arrays.IntegerArray:
+    """`ids` with -1 (none) missing, or `count` missing ones without them."""
+    if ids is None:
+        return pd.array([None] * count, dtype="Int64")
+
+    return pd.array([int(i) if i >= 0 else None for i in ids], dtype="Int64")
+
+
+def newest_roi_traces(
+    main_folder: str | Path, project: None | str, group_id: int
+) -> None | Path:
+    """
+    The newest ROI traces file of group `group_id`, by the call that saved
+    it (`Group.save_roi_traces` puts its id in the name), in the outputs
+    folder of `project` (`Database.outputs_folder`), or `None` without one:
+    for the app, which finds them without the database.
+    """
+    folder = Path(main_folder)
+
+    if project:
+        folder = folder / PROJECTS_FOLDER / project
+
+    name = re.compile(rf"Group_{int(group_id)}_.+_roi_traces_(\d+)\.h5")
+    found = [
+        (int(match.group(1)), path)
+        for path in (folder / OUTPUTS_FOLDER).glob(
+            f"Group_{int(group_id)}_*_roi_traces_*.h5"
+        )
+        if (match := name.fullmatch(path.name))
+    ]
+
+    return max(found)[1] if found else None
 
 
 # --------------------------------------------------------------------------- #
@@ -4167,9 +4304,10 @@ class Group(CallRecorder):
         when each frame happened relative to the odor onset, and
         `traces.acquisitions` says what each acquisition was: its odor (and
         its name, `odor`), program and outcome, read from the database rather
-        than from the file, so a later correction shows up here. `traces.Fneu`
-        is the neuropil around each ROI, and `traces.rois` the table of the
-        ROIs (see `RoiTraces`).
+        than from the file (`RoiTraces.read`), so a later correction shows up
+        here, and so are the programs, `traces.programs`. `traces.Fneu` is the
+        neuropil around each ROI, and `traces.rois` the table of the ROIs (see
+        `RoiTraces`).
 
         **ALERT**: run `save_roi_traces()` first. Acquisitions the database
         cannot describe are kept, with their odor and outcome left empty.
@@ -4197,42 +4335,20 @@ class Group(CallRecorder):
             self.db.main_folder
             / files.set_index("method_call_id").loc[newest, "file_path"]
         )
+        traces = RoiTraces.read(path)
 
-        from .segmentation import read_table
-
-        with h5py.File(path, "r") as handle:
-            traces = np.asarray(handle["F"])
-            times = np.asarray(handle["times"])
-            acq_ids = np.asarray(handle["acq_ids"])
-            roi_labels = np.asarray(handle["roi_labels"])
-            saved_group = int(handle.attrs["group_id"])
-            frame_rate = float(handle.attrs["frame_rate"])
-            mask_path = str(handle.attrs["mask_path"])
-            # Files saved before the neuropil have neither, nor the wheel speed
-            # and odor offsets those saved before version 2
-            around = np.asarray(handle["Fneu"]) if "Fneu" in handle else None
-            rois = read_table(handle["rois"]) if "rois" in handle else None
-            wheel = np.asarray(handle["wheel"]) if "wheel" in handle else None
-            odor_off = np.asarray(handle["odor_off"]) if "odor_off" in handle else None
-
-        if saved_group != self.group_id:
+        if traces.group_id != self.group_id:
             raise ValueError(
-                f"'{path.name}' was saved for group {saved_group}, not "
+                f"'{path.name}' was saved for group {traces.group_id}, not "
                 f"{self.group_id}."
             )
 
-        return RoiTraces(
-            F=traces,
-            times=times,
-            roi_labels=roi_labels,
-            acquisitions=self._describe(acq_ids),
-            frame_rate=frame_rate,
-            mask_path=mask_path,
-            method_call_id=int(newest),
-            Fneu=around,
-            rois=rois,
-            wheel=wheel,
-            odor_off=odor_off,
+        programs = self.programs.sort_values("program_start")
+
+        return replace(
+            traces,
+            acquisitions=self._describe(traces.acq_ids),
+            programs=programs[["program_name", "program_start"]],
         )
 
     def _describe(self, acq_ids: np.ndarray) -> pd.DataFrame:

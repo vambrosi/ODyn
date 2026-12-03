@@ -2,7 +2,8 @@
 `Group.save_roi_traces` and `Group.roi_traces`: the traces of ROIs and of
 the neuropil around them, on movies known pixel by pixel, the neuropil as
 the free pixels nearest each ROI (`neuropil_masks`), and the wheel speed of
-each frame from the sync file (`frame_means`).
+each frame from the sync file (`frame_means`); the file read without the
+database (`RoiTraces.read`), and the neuropil taken out (`corrected`).
 """
 
 import json
@@ -16,7 +17,7 @@ import tifffile
 from test_add_mcor_files import FRAMES, HEIGHT, WIDTH, build, write_mcor
 
 from odyn.cluster import groups_with_stale_traces
-from odyn.groups import TRACES_VERSION, neuropil_masks
+from odyn.groups import TRACES_VERSION, RoiTraces, neuropil_masks, newest_roi_traces
 from odyn.segmentation import Curated, Edits, read_table
 from odyn.sync import frame_means
 
@@ -236,6 +237,65 @@ def test_the_traces_keep_the_wheel_speed_and_the_odor_and_program_of_each(
         assert list(handle["program_ids"]) == [1, 1, 2]
         programs = read_table(handle["programs"])
         assert list(programs["program_name"]) == ["pre", "post"]
+
+
+def test_a_traces_file_reads_the_same_without_the_database(behaving):
+    path = behaving.save_roi_traces(photobleach_window_s=0.0)
+    traces, described = RoiTraces.read(path), behaving.roi_traces()
+    np.testing.assert_array_equal(traces.F, described.F)
+    np.testing.assert_array_equal(traces.wheel, described.wheel)
+    assert traces.method_call_id == described.method_call_id
+
+    # The odor and program of each acquisition, as the file has them
+    assert list(traces.acquisitions["odor"]) == [
+        "mineral oil",
+        "eugenol",
+        "methyl salicylate",
+    ]
+    assert list(traces.acquisitions["odor_id"]) == [0, 1, 2]
+    assert list(traces.acquisitions["program_id"]) == [1, 1, 2]
+    assert list(traces.programs["program_name"]) == ["pre", "post"]
+    assert list(described.programs["program_name"]) == ["pre", "post"]
+    assert (traces.group_id, traces.version) == (behaving.group_id, TRACES_VERSION)
+    assert traces.neuropil == {
+        "gap_um": 2.0,
+        "area_um2": 350.0,
+        "um_per_px": [1.0, 1.0],
+    }
+
+    # Found by its name, the newest one
+    again = behaving.save_roi_traces(photobleach_window_s=0.0)
+    main, group_id = behaving.db.main_folder, behaving.group_id
+    assert newest_roi_traces(main, None, group_id) == again
+    assert newest_roi_traces(main, None, group_id + 1) is None
+    assert newest_roi_traces(main, "elsewhere", group_id) is None
+
+
+def test_the_neuropil_is_taken_out_before_the_z_scores():
+    traces = RoiTraces(
+        F=np.array([[[1.0, 5.0], [3.0, 5.0], [10.0, 6.0]]], np.float32),
+        times=np.array([-2.0, -1.0, 0.0]),
+        roi_labels=np.array([1, 2]),
+        acquisitions=pd.DataFrame(index=[1]),
+        frame_rate=1.0,
+        mask_path="rois.h5",
+        method_call_id=1,
+        Fneu=np.array([[[0.0, np.nan], [2.0, np.nan], [4.0, np.nan]]], np.float32),
+    )
+
+    # Half the neuropil out: 1, 2, 8 against the mean and spread of 1, 2;
+    # the second ROI has no neuropil, so nothing to compare
+    z = traces.z_scores(neuropil=0.5)
+    np.testing.assert_allclose(z[0, :, 0], (np.array([1, 2, 8]) - 1.5) / 0.5**0.5)
+    assert np.isnan(z[0, :, 1]).all()
+    np.testing.assert_allclose(traces.corrected(0.5)[0, :, 0], [1, 2, 8])
+
+    # None out by default, nor for 0 (a copy of F)
+    np.testing.assert_allclose(
+        traces.z_scores()[0, :, 0], (np.array([1, 3, 10]) - 2) / 2**0.5
+    )
+    assert traces.corrected(0.0) is not traces.F
+    np.testing.assert_array_equal(traces.corrected(0.0), traces.F)
 
 
 def test_traces_saved_by_an_older_version_are_listed_as_stale(group):
