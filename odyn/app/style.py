@@ -357,6 +357,10 @@ QToolBar QToolButton:checked {{
     background: palette(highlight);
     border-color: palette(highlight);
 }}
+QToolBar QToolButton:checked:disabled {{
+    background: transparent;
+    border-color: transparent;
+}}
 QLabel#tip {{
     border: 1px solid palette(highlight);
     border-radius: {RADIUS}px;

@@ -16,7 +16,8 @@ slow. Nothing is downloaded unless asked. And the segmentation of each
 experiment approved (`segmentation_rows`): its Cellpose candidates, its ROIs
 and their traces, with Curate ROIs to open the window its ROIs are curated
 in (`curation_window`), on its candidates, read from the share (two files,
-not videos), and Submit there to hand them to the cluster.
+not videos), and Submit there to hand them to the cluster; a page of the
+same window shows their traces.
 
 Hide done, on by default, keeps the approved experiments out of the motion
 correction tab, and those with traces out of the segmentation one. The page
@@ -1289,7 +1290,7 @@ class QcPane(QWidget):
         Open the ROI curation window of the experiment selected in the
         segmentation tab, on the candidates and mean image on the share, with
         the draft of this user kept here (beside where its files would be
-        copied).
+        copied), and its traces from the share too, on their page.
         """
         row = self._selected(self.segmentation_view, self.segmentation_shown)
 
@@ -1318,6 +1319,8 @@ class QcPane(QWidget):
             submit=lambda curated, counts: self._submit_rois(
                 group_id, label, curated, counts
             ),
+            main_folder=self.main_folder,
+            project=self.context.worker.project,
         )
         window.closed.connect(lambda: self.curations.pop(group_id, None))
         self.curations[group_id] = window

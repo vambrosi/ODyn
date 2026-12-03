@@ -2,7 +2,9 @@
 The window the ROIs of a group are curated in, opened from the QC page for
 an approved experiment: the Cellpose candidates of the group
 (`odyn.segmentation`) over its mean image, as cells to keep, resize, add and
-reject (`Curation`).
+reject (`Curation`). As the motion correction window, it has its steps on a
+bar at the left, a page each: Curate ROIs, described here, and Traces, what
+the ROIs submitted do (`traces_page`), once the cluster has their traces.
 
 The cells start as Cellpose keeps them at its defaults. The cells kept have
 solid outlines; those not kept are dashed and hidden unless shown, in three
@@ -27,8 +29,9 @@ basin and the image.
   excluded by Cellpose violet, dashed.
 - **The bar at the right**, as in the other windows: undo and redo; the
   outlines and each dashed set, shown or hidden; fit, and the brightness and
-  gamma of the image; the shortcuts (`KEYS`, on a card in the middle of the
-  image); and Submit, at its foot.
+  gamma of the image; Select all and Clear selection, of the trace page;
+  the shortcuts (`KEYS`, on a card in the middle of the image); and Submit,
+  at its foot. The tools of no use on the page shown are greyed.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -65,7 +68,6 @@ import tifffile
 from PySide6.QtCore import (
     QEvent,
     QObject,
-    QPointF,
     QRectF,
     QSize,
     Qt,
@@ -75,14 +77,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QColor,
-    QImage,
     QKeySequence,
     QPainter,
     QPainterPath,
-    QPen,
     QShortcut,
-    QTransform,
 )
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
@@ -94,6 +94,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QSizePolicy,
     QSlider,
+    QStackedWidget,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -101,11 +102,17 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from ..groups import newest_roi_traces
 from ..segmentation import FLOOR, THRESHOLD, Candidates, Curation, Edits
 from ..segmentation import curated_edits, curated_sets, fingerprint, read_candidates
 from ..shared import read_json, write_json
 from . import style
+from .canvas import CellCanvas, gray8, levels16, outline
 from .symbols import icon
+from .traces_page import TracesPage
+
+# The steps on the bar at the left, a page each
+CURATE_STEP, TRACES_STEP = 0, 1
 
 # The threshold slider: from this down to the lowest threshold kept, in these
 # steps, so that to the right every cell is larger
@@ -115,32 +122,11 @@ THRESHOLD_STEP = 0.05
 # The size slider, logarithmic from one pixel to the whole basin
 SIZE_STEPS = 1000
 
-# The mean image on the screen, as the survey viewer shows it: linear between
-# these percentiles, then raised to the gamma and times the brightness, each
-# from its slider (low, high, at first; in steps of `LEVEL_STEP`)
-LOW_PERCENT, HIGH_PERCENT = 0.1, 99.95
+# The brightness and gamma of the mean image (`gray8`), each from its slider
+# (low, high, at first; in steps of `LEVEL_STEP`)
 BRIGHTNESS = (0.5, 4.0, 1.0)
 GAMMA = (0.2, 1.5, 0.5)
 LEVEL_STEP = 0.05
-
-ZOOM_STEP = 1.25
-MAX_ZOOM = 32.0
-DRAG_PX = 4  # a press that moves less than this is a click
-CROSS_PX = 8  # the seed of a selected cell with no pixels left
-
-# The outlines, on the dark image in either theme (the colors of the survey
-# viewer)
-OUTLINE_PX = 1.4
-COLORS = {
-    "cellpose": "#3fd8ec",
-    "resized": "#ff72dc",
-    "added": "#7dff6b",
-    "image": "#ffb13b",
-    "rejected": "#ff5b61",
-    "excluded": "#8e9a95",
-    "dropped": "#b392f0",
-    "selected": "#ffffff",
-}
 
 # The legend above the image: each kind of outline and what it means
 LEGEND = {
@@ -182,6 +168,25 @@ MOUSE = (
     ("Drag", "Pan"),
     ("Wheel", "Zoom"),
 )
+
+# The steps, and the tools of the trace page: its card lists these, the
+# tools it has of `KEYS` (`SHARED`), and what the mouse does there
+STEPS = {
+    "curate": ("Ctrl+1", "Curate ROIs"),
+    "traces": ("Ctrl+2", "Traces"),
+}
+TRACE_KEYS = {
+    "select-all": ("Ctrl+A", "Select all ROIs"),
+    "clear-focus": ("Esc", "Clear selection"),
+}
+SHARED = ("outlines", "fit", "image", "help")
+TRACE_MOUSE = (
+    ("Click", "Select a ROI, on map or heatmap"),
+    ("Shift+click", "Add or remove a ROI"),
+    ("Drag", "Pan the map"),
+    ("Wheel", "Zoom the map"),
+)
+ALL_KEYS = {**KEYS, **STEPS, **TRACE_KEYS}
 
 # The area range applies once its typing or its arrows pause this long
 AREA_DELAY_MS = 300
@@ -228,72 +233,6 @@ def write_draft(path: Path, found: Candidates, edits: Edits) -> None:
             "edits": edits.as_json(),
         },
     )
-
-
-def outline(pixels: np.ndarray, width: int) -> tuple[QPainterPath, QRectF]:
-    """
-    The outline of the pixels `pixels` (indices into an image `width` wide)
-    along the edges of the pixels, as lines in image units (pixel `(y, x)`
-    spans `x` to `x + 1` and `y` to `y + 1`), and the box around it.
-    """
-    ys, xs = np.divmod(np.asarray(pixels, np.int64), width)
-    top, left = int(ys.min()), int(xs.min())
-
-    # One pixel of room all round, so every edge is between two cells of it
-    inside = np.zeros((int(ys.max()) - top + 3, int(xs.max()) - left + 3), bool)
-    inside[ys - top + 1, xs - left + 1] = True
-    path = QPainterPath()
-
-    # Edges between a row and the next (horizontal), joined into runs
-    across = inside[1:] != inside[:-1]
-
-    for row, start, end in _runs(across):
-        y = top + row
-        path.moveTo(left + start - 1, y)
-        path.lineTo(left + end - 1, y)
-
-    # Edges between a column and the next (vertical)
-    down = (inside[:, 1:] != inside[:, :-1]).T
-
-    for column, start, end in _runs(down):
-        x = left + column
-        path.moveTo(x, top + start - 1)
-        path.lineTo(x, top + end - 1)
-
-    box = QRectF(left, top, inside.shape[1] - 2, inside.shape[0] - 2)
-
-    return path, box
-
-
-def _runs(lines: np.ndarray) -> list[tuple[int, int, int]]:
-    """The runs of `True` along each row of `lines`: `(row, start, end)`."""
-    padded = np.zeros((lines.shape[0], lines.shape[1] + 2), np.int8)
-    padded[:, 1:-1] = lines
-    steps = np.diff(padded, axis=1)
-    starts = np.argwhere(steps == 1)
-    ends = np.argwhere(steps == -1)
-
-    return [(int(r), int(s), int(e)) for (r, s), (_, e) in zip(starts, ends)]
-
-
-def levels16(image: np.ndarray) -> np.ndarray:
-    """
-    `image` on 16 bits, between its `LOW_PERCENT` and `HIGH_PERCENT`
-    percentiles (what the screen shows of it), for `gray8`.
-    """
-    black, white = np.percentile(image, [LOW_PERCENT, HIGH_PERCENT])
-    span = max(float(white) - float(black), 1e-12)
-    scaled = np.clip((image - black) / span, 0.0, 1.0)
-
-    return (scaled * 65535 + 0.5).astype(np.uint16)
-
-
-def gray8(levels: np.ndarray, gamma: float, brightness: float) -> np.ndarray:
-    """The 16-bit `levels` shown: raised to `gamma`, times `brightness`."""
-    ramp = np.linspace(0.0, 1.0, 65536) ** gamma * brightness
-    table = np.clip(ramp * 255 + 0.5, 0, 255).astype(np.uint8)
-
-    return np.ascontiguousarray(table[levels])
 
 
 def _log_value(value: float, low: float, high: float, steps: int) -> int:
@@ -425,252 +364,6 @@ class _Loader(QThread):
             self.loaded.emit(("failed", f"{type(error).__name__}: {error}"))
 
 
-class CellCanvas(QWidget):
-    """
-    The mean image and the outlines on it. The wheel zooms at the pointer
-    and a drag pans; `clicked(row, column)` gives the pixel clicked.
-    `shapes` are what is drawn over the image: `(outline, box, kind)`, in
-    image units, with `kind` one of `COLORS`, `-dashed` added for a dashed
-    line; `cross` the pixel the selected cell grows from, when it has no
-    pixels; `message` shows while there is no image. `viewed` fires when the
-    part of the image shown changes (a zoom, a pan, a new size).
-    """
-
-    clicked = Signal(int, int)
-    viewed = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.image: None | QImage = None
-        self.zoom = 1.0
-        self.center = QPointF(0.5, 0.5)
-        self.shapes: list[tuple[QPainterPath, QRectF, str]] = []
-        self.cross: None | tuple[int, int] = None
-        self.outlines = True
-        self.message = ""
-        self._press: None | QPointF = None
-        self._dragged = False
-        self.setMinimumSize(320, 320)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-
-    def set_image(self, gray: np.ndarray) -> None:
-        height, width = gray.shape
-        self.image = QImage(
-            gray.data, width, height, width, QImage.Format.Format_Grayscale8
-        ).copy()  # the array goes away
-        self.update()
-
-    def fit(self) -> None:
-        self.zoom = 1.0
-        self.center = QPointF(0.5, 0.5)
-        self.update()
-        self.viewed.emit()
-
-    def source_rect(self) -> QRectF:
-        """
-        The part of the image shown, at the zoom and center. Zoomed in, it
-        widens (or heightens) to the shape of the canvas, as far as the image
-        goes, so the canvas is filled.
-        """
-        if self.image is None:
-            return QRectF()
-
-        width, height = self.image.width(), self.image.height()
-        w, h = width / self.zoom, height / self.zoom
-
-        if self.zoom > 1 and self.width() > 0 and self.height() > 0:
-            shape = self.width() / self.height()
-
-            if w / h < shape:
-                w = min(width, h * shape)
-            else:
-                h = min(height, w / shape)
-
-        x = min(max(self.center.x() * width - w / 2, 0), width - w)
-        y = min(max(self.center.y() * height - h / 2, 0), height - h)
-
-        return QRectF(x, y, w, h)
-
-    def target_rect(self) -> QRectF:
-        """Where the image goes in the canvas: as large as fits, in shape."""
-        inner, source = QRectF(self.rect()), self.source_rect()
-
-        if source.isEmpty() or inner.isEmpty():
-            return inner
-
-        scale = min(inner.width() / source.width(), inner.height() / source.height())
-        w, h = source.width() * scale, source.height() * scale
-
-        return QRectF(
-            inner.x() + (inner.width() - w) / 2,
-            inner.y() + (inner.height() - h) / 2,
-            w,
-            h,
-        )
-
-    def image_point(self, position: QPointF) -> None | QPointF:
-        """Where a canvas point is on the image (in pixels), if on it."""
-        target, source = self.target_rect(), self.source_rect()
-
-        if self.image is None or not target.contains(position):
-            return None
-
-        return QPointF(
-            source.x() + (position.x() - target.x()) / target.width() * source.width(),
-            source.y()
-            + (position.y() - target.y()) / target.height() * source.height(),
-        )
-
-    def canvas_point(self, row: float, column: float) -> QPointF:
-        """Where a point of the image (in pixels) is on the canvas."""
-        target, source = self.target_rect(), self.source_rect()
-
-        return QPointF(
-            target.x() + (column - source.x()) / source.width() * target.width(),
-            target.y() + (row - source.y()) / source.height() * target.height(),
-        )
-
-    def paintEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0))
-
-        if self.image is None:
-            painter.setPen(QColor(220, 220, 220))
-            painter.drawText(
-                QRectF(self.rect()).adjusted(24, 24, -24, -24),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                self.message,
-            )
-            painter.end()
-            return
-
-        target, source = self.target_rect(), self.source_rect()
-        scale = target.width() / source.width()
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, scale < 1)
-        painter.drawImage(target, self.image, source)
-
-        if self.outlines:
-            painter.save()
-            painter.setClipRect(target)
-            painter.setTransform(
-                QTransform(
-                    scale,
-                    0,
-                    0,
-                    target.height() / source.height(),
-                    target.x() - source.x() * scale,
-                    target.y() - source.y() * target.height() / source.height(),
-                )
-            )
-
-            pens: dict[str, QPen] = {}
-
-            for path, box, kind in self.shapes:
-                if box.intersects(source):
-                    if kind not in pens:
-                        pens[kind] = self._pen(kind, scale)
-
-                    painter.setPen(pens[kind])
-                    painter.drawPath(path)
-
-            painter.restore()
-
-            if self.cross is not None:
-                at = self.canvas_point(self.cross[0] + 0.5, self.cross[1] + 0.5)
-                painter.setPen(QPen(QColor(COLORS["selected"]), OUTLINE_PX * 1.8))
-                painter.drawLine(at - QPointF(CROSS_PX, 0), at + QPointF(CROSS_PX, 0))
-                painter.drawLine(at - QPointF(0, CROSS_PX), at + QPointF(0, CROSS_PX))
-
-        painter.end()
-
-    @staticmethod
-    def _pen(kind: str, scale: float) -> QPen:
-        """
-        The pen of the outlines of `kind`, in image units at `scale` (screen
-        points per pixel): as wide at every zoom and on every screen (a
-        cosmetic pen would be thinner on a high-density one).
-        """
-        name, _, dashed = kind.partition("-")
-        width = OUTLINE_PX * (1.8 if name == "selected" else 1.0) / scale
-        pen = QPen(QColor(COLORS[name]), width)
-
-        if dashed:
-            pen.setDashPattern([3, 2])  # in widths
-
-        return pen
-
-    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        at = self.image_point(event.position())
-
-        if at is None or not event.angleDelta().y():
-            return
-
-        step = ZOOM_STEP if event.angleDelta().y() > 0 else 1 / ZOOM_STEP
-        old, new = self.zoom, min(max(self.zoom * step, 1.0), MAX_ZOOM)
-        point = QPointF(at.x() / self.image.width(), at.y() / self.image.height())
-
-        # The point under the pointer stays under it
-        c = self.center
-        self.center = QPointF(
-            point.x() + (c.x() - point.x()) * old / new,
-            point.y() + (c.y() - point.y()) * old / new,
-        )
-        self.zoom = new
-        self._clamp()
-        event.accept()
-
-    def _clamp(self) -> None:
-        half = 0.5 / self.zoom
-        c = self.center
-        self.center = QPointF(
-            min(max(c.x(), half), 1 - half), min(max(c.y(), half), 1 - half)
-        )
-        self.update()
-        self.viewed.emit()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        super().resizeEvent(event)
-        self.viewed.emit()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._press = event.position()
-            self._dragged = False
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        if self._press is None or self.image is None:
-            return
-
-        moved = event.position() - self._press
-
-        if abs(moved.x()) + abs(moved.y()) < DRAG_PX and not self._dragged:
-            return
-
-        self._dragged = True
-        self._press = event.position()
-        target, source = self.target_rect(), self.source_rect()
-
-        if target.width() and target.height():
-            self.center = self.center - QPointF(
-                moved.x() / target.width() * source.width() / self.image.width(),
-                moved.y() / target.height() * source.height() / self.image.height(),
-            )
-            self._clamp()
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        if self._press is not None and not self._dragged:
-            at = self.image_point(event.position())
-
-            if at is not None:
-                row = min(int(at.y()), self.image.height() - 1)
-                column = min(int(at.x()), self.image.width() - 1)
-                self.clicked.emit(row, column)
-
-        self._press = None
-        self._dragged = False
-
-
 class _NoWheel(QObject):
     """Swallows the wheel events of what it is installed on."""
 
@@ -787,7 +480,9 @@ class CurationWindow(QWidget):
     `mean`, with the edits kept in the file `draft` on this computer.
     Submit calls `submit(curated, counts)` with the ROIs as they stand
     (`Curated`) and their counts (`count_lines`); without `submit` there is
-    no Submit. `closed` fires as the window closes.
+    no Submit. The trace page reads the newest traces of the group in the
+    main folder `main_folder` (of `project`, if any); without it there is
+    none. `closed` fires as the window closes.
     """
 
     closed = Signal()
@@ -801,6 +496,8 @@ class CurationWindow(QWidget):
         draft: Path,
         parent=None,
         submit=None,
+        main_folder: None | Path = None,
+        project: None | str = None,
     ):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
@@ -811,6 +508,8 @@ class CurationWindow(QWidget):
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = Path(draft)
         self.submit = submit
+        self.main_folder = None if main_folder is None else Path(main_folder)
+        self.project = project
         self.found: None | Candidates = None
         self.curation: None | Curation = None
         self.levels: None | np.ndarray = None  # the mean image (`levels16`)
@@ -838,24 +537,26 @@ class CurationWindow(QWidget):
         self.canvas.viewed.connect(self._place_help)
         self.line = QLabel("")  # what the last click did, or what went wrong
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.traces = TracesPage()
+        self.traces.selection_changed.connect(self._enable)
+        self.trace_help = self._help_card(self.traces.canvas, trace_page=True)
+        self.traces.canvas.viewed.connect(self._place_help)
 
-        view = QVBoxLayout()
-        view.setContentsMargins(0, 0, 0, 0)
-        view.setSpacing(0)
-        view.addWidget(self._legend())
-        view.addWidget(self.canvas, stretch=1)
-        stage = QHBoxLayout()
-        stage.setContentsMargins(0, 0, 0, 0)
-        stage.setSpacing(0)
-        stage.addLayout(view, stretch=1)
-        stage.addWidget(self._toolbar())
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._curate_page())
+        self.pages.addWidget(self.traces)
+        middle = QHBoxLayout()
+        middle.setContentsMargins(0, 0, 0, 0)
+        middle.setSpacing(0)
+        middle.addWidget(self._steps())
+        middle.addWidget(self.pages, stretch=1)
+        middle.addWidget(self._toolbar())
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 0, 6)
-        layout.addLayout(stage, stretch=1)
-        layout.addWidget(self._controls())
-        layout.addLayout(self._status())
+        layout.setContentsMargins(0, 8, 0, 6)
+        layout.addLayout(middle, stretch=1)
 
         self._shortcuts()
+        self._show_image()  # the trace page takes the look of the image
         self._enable()
         self.resize(1300, 850)
 
@@ -875,9 +576,26 @@ class CurationWindow(QWidget):
 
         return timer
 
-    def _toolbar(self) -> QWidget:
-        """The tools, on a bar at the right, as the other windows have them."""
-        bar = QToolBar("ROIs")
+    def _curate_page(self) -> QWidget:
+        """The image and its legend, its controls under it, and the status."""
+        view = QVBoxLayout()
+        view.setContentsMargins(0, 0, 0, 0)
+        view.setSpacing(0)
+        view.addWidget(self._legend())
+        view.addWidget(self.canvas, stretch=1)
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addLayout(view, stretch=1)
+        column.addWidget(self._controls())
+        column.addLayout(self._status())
+
+        return page
+
+    @staticmethod
+    def _bar(name: str) -> tuple[QToolBar, QWidget]:
+        """A vertical bar of icons, as the other windows have them."""
+        bar = QToolBar(name)
         bar.setOrientation(Qt.Orientation.Vertical)
         bar.setMovable(False)
         bar.setIconSize(QSize(style.BAR_ICON_PX, style.BAR_ICON_PX))
@@ -887,6 +605,26 @@ class CurationWindow(QWidget):
         column.setContentsMargins(*style.BAR_MARGINS)
         column.addWidget(bar)
 
+        return bar, holder
+
+    def _steps(self) -> QWidget:
+        """The steps, on a bar at the left (Traces only with a main folder)."""
+        bar, holder = self._bar("Steps")
+        self.steps = QActionGroup(self)
+
+        for step, name in ((CURATE_STEP, "curate"), (TRACES_STEP, "traces")):
+            action = self._action(bar, name, lambda step=step: self.show_step(step))
+            action.setCheckable(True)
+            self.steps.addAction(action)
+
+        self.steps.actions()[CURATE_STEP].setChecked(True)
+        self.steps.actions()[TRACES_STEP].setEnabled(self.main_folder is not None)
+
+        return holder
+
+    def _toolbar(self) -> QWidget:
+        """The tools, on a bar at the right, as the other windows have them."""
+        bar, holder = self._bar("ROIs")
         self.undo_action = self._action(bar, "undo", self.undo)
         self.redo_action = self._action(bar, "redo", self.redo)
         bar.addSeparator()
@@ -903,13 +641,20 @@ class CurationWindow(QWidget):
             bar, "show-dropped", lambda _: self.redraw(), checked=False
         )
         bar.addSeparator()
-        self._action(bar, "fit", self.canvas.fit)
+        self._action(bar, "fit", lambda: self.pages.currentWidget().canvas.fit())
         # A menu, which I opens too (`_shortcuts`)
         self.image_action = self._action(bar, "image", None)
         self.image_action.setMenu(self._image_menu())
         self.image_button = bar.widgetForAction(self.image_action)
         self.image_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.image_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
+        bar.addSeparator()
+        self.select_action = self._action(bar, "select-all", self.traces.select_all)
+        # Esc has a shortcut of its own (`_escape`), so none here
+        self.clear_action = self._action(bar, "clear-focus", None)
+        self.clear_action.triggered.connect(
+            lambda _=False: self.traces.clear_selection()
+        )
         bar.addSeparator()
         self.help_action = self._action(bar, "help", self._show_help, checked=False)
 
@@ -932,10 +677,10 @@ class CurationWindow(QWidget):
     ) -> QAction:
         """
         A bar button doing `then`, with the icon `name` and its shortcut and
-        title in `KEYS` (or `title`, with no shortcut), both in its tooltip;
-        a toggle when `checked` says how it starts.
+        title in `ALL_KEYS` (or `title`, with no shortcut), both in its
+        tooltip; a toggle when `checked` says how it starts.
         """
-        key, title = KEYS.get(name, ("", title))
+        key, title = ALL_KEYS.get(name, ("", title))
         action = QAction(icon(name), title, self)
         action.setToolTip(self._tip(name) if key else title)
 
@@ -1022,8 +767,11 @@ class CurationWindow(QWidget):
 
         return row
 
-    def _help_card(self, parent: QWidget) -> QFrame:
-        """The shortcuts and what the mouse does, in the middle of the image."""
+    def _help_card(self, parent: QWidget, trace_page: bool = False) -> QFrame:
+        """
+        The shortcuts and what the mouse does, in the middle of the image:
+        of the curation, or with `trace_page`, of the traces.
+        """
         card = _Help(parent)
         card.setObjectName("help")
         card.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
@@ -1043,8 +791,16 @@ class CurationWindow(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(5)
-        keys = [(_native(key), text, "key") for key, text in KEYS.values()]
-        mouse = [(word, text, "") for word, text in MOUSE]
+        if trace_page:
+            shown = [*TRACE_KEYS.values(), *(KEYS[name] for name in SHARED)]
+            shown += STEPS.values()
+        else:
+            shown = [*KEYS.values(), *STEPS.values()]
+
+        keys = [(_native(key), text, "key") for key, text in shown]
+        mouse = [
+            (word, text, "") for word, text in (TRACE_MOUSE if trace_page else MOUSE)
+        ]
 
         for row, entry in enumerate([*keys, None, *mouse]):
             if entry is None:  # a gap between the keys and the mouse
@@ -1154,8 +910,8 @@ class CurationWindow(QWidget):
 
     @staticmethod
     def _tip(name: str) -> str:
-        """The tooltip of `KEYS[name]`: what it does, and its key."""
-        key, title = KEYS[name]
+        """The tooltip of `ALL_KEYS[name]`: what it does, and its key."""
+        key, title = ALL_KEYS[name]
 
         return f"{title} ({_native(key)})"
 
@@ -1187,17 +943,24 @@ class CurationWindow(QWidget):
         return slider
 
     def _shortcuts(self) -> None:
+        """The keys of no button; all but Esc and I only curate (`_enable`)."""
+        self.curate_keys = []
+
         for key, do in (
             ("Esc", self._escape),
+            ("I", self.image_button.showMenu),
             ("Delete", self.toggle_rejection),
             ("Backspace", self.toggle_rejection),
             ("[", lambda: self.nudge(-1)),
             ("]", lambda: self.nudge(1)),
             ("T", self.follow_threshold),
             ("B", self.use_basin.trigger),
-            ("I", self.image_button.showMenu),
         ):
-            QShortcut(QKeySequence(key), self).activated.connect(do)
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(do)
+
+            if key not in ("Esc", "I"):
+                self.curate_keys.append(shortcut)
 
     # ----------------------------------------------------------------- #
     # Loading
@@ -1275,10 +1038,13 @@ class CurationWindow(QWidget):
         return f"Could not read the candidates: {text}"
 
     def _show_image(self) -> None:
+        """The mean image, on both pages, at the gamma and brightness set."""
+        look = (self.gamma.value() * LEVEL_STEP, self.brightness.value() * LEVEL_STEP)
+
         if self.levels is not None:
-            gamma = self.gamma.value() * LEVEL_STEP
-            brightness = self.brightness.value() * LEVEL_STEP
-            self.canvas.set_image(gray8(self.levels, gamma, brightness))
+            self.canvas.set_image(gray8(self.levels, *look))
+
+        self.traces.show_image(look)
 
     # ----------------------------------------------------------------- #
     # Changing
@@ -1349,9 +1115,14 @@ class CurationWindow(QWidget):
         self.changed()
 
     def _escape(self) -> None:
-        """Esc: put the shortcuts away, or else let the selected cell go."""
+        """
+        Esc: put the shortcuts away, or else let the selected cell go (on
+        the trace page, every ROI selected).
+        """
         if self.help_action.isChecked():
             self.help_action.setChecked(False)
+        elif self.pages.currentIndex() == TRACES_STEP:
+            self.traces.clear_selection()
         else:
             self.select(None)
 
@@ -1479,8 +1250,10 @@ class CurationWindow(QWidget):
             self.max_area.setValue(edits.max_um2 or 0.0)
 
     def _outlines_toggled(self, on: bool) -> None:
-        self.canvas.outlines = on
-        self.canvas.update()
+        """The outlines on both pages (and the fills of the trace page)."""
+        for canvas in (self.canvas, self.traces.canvas):
+            canvas.outlines = on
+            canvas.update()
 
     def say(self, text: str) -> None:
         self.line.setText(text)
@@ -1676,31 +1449,67 @@ class CurationWindow(QWidget):
         self._card_sized = True
 
     def _show_help(self, on: bool) -> None:
-        self.help.setVisible(on)
+        """The shortcuts card of the page shown (`trace_help` or `help`)."""
+        tracing = self.pages.currentIndex() == TRACES_STEP
+        self.help.setVisible(on and not tracing)
+        self.trace_help.setVisible(on and tracing)
         self._place_help()
 
     def _place_help(self) -> None:
         """The shortcuts card, in the middle of the image."""
-        if self.help.isVisible():
-            self.help.adjustSize()
-            x = (self.canvas.width() - self.help.width()) // 2
-            y = (self.canvas.height() - self.help.height()) // 2
-            self.help.move(max(x, 0), max(y, 0))
-            self.help.raise_()
+        for card in (self.help, self.trace_help):
+            if card.isVisible():
+                canvas = card.parentWidget()
+                card.adjustSize()
+                x = (canvas.width() - card.width()) // 2
+                y = (canvas.height() - card.height()) // 2
+                card.move(max(x, 0), max(y, 0))
+                card.raise_()
+
+    def show_step(self, step: int) -> None:
+        """
+        Show `step`: the curation, or the traces, read from the newest file
+        of the group (again when there is a newer one).
+        """
+        if step == TRACES_STEP and self.main_folder is None:
+            step = CURATE_STEP
+
+        self.help_action.setChecked(False)
+        self.pages.setCurrentIndex(step)
+        self.steps.actions()[step].setChecked(True)
+
+        if step == TRACES_STEP:
+            path = newest_roi_traces(self.main_folder, self.project, self.group_id)
+
+            if path is None:
+                self.traces.missing(self.group_id)
+            else:
+                self.traces.load(path, self.main_folder, self.mean)
+
+        self._enable()
 
     def _enable(self) -> None:
-        ready = self.curation is not None
+        """Each tool as the page shown and what it shows allow."""
+        curating = self.pages.currentIndex() == CURATE_STEP
+        tracing = not curating and self.traces.traces is not None
+        self.select_action.setEnabled(tracing)
+        self.clear_action.setEnabled(tracing and bool(self.traces.selected))
+
+        for shortcut in self.curate_keys:
+            shortcut.setEnabled(curating)
+
+        for action in (self.show_rejected, self.show_excluded, self.show_dropped):
+            action.setEnabled(curating)
+
+        ready = curating and self.curation is not None
         picked = ready and self.selected is not None
         has_cell = picked and self.selected in self.curation.cells
 
-        for control in (
-            self.threshold,
-            self.min_area,
-            self.max_area,
-            self.brightness,
-            self.gamma,
-        ):
+        for control in (self.threshold, self.min_area, self.max_area):
             control.setEnabled(ready)
+
+        for control in (self.brightness, self.gamma):
+            control.setEnabled(ready or tracing)
 
         own = picked and self.selected in self.curation.edits.sizes
         grown = picked and self.curation.from_image(self.selected)
@@ -1708,8 +1517,8 @@ class CurationWindow(QWidget):
         self.reject.setEnabled(has_cell)
         self.follow.setEnabled(own and not grown)
         self.use_basin.setEnabled(picked and self.selected <= self.curation.basin_count)
-        self.undo_action.setEnabled(bool(self.undo_stack))
-        self.redo_action.setEnabled(bool(self.redo_stack))
+        self.undo_action.setEnabled(curating and bool(self.undo_stack))
+        self.redo_action.setEnabled(curating and bool(self.redo_stack))
         kept = ready and any(cell.kept for cell in self.curation.cells.values())
         self.submit_action.setEnabled(self.submit is not None and kept)
 
@@ -1755,5 +1564,6 @@ class CurationWindow(QWidget):
         self._settle()
         self.save_draft()
         self.loader.wait()
+        self.traces.wait()
         self.closed.emit()
         super().closeEvent(event)
