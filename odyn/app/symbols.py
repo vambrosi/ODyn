@@ -128,6 +128,7 @@ GLYPHS = {
     # The ROI curation window (`curation_window`), and its trace page
     "curate": ("draw", "", "c"),
     "traces": ("earthquake", "", "t"),
+    "average": ("timer_off", "", "a"),
     "redo": ("redo", "", ">"),
     "outlines": ("bubble_chart", "", "o"),
     "show-rejected": ("block", "visibility", "r"),

@@ -1,8 +1,10 @@
 """
 `odyn.app.traces_page`, offscreen: the trace page of the curation window,
-on a traces file written by hand (ten ROIs, from the most inhibited to the
-most excited, in two programs), with its conditions, odors, and measures,
-the colors of the responses, the selection, and the steps of the window.
+on a traces file written by hand (ten ROIs, in two programs, two odors
+each), with its conditions, odors, and parts, the colors of the responses,
+the order of the heatmap and the ranges of the plots (the same for every
+odor and condition), the selection, the time on the map, and the steps and
+keys of the window.
 """
 
 import json
@@ -19,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtGui import QColor, QKeySequence
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -32,17 +34,24 @@ from odyn.app.traces_page import (  # noqa: E402
     ABOVE,
     ALL_TRIALS,
     BELOW,
+    CELL,
+    CORRECTED,
     MIDDLE,
+    NEUROPIL,
     NO_TRACES,
     OLD_TRACES,
+    OVERALL,
     TWO_CONDITIONS,
     TracesPage,
     conditions,
     diverging,
+    grays,
+    kept_span,
     load,
     odor_trials,
+    part_signals,
     rounded_up,
-    trial_signals,
+    strips,
 )
 from odyn.groups import RoiTraces  # noqa: E402
 from odyn.segmentation import Curated, Edits, write_table  # noqa: E402
@@ -51,6 +60,30 @@ from test_curation_window import files  # noqa: E402
 HEIGHT, WIDTH = 20, 62
 ROIS = 10
 TIMES = (np.arange(10) - 4) / 2  # 4 frames before the odor, at 2 Hz
+
+# The z-scores while the odor is on, of the cell and the corrected (a = 0.7)
+# of ROI `i` (see `write_traces`), and of the neuropil of every ROI
+SPREAD = np.std([0, 1, 0, 1], ddof=1)
+CORRECTED_SPREAD = np.std([93, 93.86, 93, 93.86], ddof=1)
+
+
+def change(i, odor="eugenol", condition=0):
+    """How much ROI `i` changes while `odor` is on, in `condition`."""
+    sign = 1 if odor == "eugenol" else -1
+    scale = 1 if condition == 0 else -0.5
+
+    return sign * scale * 2 * (i - 4.5)
+
+
+def cell_z(i, odor="eugenol", condition=0):
+    return (change(i, odor, condition) - 0.5) / SPREAD
+
+
+def corrected_z(i, odor="eugenol", condition=0):
+    return (change(i, odor, condition) - 0.78) / CORRECTED_SPREAD
+
+
+NEUROPIL_Z = 0.4 / np.std([10, 10.2, 10, 10.2], ddof=1)
 
 
 @pytest.fixture(scope="module")
@@ -61,11 +94,14 @@ def app():
 def write_traces(folder, version=2, call_id=5, neuropils=None) -> str:
     """
     A traces file of group 1 in `folder/outputs`, and its mask and mean image
-    in `folder`: ten ROIs of 2 x 2 pixels in a row, each steady while the
-    odor is off and from 9 under to 9 over it while on, the first lowest;
-    four trials, the first two in program 7 and the last two in program 5,
-    which ran later, of eugenol and Acetophenone in turn. With `neuropils`,
-    how many pixels the neuropil of each ROI had.
+    in `folder`: ten ROIs of 2 x 2 pixels in a row; four trials, the first
+    two in program 7 and the last two in program 5, which ran later, of
+    eugenol and Acetophenone in turn. Every ROI is 100 and 101 in turn
+    before the odor, and while it is on, 100 plus `change`: in the first
+    program, from 9 under to 9 over for eugenol (the first lowest), the
+    other way round for Acetophenone, and in the second, half of each the
+    other way. The neuropil of each is 10 and 10.2 in turn, then 10.5. With
+    `neuropils`, how many pixels the neuropil of each ROI had.
     """
     labels = np.zeros((HEIGHT, WIDTH), np.uint32)
 
@@ -88,10 +124,16 @@ def write_traces(folder, version=2, call_id=5, neuropils=None) -> str:
     )
     tifffile.imwrite(folder / "mean.tif", np.arange(HEIGHT * WIDTH).reshape(HEIGHT, -1))
 
-    # Before the odor 100 and 101 in turn; while on, 100 - 9 to 100 + 9
     F = np.zeros((4, len(TIMES), ROIS), np.float32)
     F[:, :4, :] = 100 + np.array([0, 1, 0, 1])[None, :, None]
-    F[:, 4:, :] = 100 + 2 * (np.arange(ROIS) - 4.5)
+    Fneu = np.zeros_like(F)
+    Fneu[:, :4, :] = 10 + np.array([0, 0.2, 0, 0.2])[None, :, None]
+    Fneu[:, 4:, :] = 10.5
+
+    for trial, (odor, condition) in enumerate(
+        [("eugenol", 0), ("Acetophenone", 0), ("eugenol", 1), ("Acetophenone", 1)]
+    ):
+        F[trial, 4:, :] = 100 + change(np.arange(ROIS), odor, condition)
 
     outputs = folder / "outputs"
     outputs.mkdir(exist_ok=True)
@@ -99,7 +141,7 @@ def write_traces(folder, version=2, call_id=5, neuropils=None) -> str:
 
     with h5py.File(path, "w") as handle:
         handle.create_dataset("F", data=F)
-        handle.create_dataset("Fneu", data=np.full_like(F, 10.0))
+        handle.create_dataset("Fneu", data=Fneu)
         handle.create_dataset("times", data=TIMES)
         handle.create_dataset("acq_ids", data=np.array([1, 2, 3, 4]))
         handle.create_dataset("roi_labels", data=np.arange(1, ROIS + 1))
@@ -177,18 +219,30 @@ def test_the_trials_are_split_by_program_in_the_order_they_ran(tmp_path):
     assert name == ALL_TRIALS and everything.all()
 
 
-def test_each_trial_is_measured_against_its_frames_before_the_odor(tmp_path):
+def test_each_part_is_measured_against_its_frames_before_the_odor(tmp_path):
     traces = RoiTraces.read(write_traces(tmp_path))
+    cell, neuropil, corrected = (
+        part_signals(traces, part, "z-score", 0.7)
+        for part in (CELL, NEUROPIL, CORRECTED)
+    )
 
-    # F minus 0.7 of 10, against its mean before the odor (100.5 - 7)
-    change = trial_signals(traces, "ΔF", 0.7)
-    np.testing.assert_allclose(change[0, :4, 0], [-0.5, 0.5, -0.5, 0.5])
-    np.testing.assert_allclose(change[0, 4:, 9], 9 - 0.5)
+    # Each trial against its own frames before the odor: the cell, the
+    # neuropil, and the cell less 0.7 of the neuropil
+    np.testing.assert_allclose(cell[0, :4, 9], np.array([-0.5, 0.5] * 2) / SPREAD)
+    np.testing.assert_allclose(cell[0, 4:, 9], cell_z(9), rtol=1e-4)
+    np.testing.assert_allclose(neuropil[:, 4:, :], NEUROPIL_Z, rtol=1e-4)
+    np.testing.assert_allclose(
+        corrected[1, 4:, 0], corrected_z(0, "Acetophenone"), rtol=1e-4
+    )
+    np.testing.assert_allclose(corrected, traces.z_scores(neuropil=0.7))
 
-    # The same in units of how much it varies then
-    z = trial_signals(traces, "z-score", 0.7)
-    np.testing.assert_allclose(z, traces.z_scores(neuropil=0.7))
-    np.testing.assert_allclose(z[0, 4, 9], 8.5 / np.std([0, 1, 0, 1], ddof=1))
+    # A range holds the means of every group of trials, and the middle of
+    # the trials, with 0 in it, padded; at the least `least`
+    groups = [np.array([0]), np.array([1])]
+    low, high = kept_span(cell[:, :, [9]], groups)
+    assert low < cell_z(9, "Acetophenone") < cell_z(9) < high
+    assert kept_span(np.full((2, 3), np.nan), groups) is None
+    assert kept_span(np.zeros((2, 3)), groups, least=(-2, 10)) == (-2.6, 10.6)
 
 
 def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
@@ -207,37 +261,142 @@ def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
         1.0,
     ]
 
+    # The strips go from dark to light over a range of their own
+    shades = grays(np.array([-1.0, 0.0, 0.5, 1.0, 2.0, np.nan]), 0.0, 1.0)[:, 0]
+    assert list(shades) == [0x38, 0x38, 0x8F, 0xE6, 0xE6, 0]
+
 
 def test_the_page_shows_the_rois_by_response(app, tmp_path):
     page = loaded(app, TracesPage(), tmp_path)
     assert [page.condition.itemText(i) for i in range(2)] == list(TWO_CONDITIONS)
     assert page.odor.currentText() == "Acetophenone (1)"
+    assert [page.measure.itemText(i) for i in range(page.measure.count())] == [
+        "z-score"
+    ]
     assert page.neuropil_line.text() == "0.70"
 
-    # The most excited at the top of the heatmap, and the colors go as far
-    # as the largest responses (of every odor and condition)
-    assert list(page.heatmap.order) == list(range(ROIS - 1, -1, -1))
-    largest = 9.5 / np.std([0, 1, 0, 1], ddof=1)  # z of the first ROI
-    assert page.shown["limit"] == rounded_up(largest) == 20.0
+    # Sorted by the response to the odor shown, in the first condition: the
+    # first ROI goes up most for Acetophenone. The colors go as far as the
+    # largest response to any odor in any condition
+    assert list(page.heatmap.order) == list(range(ROIS))
+    assert page.shown["limit"] == rounded_up(abs(corrected_z(0))) == 20.0
     np.testing.assert_allclose(page.shown["window"], (0.0, 2.0))
 
-    # On the map, the first ROI blue and the last red, over the image
+    # On the map, the first ROI red and the last blue, over the image
     overlay = page.canvas.overlay
     first, last = overlay.pixelColor(2, 2), overlay.pixelColor(2 + 6 * 9, 2)
-    assert first.blue() > first.red() and last.red() > last.blue()
+    assert first.red() > first.blue() and last.blue() > last.red()
     assert overlay.pixelColor(0, 10).alpha() == 0  # no ROI there
+    assert page.canvas.caption == "Response (0–2.0 s)"
     assert page.line.text() == (
         "1 trial, odor on for 2.0 s; 10 ROIs submitted by alice on 2026-12-01 "
         "at 09:30"
     )
 
-    # ΔF changes the heatmap, not the order; no neuropil out changes neither
-    page.measure.setCurrentText("ΔF")
+    # The strips: the area, and the neuropil over the brightness
+    [(area, areas, unit, _), (ratio, ratios, _, span)] = strips(page.traces)
+    assert (area, unit, ratio, span) == ("Area", "µm²", "Fneu/F", (0.0, 1.0))
+    assert areas[2] == 12.0 and 0.09 < ratios[0] < 0.11
+
+
+def test_the_heatmap_keeps_the_order_of_its_reference(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    up = list(range(ROIS))  # the first ROI first: Acetophenone
+
+    # The odor shown sorts it, in the first condition whatever is shown
+    page.odor.setCurrentIndex(page.odor.findData("eugenol"))
     page.refresh()
-    assert page.heatmap.measure == "ΔF" and page.shown["limit"] == 10.0
+    assert list(page.heatmap.order) == up[::-1]
+    page.condition.setCurrentIndex(1)  # where eugenol does the opposite
+    assert list(page.heatmap.order) == up[::-1]
+
+    # The condition shown, or an odor of its own
+    page.sort_condition.setCurrentIndex(page.sort_condition.findData(None))
+    page.refresh()
+    assert list(page.heatmap.order) == up
+    page.sort_condition.setCurrentIndex(1)
+    page.sort_odor.setCurrentIndex(page.sort_odor.findData("Acetophenone"))
+    page.refresh()
+    assert list(page.heatmap.order) == up
+
+    # Each ROI by its largest response to any odor, up or down: the least
+    # changing first, as the larger of each pair goes down
+    page.sort_odor.setCurrentIndex(page.sort_odor.findData(OVERALL))
+    page.refresh()
+    assert list(page.heatmap.order) == [4, 5, 3, 6, 2, 7, 1, 8, 0, 9]
+
+    # The slider never shuffles the rows: not worked out again
+    kept = page.heatmap.order
     page.neuropil.setValue(0)
     page.refresh()
-    assert list(page.heatmap.order) == list(range(ROIS - 1, -1, -1))
+    assert page.heatmap.order is kept
+
+
+def test_the_plots_keep_their_ranges_for_every_odor_and_condition(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    page.pick(9)
+    ranges = list(page.plots.ranges)
+
+    # The cell and the corrected share theirs, which holds every response of
+    # the ROI; the neuropil has its own, and the wheel holds -2 to 10
+    assert ranges[0] == ranges[2]
+    assert ranges[0][0] < corrected_z(9, "Acetophenone") < corrected_z(9) < ranges[0][1]
+    assert ranges[1] != ranges[0] and ranges[1][1] > NEUROPIL_Z
+    assert ranges[3][0] < -2 and ranges[3][1] > 10
+
+    for condition in (0, 1):
+        page.condition.setCurrentIndex(condition)
+
+        for odor in range(page.odor.count()):
+            page.odor.setCurrentIndex(odor)
+            page.refresh()
+            assert page.plots.ranges == ranges
+
+    # Each plot: the trials of the ROI under their mean, lighter
+    assert [row.label for row in page.plots.rows] == [
+        CELL,
+        NEUROPIL,
+        CORRECTED,
+        "Wheel (cm/s)",
+    ]
+    assert [line.name for line in page.plots.rows[2].lines] == ["", "ROI 10"]
+    assert [name for _, name in page.plots.legend] == ["ROI 10", "Trials"]
+    assert page.plots.unit == "z-score"
+
+
+def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    page.resize(1000, 700)
+    page.show()
+    app.processEvents()
+
+    # A click on the plots, at their left end: the first frame
+    area = page.plots._areas()[0]
+    QTest.mouseClick(
+        page.plots,
+        Qt.MouseButton.LeftButton,
+        pos=area.center().toPoint() - QPoint(int(area.width() / 2) - 1, 0),
+    )
+    assert page.moment == 0
+
+    # Before the odor, every ROI is a little over 0, the last too
+    page.plots.moment_picked.emit(1)
+    assert (page.moment, page.heatmap.moment, page.plots.moment) == (1, 1, 1)
+    assert page.canvas.caption == "At −1.50 s"
+    last = page.canvas.overlay.pixelColor(2 + 6 * 9, 2)
+    assert last.red() > last.blue()
+
+    # A frame on, or back; and back to the response
+    page.step_moment(1)
+    assert page.moment == 2
+    page.step_moment(-5)
+    assert page.moment == 0
+    page.show_response()
+    assert page.moment is None and page.canvas.caption == "Response (0–2.0 s)"
+
+    # From the response, a step goes to the odor onset
+    page.step_moment(1)
+    assert page.traces.times[page.moment] == 0.0
 
 
 def test_rois_are_selected_on_the_map_and_the_heatmap(app, tmp_path):
@@ -265,10 +424,9 @@ def test_rois_are_selected_on_the_map_and_the_heatmap(app, tmp_path):
     assert page.selected == [3, 5, 1] and page.slots == {3: 0, 5: 2, 1: 1}
     assert set(page.heatmap.marks) == {3, 5, 1}
 
-    # Their plots: each ROI, and F, Fneu, and what is left of F
+    # Their plots: each ROI, with its trials
     legend = [name for _, name in page.plots.legend]
-    assert legend[:3] == ["ROI 4", "ROI 6", "ROI 2"]
-    assert legend[3:] == ["Trials", "F", "Fneu", "F − 0.70·Fneu"]
+    assert legend == ["ROI 4", "ROI 6", "ROI 2", "Trials"]
 
     # Past eight, each ROI is gray under their mean, and thin on the map
     page.select_all()
@@ -356,8 +514,24 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     QTest.keyClick(window, Qt.Key.Key_Escape)
     assert window.traces.selected == []
 
-    # Back to the curation, its tools again
+    # The arrows step the odor (round) and the time, and A goes back to the
+    # response; the odor even with a box of the page in focus
+    page = window.traces
+    QTest.keyClick(window, Qt.Key.Key_Down)
+    assert page.odor.currentText() == "eugenol (1)"
+    page.condition.setFocus()
+    QTest.keyClick(page.condition, Qt.Key.Key_Down)
+    assert page.odor.currentText() == "Acetophenone (1)"
+    assert page.condition.currentIndex() == 0
+    assert not window.average_action.isEnabled()
+    QTest.keyClick(window, Qt.Key.Key_Right)
+    assert page.moment == 4 and window.average_action.isEnabled()
+    QTest.keyClick(window, Qt.Key.Key_A)
+    assert page.moment is None and not window.average_action.isEnabled()
+
+    # Back to the curation, its tools again, and not the arrows
     QTest.keySequence(window, QKeySequence("Ctrl+1"))
     assert window.pages.currentIndex() == 0
     assert all(key.isEnabled() for key in window.curate_keys)
+    assert not any(key.isEnabled() for key in window.trace_keys)
     window.close()

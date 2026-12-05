@@ -177,9 +177,9 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
     legend = [label.text() for label in window.findChildren(QLabel)]
     assert all(text in legend for text in LEGEND.values())
 
-    # The bar: undo and redo, what is shown, the image, the selection of the
-    # trace page, and the shortcuts; Submit at its foot (with nothing to hand
-    # the ROIs to, hidden)
+    # The bar: undo and redo, what is shown, the image, the selection and
+    # the time of the trace page, and the shortcuts; Submit at its foot (with
+    # nothing to hand the ROIs to, hidden)
     groups = [[]]
     bars = window.findChildren(QToolBar)
     bar = next(bar for bar in bars if bar.windowTitle() == "ROIs")
@@ -199,7 +199,7 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
             "Show cells excluded by Cellpose",
         ],
         ["Show whole image", "Brightness and gamma"],
-        ["Select all ROIs", "Clear selection"],
+        ["Select all ROIs", "Clear selection", "Back to average"],
         ["Shortcuts", "Submit the ROIs"],
     ]
 

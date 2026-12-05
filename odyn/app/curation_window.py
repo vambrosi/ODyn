@@ -29,9 +29,10 @@ basin and the image.
   excluded by Cellpose violet, dashed.
 - **The bar at the right**, as in the other windows: undo and redo; the
   outlines and each dashed set, shown or hidden; fit, and the brightness and
-  gamma of the image; Select all and Clear selection, of the trace page;
-  the shortcuts (`KEYS`, on a card in the middle of the image); and Submit,
-  at its foot. The tools of no use on the page shown are greyed.
+  gamma of the image; Select all, Clear selection, and Back to average, of
+  the trace page; the shortcuts (`KEYS`, on a card in the middle of the
+  image); and Submit, at its foot. The tools of no use on the page shown
+  are greyed.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -178,11 +179,15 @@ STEPS = {
 TRACE_KEYS = {
     "select-all": ("Ctrl+A", "Select all ROIs"),
     "clear-focus": ("Esc", "Clear selection"),
+    "odors": ("Up, Down", "Previous or next odor"),
+    "frames": ("Left, Right", "Previous or next frame"),
+    "average": ("A", "Back to average"),
 }
 SHARED = ("outlines", "fit", "image", "help")
 TRACE_MOUSE = (
     ("Click", "Select a ROI, on map or heatmap"),
     ("Shift+click", "Add or remove a ROI"),
+    ("Click on plots", "Show that time on map"),
     ("Drag", "Pan the map"),
     ("Wheel", "Zoom the map"),
 )
@@ -538,7 +543,7 @@ class CurationWindow(QWidget):
         self.line = QLabel("")  # what the last click did, or what went wrong
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.traces = TracesPage()
-        self.traces.selection_changed.connect(self._enable)
+        self.traces.changed.connect(self._enable)
         self.trace_help = self._help_card(self.traces.canvas, trace_page=True)
         self.traces.canvas.viewed.connect(self._place_help)
 
@@ -655,6 +660,7 @@ class CurationWindow(QWidget):
         self.clear_action.triggered.connect(
             lambda _=False: self.traces.clear_selection()
         )
+        self.average_action = self._action(bar, "average", self.traces.show_response)
         bar.addSeparator()
         self.help_action = self._action(bar, "help", self._show_help, checked=False)
 
@@ -943,8 +949,22 @@ class CurationWindow(QWidget):
         return slider
 
     def _shortcuts(self) -> None:
-        """The keys of no button; all but Esc and I only curate (`_enable`)."""
+        """
+        The keys of no button: all but Esc and I only curate, and the arrows
+        only step the odor and the time of the trace page (`_enable`).
+        """
         self.curate_keys = []
+        self.trace_keys = []
+
+        for key, do in (
+            ("Up", lambda: self.traces.step_odor(-1)),
+            ("Down", lambda: self.traces.step_odor(1)),
+            ("Left", lambda: self.traces.step_moment(-1)),
+            ("Right", lambda: self.traces.step_moment(1)),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(do)
+            self.trace_keys.append(shortcut)
 
         for key, do in (
             ("Esc", self._escape),
@@ -1494,9 +1514,13 @@ class CurationWindow(QWidget):
         tracing = not curating and self.traces.traces is not None
         self.select_action.setEnabled(tracing)
         self.clear_action.setEnabled(tracing and bool(self.traces.selected))
+        self.average_action.setEnabled(tracing and self.traces.moment is not None)
 
         for shortcut in self.curate_keys:
             shortcut.setEnabled(curating)
+
+        for shortcut in self.trace_keys:
+            shortcut.setEnabled(tracing)
 
         for action in (self.show_rejected, self.show_excluded, self.show_dropped):
             action.setEnabled(curating)

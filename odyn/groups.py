@@ -443,20 +443,31 @@ class RoiTraces:
             baseline = self.times < 0
 
         signal = self.corrected(neuropil) if neuropil else self.F
-        before = signal[:, baseline, :]
 
-        if before.shape[1] < 2:
-            raise ValueError(
-                f"{before.shape[1]} baseline frames is not enough to measure "
-                "how much a ROI varies. Widen 'baseline'."
-            )
+        return baseline_z_scores(signal, baseline)
 
-        middle = before.mean(axis=1, keepdims=True)
-        spread = before.std(axis=1, ddof=1, keepdims=True)
 
-        # A ROI that never moves would divide by zero, and it has no wobble to
-        # measure against, so it stays at its own distance from the middle
-        return (signal - middle) / np.where(spread > 0, spread, 1)
+def baseline_z_scores(signal: np.ndarray, baseline: np.ndarray) -> np.ndarray:
+    """
+    `signal` (acquisition x frame x ...) in units of how much it varies over
+    the frames in `baseline` (a mask over the frames), from its mean then:
+    each acquisition, and each ROI (or whatever the last axes hold), against
+    its own (see `RoiTraces.z_scores`). Same shape as `signal`.
+    """
+    before = signal[:, baseline]
+
+    if before.shape[1] < 2:
+        raise ValueError(
+            f"{before.shape[1]} baseline frames is not enough to measure "
+            "how much a ROI varies. Widen 'baseline'."
+        )
+
+    middle = before.mean(axis=1, keepdims=True)
+    spread = before.std(axis=1, ddof=1, keepdims=True)
+
+    # A ROI that never moves would divide by zero, and it has no wobble to
+    # measure against, so it stays at its own distance from the middle
+    return (signal - middle) / np.where(spread > 0, spread, 1)
 
 
 def _known(ids: None | np.ndarray, count: int) -> pd.arrays.IntegerArray:

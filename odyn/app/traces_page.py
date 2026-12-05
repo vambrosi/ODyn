@@ -8,25 +8,34 @@ Above, the trials shown and how: the condition (the program of the trials:
 before or after anesthesia, as the experiments so far are), the odor, the
 measure, and how much of the neuropil around each ROI is taken out (a in
 F - a Fneu, 0.7 at first, as suite2p does). Each trial is measured against
-its own frames before the odor: its difference from their mean (ΔF), or
-that in units of how much they vary (z-score). Then the trials are averaged.
+its own frames before the odor, as z-scores (in units of how much it varies
+then), and then the trials are averaged.
 
 - **The map**: the mean image the ROIs were curated on, each ROI filled
-  with the color of its response (its mean while the odor is on), and the
-  selected ROIs outlined in their colors, with their neuropil.
-- **The heatmap**: every ROI over time, the most excited at the top and the
-  most inhibited at the bottom, with two strips at its left (the area of
-  each ROI, and how much brighter it is than its neuropil). Its colors are
-  those of the map: gray at 0, red above, and blue below, as far as the
-  responses to every odor in every condition go, so all of them compare.
-- **The plots**, of the selected ROIs over time: the measure (the mean of
-  the trials, and each trial lighter), F, Fneu, and F - a Fneu (means),
-  and the wheel speed in those trials. Past eight ROIs (more than there are
-  colors), every ROI is gray and their mean is drawn over them.
+  with the color of its response (its mean, corrected, while the odor is
+  on), or of its value at a time picked on the plots; the selected ROIs
+  outlined in their colors, with their neuropil.
+- **The heatmap**: every ROI over time, sorted by its response in a
+  reference condition and to a reference odor (at first, the first
+  condition and the odor shown), or by its largest response there to any
+  odor (`OVERALL`): the most excited at the top and the most inhibited at
+  the bottom. Two strips at its left: the area of each ROI, and its
+  neuropil over its brightness. Its colors are those of the map: gray at 0,
+  red above, and blue below, as far as the responses to every odor in every
+  condition go, so all of them compare.
+- **The plots**, of the selected ROIs over time: the cell, its neuropil,
+  and the cell once a of its neuropil is taken out (corrected), each trial
+  lighter and their mean over them; and the wheel speed in those trials.
+  Each plot keeps its range for every odor and condition, so they compare,
+  and the cell and the corrected share theirs. Past eight ROIs (more than
+  there are colors), every ROI is gray and their mean is drawn over them.
 
 A click on a ROI, on the map or the heatmap, selects it (again: lets it
 go), and Shift adds it or takes it away; Select all and Clear selection
-are on the bar of the window. The wheel zooms the map and a drag pans it.
+are on the bar of the window. A click or a drag on the plots shows that
+time on the map, and the window steps it a frame (arrows left and right),
+goes back to the response (Back to average), and steps the odor (arrows up
+and down). The wheel zooms the map and a drag pans it.
 """
 
 from __future__ import annotations
@@ -72,7 +81,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..groups import NEUROPIL_FACTOR, RoiTraces, neuropil_masks
+from ..groups import NEUROPIL_FACTOR, RoiTraces, baseline_z_scores, neuropil_masks
 from ..segmentation import read_curated
 from . import style
 from .canvas import OUTLINE_PX, CellCanvas, gray8, levels16, outline
@@ -83,8 +92,20 @@ from .canvas import OUTLINE_PX, CellCanvas, gray8, levels16, outline
 TWO_CONDITIONS = ("Pre-anesthesia", "Post-anesthesia")
 ALL_TRIALS = "All trials"
 
-# The measures, each trial against its frames before the odor
-MEASURES = ("z-score", "ΔF")
+# The measures, each trial against its frames before the odor: by name, how,
+# from a signal and which of its frames are the baseline
+MEASURES = {"z-score": baseline_z_scores}
+
+# What the first three plots show of each ROI: its brightness (F), that of
+# its neuropil (Fneu), and what is left of it once a of the neuropil is
+# taken out (F - a Fneu)
+CELL, NEUROPIL, CORRECTED = "Cell", "Neuropil", "Corrected"
+
+# The reference of the order of the heatmap: the condition and odor shown,
+# or, for each ROI, its largest response, up or down, to any odor
+CURRENT_CONDITION = "Current condition"
+CURRENT_ODOR = "Current odor"
+OVERALL = "Overall max activity"
 
 # The slider of a, in F - a Fneu, from 0 to 1 in these steps
 NEUROPIL_STEP = 0.05
@@ -103,8 +124,14 @@ COLOR_STEPS = 257  # odd, so 0 has a step of its own
 ABOVE = ("#5e3f3e", "#7d4947", "#9b5452", "#b8605e", "#d66c6a", "#f47977", "#ff9591")
 BELOW = ("#3a4a5d", "#415c7c", "#486e9b", "#5180b9", "#5a93d7", "#64a7f6", "#83bbff")
 
-# The strips, gray from their lowest to their highest
+# The strips, gray from the low end of their range to the high end, the same
+# for every group: the area (µm²), and the neuropil over the brightness
 STRIP_LOW, STRIP_HIGH = "#383838", "#e6e6e6"
+AREA_RANGE = (0.0, 250.0)
+NEUROPIL_RANGE = (0.0, 1.0)
+
+# The range of the wheel speed (cm/s) at the least, so a still mouse is flat
+WHEEL_LEAST = (-2.0, 10.0)
 
 # The selected ROIs, each with the first color free as it is selected: on
 # the window, in its theme, and on the black of the map and the heatmap
@@ -136,11 +163,8 @@ MANY = "#ffffff"  # the outlines of the selected ROIs past the colors
 FILL_ALPHA = 200
 NEUROPIL_ALPHA = 120
 
-# The lines of the plots: the trials, lighter; F dashed and Fneu dotted
-# (in widths of the line)
+# The trials in the plots, lighter than their mean
 TRIAL_ALPHA = 80
-DASHED = (4.0, 3.0)
-DOTTED = (0.01, 2.5)
 
 OLD_TRACES = (
     "These traces were saved by an older version, without the programs and "
@@ -196,19 +220,23 @@ def odor_trials(traces: RoiTraces, among: np.ndarray) -> list[tuple[str, np.ndar
     return [(name, np.flatnonzero(among & (odors == name))) for name in names]
 
 
-def trial_signals(traces: RoiTraces, measure: str, neuropil: float) -> np.ndarray:
+def part_signals(
+    traces: RoiTraces, part: str, measure: str, neuropil: float
+) -> np.ndarray:
     """
-    Every trial of `traces` as `measure` shows it, acquisition x frame x ROI,
-    once `neuropil` of Fneu is taken out of F (`RoiTraces.corrected`): its
-    difference from its mean before the odor (ΔF), or that in units of how
-    much it varies then (z-score, `RoiTraces.z_scores`).
+    Every trial of `part` of each ROI of `traces` (`CELL`, `NEUROPIL`, or
+    `CORRECTED`, once `neuropil` of Fneu is taken out of F) as `measure`
+    shows it, acquisition x frame x ROI: each trial against its own frames
+    before the odor (`MEASURES`).
     """
-    if measure == "z-score":
-        return traces.z_scores(neuropil=neuropil)
+    if part == CELL:
+        signal = traces.F
+    elif part == NEUROPIL:
+        signal = traces.Fneu
+    else:
+        signal = traces.corrected(neuropil)
 
-    signal = traces.corrected(neuropil)
-
-    return signal - signal[:, traces.times < 0, :].mean(axis=1, keepdims=True)
+    return MEASURES[measure](signal, traces.times < 0)
 
 
 def odor_window(traces: RoiTraces, trials: np.ndarray) -> tuple[float, float]:
@@ -229,7 +257,7 @@ def color_limit(
     traces: RoiTraces, signals: np.ndarray, groups: list[np.ndarray]
 ) -> float:
     """
-    How far from 0 the colors go for `signals` (`trial_signals` of
+    How far from 0 the colors go for `signals` (`part_signals` of
     `traces`): the `LIMIT_PERCENT` percentile of the size of the responses
     of every ROI to each group of trials of `groups` (every odor in every
     condition, so they compare), rounded up (`rounded_up`).
@@ -250,6 +278,85 @@ def color_limit(
     return rounded_up(float(np.percentile(joined, LIMIT_PERCENT)))
 
 
+def strongest(
+    traces: RoiTraces, signals: np.ndarray, groups: list[np.ndarray]
+) -> np.ndarray:
+    """
+    The largest response of each ROI, up or down, to any group of trials of
+    `groups` (the odors of a condition), with its sign: `OVERALL`.
+    """
+    found = np.stack(
+        [
+            responses(
+                signals[trials].mean(axis=0),
+                traces.times,
+                odor_window(traces, trials),
+            )
+            for trials in groups
+        ]
+    )
+    sizes = np.where(np.isfinite(found), np.abs(found), -1.0)
+
+    return np.take_along_axis(found, sizes.argmax(axis=0)[None], axis=0)[0]
+
+
+def sorted_rois(values: np.ndarray) -> np.ndarray:
+    """The ROIs by `values`, the largest first and those without one last."""
+    known = np.where(np.isfinite(values), values, -np.inf)
+
+    return np.argsort(-known, kind="stable")
+
+
+def kept_span(
+    values: np.ndarray,
+    groups: list[np.ndarray],
+    trials: bool = True,
+    least: None | tuple[float, float] = None,
+) -> None | tuple[float, float]:
+    """
+    The range a plot of `values` (acquisition x frame, and ROIs maybe)
+    keeps, whatever the odor and condition: the means of every group of
+    trials of `groups` (every odor in every condition) and, with `trials`,
+    the middle 96% of those trials; with 0 in it, and `least` at the least.
+    `None` without values.
+    """
+    ends = []
+
+    for group in groups:
+        ends += _ends(values[group].mean(axis=0), (0, 100))
+
+    if trials and groups:
+        ends += _ends(values[np.concatenate(groups)], (2, 98))
+
+    if not ends:
+        return None
+
+    if least is not None:
+        ends += list(least)
+
+    low, high = min(min(ends), 0.0), max(max(ends), 0.0)
+    pad = (high - low) * 0.05 or 1.0
+
+    return low - pad, high + pad
+
+
+def _ends(values: np.ndarray, percents: tuple[float, float]) -> list[float]:
+    """The percentiles `percents` of the finite `values`, if any."""
+    finite = values[np.isfinite(values)]
+
+    return [float(v) for v in np.percentile(finite, percents)] if finite.size else []
+
+
+def _union(*spans: None | tuple[float, float]) -> None | tuple[float, float]:
+    """The range that holds every one of `spans` (`None` for none)."""
+    known = [span for span in spans if span is not None]
+
+    if not known:
+        return None
+
+    return min(low for low, _ in known), max(high for _, high in known)
+
+
 def rounded_up(value: float) -> float:
     """`value` rounded up to one of `ROUND_STEPS` times a power of 10."""
     if not value > 0:
@@ -262,23 +369,23 @@ def rounded_up(value: float) -> float:
     )
 
 
-def strips(traces: RoiTraces) -> list[tuple[str, np.ndarray, str]]:
+def strips(traces: RoiTraces) -> list[tuple[str, np.ndarray, str, tuple]]:
     """
-    What the strips beside the heatmap show of each ROI, by name, with how
-    to write it: its area, and its brightness over that of its neuropil
-    (their means over every frame).
+    What the strips beside the heatmap show of each ROI, by name, with its
+    unit and its range: its area (`AREA_RANGE`), and the brightness of its
+    neuropil over its own (their means over every frame, `NEUROPIL_RANGE`).
     """
     shown = []
 
     if traces.rois is not None and "area_um2" in traces.rois.columns:
         areas = traces.rois.set_index("label")["area_um2"].reindex(traces.roi_labels)
-        shown.append(("Area", areas.to_numpy(float), "µm²"))
+        shown.append(("Area", areas.to_numpy(float), "µm²", AREA_RANGE))
 
     if traces.Fneu is not None:
         with np.errstate(divide="ignore", invalid="ignore"):
-            ratio = traces.F.mean(axis=(0, 1)) / traces.Fneu.mean(axis=(0, 1))
+            ratio = traces.Fneu.mean(axis=(0, 1)) / traces.F.mean(axis=(0, 1))
 
-        shown.append(("F/Fneu", ratio.astype(float), ""))
+        shown.append(("Fneu/F", ratio.astype(float), "", NEUROPIL_RANGE))
 
     return shown
 
@@ -310,14 +417,13 @@ def diverging(values: np.ndarray, limit: float) -> np.ndarray:
     return colors
 
 
-def grays(values: np.ndarray) -> np.ndarray:
+def grays(values: np.ndarray, low: float, high: float) -> np.ndarray:
     """
-    `values` as grays (RGB, on a last axis), from `STRIP_LOW` at their 2nd
-    percentile to `STRIP_HIGH` at their 98th; black where there is none.
+    `values` as grays (RGB, on a last axis), from `STRIP_LOW` at `low` (and
+    under) to `STRIP_HIGH` at `high` (and over); black where there is none.
     """
     values = np.asarray(values, float)
     known = np.isfinite(values)
-    low, high = np.percentile(values[known], [2, 98]) if known.any() else (0, 1)
     share = np.clip((np.where(known, values, low) - low) / ((high - low) or 1), 0, 1)
     dark, light = QColor(STRIP_LOW).red(), QColor(STRIP_HIGH).red()
     level = np.round(dark + share * (light - dark)).astype(np.uint8)
@@ -334,19 +440,12 @@ def _number(value: float) -> str:
     return text.replace("-", "−")
 
 
-def _pen(color, width: float, alpha: int = 255, dashes=None) -> QPen:
-    """A pen of `color` (with `alpha`), dashed as `dashes` says, or solid."""
+def _pen(color, width: float, alpha: int = 255) -> QPen:
+    """A pen of `color`, with `alpha`."""
     color = QColor(color)
     color.setAlpha(alpha)
-    pen = QPen(color, width)
 
-    if dashes:
-        pen.setDashPattern(list(dashes))
-        pen.setCapStyle(
-            Qt.PenCapStyle.RoundCap if dashes == DOTTED else Qt.PenCapStyle.FlatCap
-        )
-
-    return pen
+    return QPen(color, width)
 
 
 def _rgb_image(colors: np.ndarray) -> QImage:
@@ -455,13 +554,31 @@ class TraceCanvas(CellCanvas):
     The map: the canvas of the curation (`CellCanvas`), the ROIs filled in
     its `overlay`, and the selected outlined in `colors` (by kind) over a
     dark ring, so they show on any fill (thin and with none past the
-    colors, `many`). `modifiers` are those of the last click.
+    colors, `many`); what the fills show is in `caption`, at the top left.
+    `modifiers` are those of the last click.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.colors: dict[str, QColor] = {}
+        self.caption = ""
         self.modifiers = Qt.KeyboardModifier.NoModifier
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        super().paintEvent(event)
+
+        if self.image is None or not self.caption or not self.outlines:
+            return
+
+        painter = QPainter(self)
+        metrics = QFontMetricsF(self.font())
+        box = QRectF(
+            8, 8, metrics.horizontalAdvance(self.caption) + 14, metrics.height() + 8
+        )
+        painter.fillRect(box, QColor(0, 0, 0, 170))
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self.caption)
+        painter.end()
 
     def _pens(self, kind: str, scale: float) -> list[QPen]:
         if kind == "many":  # thin, so the fills still show
@@ -484,15 +601,16 @@ class TraceCanvas(CellCanvas):
 class ResponseHeatmap(QWidget):
     """
     Every ROI over time, a row each in the order given, with the strips at
-    its left (`strips`, each named above it), the color bar at its right,
-    and lines where the odor starts and stops. The selected ROIs are marked
-    at the left of their rows (`marks`). A click on a row picks its ROI
-    (`picked(roi, shift)`), and hovering it says what it is.
+    its left (`strips`, each named above it with its range), the color bar
+    at its right, dashed lines where the odor starts and stops, and a solid
+    one at the time the map shows (`moment`, a frame). The selected ROIs are
+    marked at the left of their rows (`marks`). A click on a row picks its
+    ROI (`picked(roi, shift)`), and hovering it says what it is.
     """
 
     picked = Signal(int, bool)
 
-    HEADER_PX = 58  # the names of the strips, upright
+    TITLE_PX = 24  # above the heatmap, or the names of the strips if taller
     STRIP_PX = 12
     GAP_PX = 3
     MARK_PX = 6
@@ -508,9 +626,10 @@ class ResponseHeatmap(QWidget):
         self.window = (0.0, 0.0)
         self.response = np.zeros(0)
         self.labels = np.zeros(0, int)
-        self.strips: list[tuple[str, np.ndarray, str]] = []
+        self.strips: list[tuple[str, np.ndarray, str, tuple]] = []
         self.measure = ""
         self.marks: dict[int, QColor] = {}
+        self.moment: None | int = None
         self._image: None | QImage = None
         self._strip_images: list[QImage] = []
         self._bar: None | QImage = None
@@ -527,7 +646,7 @@ class ResponseHeatmap(QWidget):
         window: tuple[float, float],
         response: np.ndarray,
         labels: np.ndarray,
-        shown_strips: list[tuple[str, np.ndarray, str]],
+        shown_strips: list[tuple[str, np.ndarray, str, tuple]],
         measure: str,
     ) -> None:
         self.values, self.order, self.limit = values, order, limit
@@ -535,7 +654,8 @@ class ResponseHeatmap(QWidget):
         self.labels, self.strips, self.measure = labels, shown_strips, measure
         self._image = _rgb_image(diverging(values[:, order].T, limit))
         self._strip_images = [
-            _rgb_image(grays(strip[order])[:, None, :]) for _, strip, _ in shown_strips
+            _rgb_image(grays(strip[order], *span)[:, None, :])
+            for _, strip, _, span in shown_strips
         ]
         steps = np.linspace(limit, -limit, COLOR_STEPS)[:, None]
         self._bar = _rgb_image(diverging(steps, limit))
@@ -545,10 +665,23 @@ class ResponseHeatmap(QWidget):
         self.marks = marks
         self.update()
 
+    def set_moment(self, moment: None | int) -> None:
+        self.moment = moment
+        self.update()
+
+    @staticmethod
+    def _strip_name(name: str, unit: str, span: tuple) -> str:
+        """The name of a strip, with its range: Area 0–250 µm², say."""
+        low, high = span
+
+        return f"{name} {low:g}–{high:g}" + (f" {unit}" if unit else "")
+
     def _areas(self) -> tuple[list[QRectF], QRectF, QRectF, QRectF]:
         """Where the strips, the marks, the heatmap, and the color bar are."""
         metrics = QFontMetricsF(self.font())
-        top = self.HEADER_PX
+        names = [self._strip_name(n, u, s) for n, _, u, s in self.strips]
+        tallest = max([metrics.horizontalAdvance(name) for name in names] or [0])
+        top = max(self.TITLE_PX, tallest + 10)
         height = max(1.0, self.height() - top - self.AXIS_PX)
         x = 2.0
         strip_areas = []
@@ -604,6 +737,12 @@ class ResponseHeatmap(QWidget):
             x = round(self._x(heat, time))
             painter.drawLine(QPointF(x, heat.top()), QPointF(x, heat.bottom()))
 
+        # The time the map shows
+        if self.moment is not None:
+            painter.setPen(QPen(QColor(255, 255, 255), 2))
+            x = self._x(heat, float(self.times[self.moment]))
+            painter.drawLine(QPointF(x, heat.top()), QPointF(x, heat.bottom()))
+
         # The selected ROIs, at the left of their rows
         place = {int(roi): row for row, roi in enumerate(self.order)}
 
@@ -617,13 +756,13 @@ class ResponseHeatmap(QWidget):
         painter.setPen(text)
         metrics = QFontMetricsF(self.font())
 
-        for area, (name, _, _) in zip(strip_areas, self.strips):
+        for area, (name, _, unit, span) in zip(strip_areas, self.strips):
             painter.save()
             painter.translate(
                 area.center().x() + metrics.ascent() / 2 - 1, area.top() - 4
             )
             painter.rotate(-90)
-            painter.drawText(QPointF(0, 0), name)
+            painter.drawText(QPointF(0, 0), self._strip_name(name, unit, span))
             painter.restore()
 
         for second in range(math.ceil(self.times[0]), math.floor(self.times[-1]) + 1):
@@ -653,11 +792,11 @@ class ResponseHeatmap(QWidget):
                 _number(value),
             )
 
-        title = QRectF(heat.left(), 0, self.width() - heat.left(), self.HEADER_PX - 6)
+        title = QRectF(heat.left(), 0, self.width() - heat.left(), heat.top() - 6)
         painter.drawText(
             title,
             Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
-            f"{len(self.order)} ROIs by response ({self.measure})",
+            f"{len(self.order)} ROIs ({self.measure})",
         )
         painter.end()
 
@@ -705,7 +844,7 @@ class ResponseHeatmap(QWidget):
             value = self.values[frame, roi]
             lines.append(f"{_number(value)} at {self.times[frame]:.2f} s")
 
-        for name, values, unit in self.strips:
+        for name, values, unit, _ in self.strips:
             lines.append(f"{name} {_number(values[roi])}{' ' + unit if unit else ''}")
 
         QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
@@ -733,22 +872,28 @@ class Line:
 class PlotRow:
     """
     A row of the plots: its label, its lines (in the order drawn), whether 0
-    gets a line, and what it says when it has none.
+    gets a line, what it says when it has none, and its range (`span`; from
+    its lines when `None`).
     """
 
     label: str
     lines: list[Line] = field(default_factory=list)
     zero: bool = False
     note: str = ""
+    span: None | tuple[float, float] = None
 
 
 class TracePlots(QWidget):
     """
     Rows of lines over the same times (`set_plots`), each with its label and
     range at the left (a trial far out of it is cut), the odor shaded while
-    on, the seconds under the last row, and the legend above. Hovering marks
-    the time, and names the values of the row there.
+    on, the seconds under the last row, and the legend above, after the
+    unit. A solid line marks the time the map shows (`moment`, a frame).
+    Hovering marks the time, and names the values of the row there; a click
+    or a drag picks the time (`moment_picked(frame)`).
     """
+
+    moment_picked = Signal(int)
 
     LEFT_PX = 84
     LEGEND_PX = 24
@@ -762,8 +907,10 @@ class TracePlots(QWidget):
         self.window = (0.0, 0.0)
         self.rows: list[PlotRow] = []
         self.legend: list[tuple[QPen, str]] = []
+        self.unit = ""
         self.ranges: list[None | tuple[float, float]] = []
         self.marker: None | float = None
+        self.moment: None | int = None
         self._picture: None | QPixmap = None
         self.setMouseTracking(True)
         self.setMinimumHeight(3 * self.ROW_MIN_PX + self.LEGEND_PX + self.AXIS_PX)
@@ -775,11 +922,17 @@ class TracePlots(QWidget):
         window: tuple[float, float],
         rows: list[PlotRow],
         legend: list[tuple[QPen, str]],
+        unit: str = "",
     ) -> None:
         self.times, self.window, self.rows, self.legend = times, window, rows, legend
+        self.unit = unit
         self.ranges = []
 
         for row in rows:
+            if row.span is not None:
+                self.ranges.append(row.span)
+                continue
+
             ends = []
 
             for spread in (False, True):
@@ -803,6 +956,10 @@ class TracePlots(QWidget):
             self.ranges.append((low - pad, high + pad))
 
         self._picture = None
+        self.update()
+
+    def set_moment(self, moment: None | int) -> None:
+        self.moment = moment
         self.update()
 
     def _areas(self) -> list[QRectF]:
@@ -843,11 +1000,22 @@ class TracePlots(QWidget):
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._picture)
 
+        palette = self.palette()
+        marks = []
+
+        if self.moment is not None and len(self.times):
+            chosen = palette.color(QPalette.ColorRole.Highlight)
+            marks.append((float(self.times[self.moment]), QPen(chosen, 2)))
+
         if self.marker is not None and len(self.times):
-            painter.setPen(QPen(self.palette().color(QPalette.ColorRole.WindowText), 1))
+            text = palette.color(QPalette.ColorRole.WindowText)
+            marks.append((self.marker, QPen(text, 1)))
+
+        for time, pen in marks:
+            painter.setPen(pen)
 
             for area in self._areas():
-                x = self._x(area, self.marker)
+                x = self._x(area, time)
                 painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
 
         painter.end()
@@ -940,6 +1108,12 @@ class TracePlots(QWidget):
     def _draw_legend(self, painter: QPainter, text: QColor, metrics) -> None:
         x = float(self.LEFT_PX)
         y = self.LEGEND_PX / 2 - 2
+        painter.setPen(text)
+        painter.drawText(
+            QRectF(0, 0, self.LEFT_PX - 8, self.LEGEND_PX - 4),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            self.unit,
+        )
 
         for pen, name in self.legend:
             width = metrics.horizontalAdvance(name)
@@ -972,11 +1146,37 @@ class TracePlots(QWidget):
 
         return path
 
+    def _frame_at(self, x: float) -> None | int:
+        """The frame at `x`, on the plots, if any."""
+        area = self._areas()[0]
+
+        if not len(self.times) or not (area.left() <= x <= area.right()):
+            return None
+
+        first, last = float(self.times[0]), float(self.times[-1])
+        time = first + (x - area.left()) / area.width() * (last - first)
+
+        return int(np.abs(self.times - time).argmin())
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        frame = self._frame_at(event.position().x())
+
+        if frame is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.moment_picked.emit(frame)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         if not len(self.times):
             return
 
         position = event.position()
+
+        if event.buttons() & Qt.MouseButton.LeftButton:  # a drag: the time
+            frame = self._frame_at(position.x())
+
+            if frame is not None:
+                self.moment_picked.emit(frame)
+
+            return
 
         for area, row in zip(self._areas(), self.rows):
             if not (area.left() <= position.x() <= area.right()):
@@ -1018,10 +1218,11 @@ class TracesPage(QWidget):
     """
     The page (see the module description). `load` reads a traces file, and
     `show_image` shows the mean image at a gamma and a brightness.
-    `selection_changed` fires as ROIs are selected or let go.
+    `changed` fires as ROIs are selected or let go, and as the map shows
+    another time.
     """
 
-    selection_changed = Signal()
+    changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1036,13 +1237,16 @@ class TracesPage(QWidget):
         self.conditions: list[tuple[str, np.ndarray]] = []
         self.odors: list[tuple[str, np.ndarray]] = []  # of the condition shown
         self.groups: list[np.ndarray] = []  # every odor in every condition
-        self.strips: list[tuple[str, np.ndarray, str]] = []
+        self.strips: list[tuple[str, np.ndarray, str, tuple]] = []
         self.selected: list[int] = []  # ROIs (columns of F), in order
         self.slots: dict[int, int] = {}  # the color of each, by ROI
+        self.moment: None | int = None  # the frame on the map, if any
         self.shown: dict = {}  # what `refresh` worked out
         self.loader: None | _Loader = None
-        self._signals: None | tuple[tuple, np.ndarray] = None
-        self._limits: dict[tuple, float] = {}  # by measure and neuropil
+        self._parts: dict[tuple, np.ndarray] = {}  # by part, measure, and a
+        self._limits: dict[tuple, float] = {}  # by measure and a
+        self._order: None | tuple[tuple, np.ndarray] = None  # by its reference
+        self._spans: None | tuple[tuple, list] = None  # by what sets them
         self._outlines: dict[int, tuple[QPainterPath, QRectF]] = {}
 
         self.refreshing = QTimer(self)
@@ -1055,6 +1259,7 @@ class TracesPage(QWidget):
         self.heatmap = ResponseHeatmap()
         self.heatmap.picked.connect(self.pick)
         self.plots = TracePlots()
+        self.plots.moment_picked.connect(self.show_moment)
         self.line = QLabel("")
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -1062,10 +1267,15 @@ class TracesPage(QWidget):
         left.addWidget(self.canvas)
         left.addWidget(self.plots)
         left.setChildrenCollapsible(False)
-        left.setSizes([360, 400])
+        left.setSizes([320, 480])
+        right = QWidget()
+        stack = QVBoxLayout(right)
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.addWidget(self._sorting())
+        stack.addWidget(self.heatmap, stretch=1)
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(left)
-        split.addWidget(self.heatmap)
+        split.addWidget(right)
         split.setChildrenCollapsible(False)
         split.setSizes([800, 420])
 
@@ -1086,7 +1296,7 @@ class TracesPage(QWidget):
         self.odor = QComboBox()
         self.odor.currentIndexChanged.connect(lambda _: self.refreshing.start())
         self.measure = QComboBox()
-        self.measure.addItems(MEASURES)
+        self.measure.addItems(list(MEASURES))
 
         for box in (self.condition, self.odor, self.measure):
             box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -1118,6 +1328,25 @@ class TracesPage(QWidget):
         row.insertWidget(row.count() - 1, self.neuropil_line)
         row.addStretch(1)
         self._neuropil_moved(self.neuropil.value())
+
+        return bar
+
+    def _sorting(self) -> QWidget:
+        """Above the heatmap, what sorts it."""
+        bar = QWidget()
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 6)
+        self.sort_condition = QComboBox()
+        self.sort_odor = QComboBox()
+        row.addWidget(QLabel("Sort by"))
+
+        for box in (self.sort_condition, self.sort_odor):
+            box.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            box.setMinimumContentsLength(10)
+            box.currentIndexChanged.connect(lambda _: self.refreshing.start())
+            row.addWidget(box, stretch=1)
 
         return bar
 
@@ -1160,24 +1389,39 @@ class TracesPage(QWidget):
         self.pixels, self.neuropils = result["pixels"], result["neuropils"]
         self.levels = result["levels"]
         self.strips = strips(self.traces)
-        self.selected, self.slots, self.shown = [], {}, {}
-        self._signals, self._limits, self._outlines = None, {}, {}
+        self.selected, self.slots, self.shown, self.moment = [], {}, {}, None
+        self._parts, self._limits, self._outlines = {}, {}, {}
+        self._order = self._spans = None
         self.canvas.fit()
         self.show_image()
         self.conditions = conditions(self.traces)
-        self.groups = [
-            trials
-            for _, among in self.conditions
-            for _, trials in odor_trials(self.traces, among)
-        ]
+        found = [odor_trials(self.traces, among) for _, among in self.conditions]
+        self.groups = [trials for odors in found for _, trials in odors]
+        names = sorted({name for odors in found for name, _ in odors}, key=str.casefold)
 
         with QSignalBlocker(self.condition):
             self.condition.clear()
             self.condition.addItems([name for name, _ in self.conditions])
 
+        # Sorted by the odor shown in the first condition, at first
+        with QSignalBlocker(self.sort_condition):
+            self.sort_condition.clear()
+            self.sort_condition.addItem(CURRENT_CONDITION, None)
+
+            for index, (name, _) in enumerate(self.conditions):
+                self.sort_condition.addItem(name, index)
+
+            self.sort_condition.setCurrentIndex(1)
+
+        with QSignalBlocker(self.sort_odor):
+            self.sort_odor.clear()
+
+            for name in (CURRENT_ODOR, OVERALL, *names):
+                self.sort_odor.addItem(name, name)
+
         self._condition_changed()
         self._enable()
-        self.selection_changed.emit()
+        self.changed.emit()
 
     def show_image(self, look: None | tuple[float, float] = None) -> None:
         """The mean image, at `look` (gamma, brightness) or as before."""
@@ -1218,6 +1462,44 @@ class TracesPage(QWidget):
     def _neuropil_moved(self, position: int) -> None:
         self.neuropil_line.setText(f"{position * NEUROPIL_STEP:.2f}")
         self.refreshing.start()
+
+    def _neuropil(self) -> float:
+        """a, as the slider has it."""
+        return round(self.neuropil.value() * NEUROPIL_STEP, 6)
+
+    def step_odor(self, step: int) -> None:
+        """The odor `step` on in the list (back, if negative), round it."""
+        count = self.odor.count()
+
+        if self.traces is not None and count:
+            self.odor.setCurrentIndex((self.odor.currentIndex() + step) % count)
+
+    def show_moment(self, frame: None | int) -> None:
+        """The map at `frame`, or (`None`) the response."""
+        self.moment = frame
+        self._paint_map()
+        self.heatmap.set_moment(frame)
+        self.plots.set_moment(frame)
+        self.changed.emit()
+
+    def show_response(self) -> None:
+        """The response on the map, not a time."""
+        self.show_moment(None)
+
+    def step_moment(self, step: int) -> None:
+        """
+        The time on the map `step` frames on (back, if negative), from the
+        odor onset when the map shows the response.
+        """
+        if self.traces is None:
+            return
+
+        times = self.traces.times
+
+        if self.moment is None:
+            self.show_moment(int(np.abs(times).argmin()))
+        else:
+            self.show_moment(min(max(self.moment + step, 0), len(times) - 1))
 
     def pick(self, roi: int, add: bool = False) -> None:
         """
@@ -1284,13 +1566,104 @@ class TracesPage(QWidget):
         self._mark()
         self._plot()
         self._enable()
-        self.selection_changed.emit()
+        self.changed.emit()
 
     def _enable(self) -> None:
         ready = self.traces is not None
 
-        for control in (self.condition, self.odor, self.measure, self.neuropil):
+        for control in (
+            self.condition,
+            self.odor,
+            self.measure,
+            self.neuropil,
+            self.sort_condition,
+            self.sort_odor,
+        ):
             control.setEnabled(ready)
+
+    # ----------------------------------------------------------------- #
+    # Working out
+    # ----------------------------------------------------------------- #
+
+    def _part(self, part: str) -> np.ndarray:
+        """
+        `part_signals` of `part` for the measure (and a) chosen, kept (a
+        single a of the corrected at a time).
+        """
+        measure, neuropil = self.measure.currentText(), self._neuropil()
+        key = (part, measure, neuropil if part == CORRECTED else None)
+
+        if key not in self._parts:
+            if part == CORRECTED:
+                self._parts = {k: v for k, v in self._parts.items() if k[0] != part}
+
+            self._parts[key] = part_signals(self.traces, part, measure, neuropil)
+
+        return self._parts[key]
+
+    def _sorted(self, corrected: np.ndarray) -> np.ndarray:
+        """
+        The order of the heatmap, by the reference above it. It is worked
+        out again only as the reference or the measure changes (or, for
+        `CURRENT_ODOR` and `CURRENT_CONDITION`, the trials shown), so the
+        slider never shuffles the rows.
+        """
+        shown = self.shown
+        condition = self.sort_condition.currentData()
+        condition = shown["condition"] if condition is None else condition
+        odor = self.sort_odor.currentData()
+        odor = shown["odor"] if odor in (None, CURRENT_ODOR) else odor
+        key = (shown["measure"], condition, odor)
+
+        if self._order is None or self._order[0] != key:
+            traces = self.traces
+            _, among = self.conditions[condition]
+            odors = dict(odor_trials(traces, among))
+
+            if odor == OVERALL and odors:
+                values = strongest(traces, corrected, list(odors.values()))
+            else:
+                # An odor the condition did not have: the trials shown
+                trials = odors.get(odor, shown["trials"])
+                means = corrected[trials].mean(axis=0)
+                window = odor_window(traces, trials)
+                values = responses(means, traces.times, window)
+
+            self._order = (key, sorted_rois(values))
+
+        return self._order[1]
+
+    def _plot_spans(self) -> list[None | tuple[float, float]]:
+        """
+        The ranges of the plots, the same for every odor and condition: the
+        cell and the corrected share theirs, and the wheel holds
+        `WHEEL_LEAST` at the least. Worked out again only as the ROIs
+        selected, the measure, or a change.
+        """
+        key = (tuple(self.selected), self.measure.currentText(), self._neuropil())
+
+        if self._spans is None or self._spans[0] != key:
+            spans: list[None | tuple[float, float]] = [None, None, None]
+
+            if self.selected:
+                rois = list(self.selected)
+                cell, neuropil, corrected = (
+                    kept_span(
+                        self._part(part)[:, :, rois], self.groups, not self._many()
+                    )
+                    for part in (CELL, NEUROPIL, CORRECTED)
+                )
+                shared = _union(cell, corrected)
+                spans = [shared, neuropil, shared]
+
+            wheel = self.traces.wheel
+            least = WHEEL_LEAST
+            spans.append(
+                None if wheel is None else kept_span(wheel, self.groups, least=least)
+            )
+            self._spans = (key, spans)
+
+        return self._spans[1]
 
     # ----------------------------------------------------------------- #
     # Showing
@@ -1303,36 +1676,30 @@ class TracesPage(QWidget):
         if traces is None or not self.odors:
             return
 
-        measure = self.measure.currentText()
-        neuropil = round(self.neuropil.value() * NEUROPIL_STEP, 6)
-        key = (measure, neuropil)
+        measure, neuropil = self.measure.currentText(), self._neuropil()
+        corrected = self._part(CORRECTED)
 
-        if self._signals is None or self._signals[0] != key:
-            self._signals = (key, trial_signals(traces, measure, neuropil))
+        if (measure, neuropil) not in self._limits:
+            limit = color_limit(traces, corrected, self.groups)
+            self._limits[(measure, neuropil)] = limit
 
-        signals = self._signals[1]
         condition = max(0, self.condition.currentIndex())
-
-        if key not in self._limits:
-            self._limits[key] = color_limit(traces, signals, self.groups)
-
         odor, trials = self.odors[max(0, self.odor.currentIndex())]
-        means = signals[trials].mean(axis=0)
+        means = corrected[trials].mean(axis=0)
         window = odor_window(traces, trials)
         response = responses(means, traces.times, window)
-        known = np.where(np.isfinite(response), response, -np.inf)
         self.shown = {
             "measure": measure,
             "neuropil": neuropil,
-            "condition": self.conditions[condition][0],
+            "condition": condition,
             "odor": odor,
             "trials": trials,
             "means": means,
             "window": window,
             "response": response,
-            "order": np.argsort(-known, kind="stable"),
-            "limit": self._limits[key],
+            "limit": self._limits[(measure, neuropil)],
         }
+        self.shown["order"] = self._sorted(corrected)
         self.heatmap.set_data(
             means,
             self.shown["order"],
@@ -1344,22 +1711,35 @@ class TracesPage(QWidget):
             self.strips,
             measure,
         )
+        self.heatmap.set_moment(self.moment)
         self._paint_map()
         self._mark()
         self._plot()
         self._say()
 
     def _paint_map(self) -> None:
-        """The ROIs in the colors of their response, the selected outlined."""
+        """
+        The ROIs in the colors of their response (or of the time shown), the
+        selected outlined.
+        """
         shown = self.shown
 
         if self.where is None or not shown:
             return
 
+        if self.moment is None:
+            values = shown["response"]
+            start, end = shown["window"]
+            self.canvas.caption = f"Response ({start:g}–{end:.1f} s)"
+        else:
+            values = shown["means"][self.moment]
+            time = f"{self.traces.times[self.moment]:.2f}".replace("-", "−")
+            self.canvas.caption = f"At {time} s"
+
         count = len(self.pixels)
         table = np.zeros((count + 1, 4), np.uint8)
-        table[1:, :3] = diverging(shown["response"], shown["limit"])
-        table[1:, 3] = np.where(np.isfinite(shown["response"]), FILL_ALPHA, 0)
+        table[1:, :3] = diverging(values, shown["limit"])
+        table[1:, 3] = np.where(np.isfinite(values), FILL_ALPHA, 0)
         colors = table[self.where]
         many = self._many()
 
@@ -1401,7 +1781,10 @@ class TracesPage(QWidget):
         )
 
     def _plot(self) -> None:
-        """The plots of the selected ROIs, and the wheel speed."""
+        """
+        The plots of the selected ROIs (the cell, its neuropil, and the
+        corrected), and the wheel speed, in the trials shown.
+        """
         shown, traces = self.shown, self.traces
 
         if not shown or traces is None:
@@ -1411,73 +1794,64 @@ class TracesPage(QWidget):
         text = palette.color(QPalette.ColorRole.WindowText)
         behind = palette.color(QPalette.ColorRole.Window)
         colors = SLOTS["dark" if style.is_dark() else "light"]
-        trials, means = shown["trials"], shown["means"]
-        signals = self._signals[1]
-        a = shown["neuropil"]
+        trials = shown["trials"]
+        spans = self._plot_spans()
         rows = [
-            PlotRow(shown["measure"], zero=True),
-            PlotRow("F"),
-            PlotRow("Wheel (cm/s)", zero=True, note="No wheel speed"),
+            PlotRow(part, zero=True, span=span)
+            for part, span in zip((CELL, NEUROPIL, CORRECTED), spans)
         ]
+        rows.append(
+            PlotRow("Wheel (cm/s)", zero=True, note="No wheel speed", span=spans[3])
+        )
         legend: list[tuple[QPen, str]] = []
-
-        # F and Fneu, and what is left of F (means)
-        brightness = [
-            (traces.F[trials].mean(axis=0), "F", DASHED),
-            (traces.Fneu[trials].mean(axis=0), "Fneu", DOTTED),
-        ]
-        left = brightness[0][0] - a * brightness[1][0]
-        brightness.append((left, f"F − {a:.2f}·Fneu", None))
+        parts = [self._part(part) for part in (CELL, NEUROPIL, CORRECTED)]
 
         if not self.selected:
-            rows[0].note = rows[1].note = "Select ROIs on map or heatmap"
+            rows[0].note = "Select ROIs on map or heatmap"
         elif self._many():
             chosen = np.array(self.selected)
             each = _pen(style.mix(text, behind, 0.75), 1)  # opaque: no pile-up
-
-            for roi in chosen:
-                rows[0].lines.append(Line(means[:, roi], each))
-
             name = f"Mean of {len(chosen)} ROIs"
-            mean = np.nanmean(means[:, chosen], axis=1)
-            rows[0].lines.append(Line(mean, _pen(text, 2.5), name))
+
+            for row, signals in zip(rows, parts):
+                means = signals[trials][:, :, chosen].mean(axis=0)
+                row.lines += [Line(means[:, i], each) for i in range(len(chosen))]
+                mean = np.nanmean(means, axis=1)
+                row.lines.append(Line(mean, _pen(text, 2.5), name))
+
             legend += [(_pen(text, 2.5), name), (each, "Each ROI")]
-
-            for values, label, dashes in brightness:
-                line = np.nanmean(values[:, chosen], axis=1)
-                rows[1].lines.append(Line(line, _pen(text, 2, dashes=dashes), label))
         else:
-            for roi in self.selected:  # the trials under every mean
-                faint = _pen(colors[self.slots[roi]], 1, TRIAL_ALPHA)
+            names = {roi: f"ROI {traces.roi_labels[roi]}" for roi in self.selected}
 
-                for trial in signals[trials, :, roi]:
-                    rows[0].lines.append(Line(trial, faint, spread=True))
+            for row, signals in zip(rows, parts):
+                for roi in self.selected:  # the trials under every mean
+                    faint = _pen(colors[self.slots[roi]], 1, TRIAL_ALPHA)
+                    row.lines += [
+                        Line(trial, faint, spread=True)
+                        for trial in signals[trials, :, roi]
+                    ]
 
-            for roi in self.selected:
-                color = colors[self.slots[roi]]
-                name = f"ROI {traces.roi_labels[roi]}"
-                rows[0].lines.append(Line(means[:, roi], _pen(color, 2), name))
-                legend.append((_pen(color, 2), name))
+                for roi in self.selected:
+                    mean = signals[trials, :, roi].mean(axis=0)
+                    pen = _pen(colors[self.slots[roi]], 2)
+                    row.lines.append(Line(mean, pen, names[roi]))
 
-                for values, label, dashes in brightness:
-                    pen = _pen(color, 2, dashes=dashes)
-                    rows[1].lines.append(Line(values[:, roi], pen, f"{name} {label}"))
-
+            legend += [(_pen(colors[self.slots[r]], 2), names[r]) for r in names]
             legend.append((_pen(text, 1, TRIAL_ALPHA), "Trials"))
-
-        if self.selected:
-            legend += [(_pen(text, 2, dashes=d), label) for _, label, d in brightness]
 
         wheel = None if traces.wheel is None else traces.wheel[trials]
 
         if wheel is not None and np.isfinite(wheel).any():
             faint = _pen(text, 1, TRIAL_ALPHA)
-            rows[2].lines += [Line(trial, faint, spread=True) for trial in wheel]
-            rows[2].lines.append(
+            rows[3].lines += [Line(trial, faint, spread=True) for trial in wheel]
+            rows[3].lines.append(
                 Line(np.nanmean(wheel, axis=0), _pen(text, 2), "Wheel")
             )
 
-        self.plots.set_plots(traces.times, shown["window"], rows, legend)
+        self.plots.set_plots(
+            traces.times, shown["window"], rows, legend, shown["measure"]
+        )
+        self.plots.set_moment(self.moment)
 
     def _say(self) -> None:
         """What is shown, and whose ROIs, under the page."""
