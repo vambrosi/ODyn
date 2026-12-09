@@ -4,12 +4,12 @@ ROIs of a group do, from the newest ROI traces file of the group
 (`Group.save_roi_traces`), read from the share without the database
 (`RoiTraces.read`).
 
-Above, the trials shown and how: the condition (the program of the trials:
-before or after anesthesia, as the experiments so far are), the odor, the
-measure, and how much of the neuropil around each ROI is taken out (a in
-F - a Fneu, 0.7 at first, as suite2p does). Each trial is measured against
-its own frames before the odor, as z-scores (in units of how much it varies
-then), and then the trials are averaged.
+Above, the trials shown and how: the condition (noted for each acquisition
+on the session page, or else the program), the odor (by its id and name),
+the measure, how much of the neuropil around each ROI is taken out (a in
+F - a Fneu, 0.7 at first, as suite2p does), and what sorts the heatmap.
+Each trial is measured against its own frames before the odor, as z-scores
+(in units of how much it varies then), and then the trials are averaged.
 
 - **The map**: the mean image the ROIs were curated on, each ROI filled
   with the color of its response (its mean, corrected, while the odor is
@@ -86,10 +86,9 @@ from ..segmentation import read_curated
 from . import style
 from .canvas import OUTLINE_PX, CellCanvas, gray8, levels16, outline
 
-# The experiments so far: odors presented passively, before and after
-# anesthesia, a program each. One program is one condition, and more than
-# two are each their own
-TWO_CONDITIONS = ("Pre-anesthesia", "Post-anesthesia")
+# The trials by the condition noted for each acquisition, those without one
+# apart; with none noted, by program; with one program or none, all of them
+NO_CONDITION = "No condition"
 ALL_TRIALS = "All trials"
 
 # The measures, each trial against its frames before the odor: by name, how,
@@ -186,10 +185,20 @@ NO_TRACES = (
 def conditions(traces: RoiTraces) -> list[tuple[str, np.ndarray]]:
     """
     The conditions of the trials of `traces`, each a name and which of its
-    acquisitions are in it (a mask): the programs, in the order they ran,
-    named as `TWO_CONDITIONS` says.
+    acquisitions are in it (a mask): the condition noted for each
+    acquisition, in the order they first come (`NO_CONDITION` for those
+    without one); with none noted, the programs, in the order they ran
+    ("Program 1", ...); with one program or none, all the trials.
     """
-    ran = traces.acquisitions["program_id"].to_numpy(float, na_value=np.nan)
+    acquisitions = traces.acquisitions
+    noted = [str(name) for name in _column(acquisitions, "condition")]
+
+    if any(noted):
+        named = np.array([name or NO_CONDITION for name in noted], object)
+
+        return [(name, named == name) for name in dict.fromkeys(named)]
+
+    ran = acquisitions["program_id"].to_numpy(float, na_value=np.nan)
     programs = traces.programs
 
     if programs is not None:
@@ -200,24 +209,44 @@ def conditions(traces: RoiTraces) -> list[tuple[str, np.ndarray]]:
     if len(order) < 2:
         return [(ALL_TRIALS, np.ones(len(ran), bool))]
 
-    if len(order) == 2:
-        names = TWO_CONDITIONS
-    else:
-        names = tuple(f"Program {number}" for number in range(1, len(order) + 1))
+    return [
+        (f"Program {number}", ran == program)
+        for number, program in enumerate(order, start=1)
+    ]
 
-    return [(name, ran == program) for name, program in zip(names, order)]
+
+def odor_label(odor_id: float, name: str) -> str:
+    """An odor as the lists show it: its id and name, or its name alone."""
+    return f"{int(odor_id)} - {name}" if np.isfinite(odor_id) else name
 
 
 def odor_trials(traces: RoiTraces, among: np.ndarray) -> list[tuple[str, np.ndarray]]:
     """
-    The odors of the acquisitions of `traces` in `among` (a mask), by name
-    (case aside), each with which acquisitions are its trials (indices);
+    The odors of the acquisitions of `traces` in `among` (a mask), by id
+    (`odor_label`), each with which acquisitions are its trials (indices);
     acquisitions with no odor are left out.
     """
-    odors = traces.acquisitions["odor"].to_numpy(object)
-    names = sorted({odor for odor in odors[among] if odor}, key=str.casefold)
+    acquisitions = traces.acquisitions
+    ids = acquisitions["odor_id"].to_numpy(float, na_value=np.nan)
+    names = [str(name) for name in _column(acquisitions, "odor")]
+    labels = np.array(
+        [odor_label(i, name) if name else "" for i, name in zip(ids, names)]
+    )
+    order = {
+        label: (math.isnan(i), 0.0 if math.isnan(i) else i, name.casefold())
+        for i, name, label in zip(ids, names, labels)
+    }
+    shown = sorted({label for label in labels[among] if label}, key=order.get)
 
-    return [(name, np.flatnonzero(among & (odors == name))) for name in names]
+    return [(label, np.flatnonzero(among & (labels == label))) for label in shown]
+
+
+def _column(table, name: str) -> list:
+    """The values of column `name` of `table`, "" where missing or none."""
+    if name not in table.columns:
+        return [""] * len(table)
+
+    return list(table[name].fillna(""))
 
 
 def part_signals(
@@ -1268,14 +1297,9 @@ class TracesPage(QWidget):
         left.addWidget(self.plots)
         left.setChildrenCollapsible(False)
         left.setSizes([320, 480])
-        right = QWidget()
-        stack = QVBoxLayout(right)
-        stack.setContentsMargins(0, 0, 0, 0)
-        stack.addWidget(self._sorting())
-        stack.addWidget(self.heatmap, stretch=1)
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(left)
-        split.addWidget(right)
+        split.addWidget(self.heatmap)
         split.setChildrenCollapsible(False)
         split.setSizes([800, 420])
 
@@ -1287,7 +1311,10 @@ class TracesPage(QWidget):
         self._enable()
 
     def _controls(self) -> QWidget:
-        """Above, the trials shown and how."""
+        """
+        Above, the trials shown and how, and at the right (above the
+        heatmap) what sorts it.
+        """
         bar = QWidget()
         row = QHBoxLayout(bar)
         row.setContentsMargins(0, 0, 8, 6)
@@ -1314,6 +1341,15 @@ class TracesPage(QWidget):
         self.neuropil_line.setMinimumWidth(
             self.neuropil_line.fontMetrics().horizontalAdvance("0.00") + 4
         )
+        self.sort_condition = QComboBox()
+        self.sort_odor = QComboBox()
+
+        for box in (self.sort_condition, self.sort_odor):
+            box.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            box.setMinimumContentsLength(12)
+            box.currentIndexChanged.connect(lambda _: self.refreshing.start())
 
         for name, control in (
             ("Condition", self.condition),
@@ -1327,26 +1363,10 @@ class TracesPage(QWidget):
 
         row.insertWidget(row.count() - 1, self.neuropil_line)
         row.addStretch(1)
-        self._neuropil_moved(self.neuropil.value())
-
-        return bar
-
-    def _sorting(self) -> QWidget:
-        """Above the heatmap, what sorts it."""
-        bar = QWidget()
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(0, 0, 0, 6)
-        self.sort_condition = QComboBox()
-        self.sort_odor = QComboBox()
         row.addWidget(QLabel("Sort by"))
-
-        for box in (self.sort_condition, self.sort_odor):
-            box.setSizeAdjustPolicy(
-                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-            )
-            box.setMinimumContentsLength(10)
-            box.currentIndexChanged.connect(lambda _: self.refreshing.start())
-            row.addWidget(box, stretch=1)
+        row.addWidget(self.sort_condition)
+        row.addWidget(self.sort_odor)
+        self._neuropil_moved(self.neuropil.value())
 
         return bar
 
@@ -1397,7 +1417,8 @@ class TracesPage(QWidget):
         self.conditions = conditions(self.traces)
         found = [odor_trials(self.traces, among) for _, among in self.conditions]
         self.groups = [trials for odors in found for _, trials in odors]
-        names = sorted({name for odors in found for name, _ in odors}, key=str.casefold)
+        every = np.ones(len(self.traces.acq_ids), bool)
+        names = [name for name, _ in odor_trials(self.traces, every)]
 
         with QSignalBlocker(self.condition):
             self.condition.clear()
@@ -1451,8 +1472,8 @@ class TracesPage(QWidget):
         with QSignalBlocker(self.odor):
             self.odor.clear()
 
-            for name, trials in self.odors:
-                self.odor.addItem(f"{name} ({len(trials)})", name)
+            for name, _ in self.odors:
+                self.odor.addItem(name, name)
 
             found = self.odor.findData(kept)
             self.odor.setCurrentIndex(max(found, 0))

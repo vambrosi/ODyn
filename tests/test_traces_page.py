@@ -1,7 +1,8 @@
 """
 `odyn.app.traces_page`, offscreen: the trace page of the curation window,
-on a traces file written by hand (ten ROIs, in two programs, two odors
-each), with its conditions, odors, and parts, the colors of the responses,
+on a traces file written by hand (ten ROIs, in two conditions and two
+programs, two odors each), with its conditions, odors, and parts, the
+colors of the responses,
 the order of the heatmap and the ranges of the plots (the same for every
 odor and condition), the selection, the time on the map, and the steps and
 keys of the window.
@@ -38,10 +39,10 @@ from odyn.app.traces_page import (  # noqa: E402
     CORRECTED,
     MIDDLE,
     NEUROPIL,
+    NO_CONDITION,
     NO_TRACES,
     OLD_TRACES,
     OVERALL,
-    TWO_CONDITIONS,
     TracesPage,
     conditions,
     diverging,
@@ -91,12 +92,13 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def write_traces(folder, version=2, call_id=5, neuropils=None) -> str:
+def write_traces(folder, version=3, call_id=5, neuropils=None) -> str:
     """
     A traces file of group 1 in `folder/outputs`, and its mask and mean image
     in `folder`: ten ROIs of 2 x 2 pixels in a row; four trials, the first
-    two in program 7 and the last two in program 5, which ran later, of
-    eugenol and Acetophenone in turn. Every ROI is 100 and 101 in turn
+    two at baseline in program 7 and the last two under ketamine in program
+    5, which ran later (the conditions from version 3), of eugenol (odor 3)
+    and Acetophenone (odor 4) in turn. Every ROI is 100 and 101 in turn
     before the odor, and while it is on, 100 plus `change`: in the first
     program, from 9 under to 9 over for eugenol (the first lowest), the
     other way round for Acetophenone, and in the second, half of each the
@@ -183,6 +185,13 @@ def write_traces(folder, version=2, call_id=5, neuropils=None) -> str:
             write_table(handle.create_group("programs"), programs.astype(text))
             handle.attrs["version"] = version
 
+        if version >= 3:
+            handle.create_dataset(
+                "conditions",
+                data=np.array(["baseline", "baseline", "ket/xyl", "ket/xyl"], object),
+                dtype=h5py.string_dtype(),
+            )
+
     return path
 
 
@@ -196,26 +205,41 @@ def loaded(app, page: TracesPage, folder) -> TracesPage:
     return page
 
 
-def test_the_trials_are_split_by_program_in_the_order_they_ran(tmp_path):
+def test_the_trials_are_split_by_condition_or_else_by_program(tmp_path):
     traces = RoiTraces.read(write_traces(tmp_path))
 
-    # Program 7 ran first, though its id is larger
+    # The condition noted for each, in the order they first come
     [(before, first), (after, second)] = conditions(traces)
-    assert (before, after) == TWO_CONDITIONS
+    assert (before, after) == ("baseline", "ket/xyl")
     assert list(first) == [True, True, False, False]
     assert list(second) == [False, False, True, True]
 
-    # Odors by name, case aside, each with its trials
+    # Odors by id, each with its trials
     assert [(name, list(trials)) for name, trials in odor_trials(traces, first)] == [
-        ("Acetophenone", [1]),
-        ("eugenol", [0]),
+        ("3 - eugenol", [0]),
+        ("4 - Acetophenone", [1]),
     ]
 
-    # One program, or none known (an older file), is all the trials
-    traces.acquisitions["program_id"] = 7
-    assert [name for name, _ in conditions(traces)] == [ALL_TRIALS]
-    traces.programs = None
-    [(name, everything)] = conditions(traces)
+    # One with none noted, apart
+    traces.acquisitions.loc[2, "condition"] = None
+    assert [name for name, _ in conditions(traces)] == [
+        "baseline",
+        NO_CONDITION,
+        "ket/xyl",
+    ]
+
+    # None noted (an older file): the programs, in the order they ran;
+    # program 7 first, though its id is larger
+    older = RoiTraces.read(write_traces(tmp_path, version=2))
+    [(one, first), (two, second)] = conditions(older)
+    assert (one, two) == ("Program 1", "Program 2")
+    assert list(first) == [True, True, False, False]
+
+    # One program, or none known, is all the trials
+    older.acquisitions["program_id"] = 7
+    assert [name for name, _ in conditions(older)] == [ALL_TRIALS]
+    older.programs = None
+    [(name, everything)] = conditions(older)
     assert name == ALL_TRIALS and everything.all()
 
 
@@ -268,24 +292,24 @@ def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
 
 def test_the_page_shows_the_rois_by_response(app, tmp_path):
     page = loaded(app, TracesPage(), tmp_path)
-    assert [page.condition.itemText(i) for i in range(2)] == list(TWO_CONDITIONS)
-    assert page.odor.currentText() == "Acetophenone (1)"
+    assert [page.condition.itemText(i) for i in range(2)] == ["baseline", "ket/xyl"]
+    assert page.odor.currentText() == "3 - eugenol"
     assert [page.measure.itemText(i) for i in range(page.measure.count())] == [
         "z-score"
     ]
     assert page.neuropil_line.text() == "0.70"
 
     # Sorted by the response to the odor shown, in the first condition: the
-    # first ROI goes up most for Acetophenone. The colors go as far as the
-    # largest response to any odor in any condition
-    assert list(page.heatmap.order) == list(range(ROIS))
+    # last ROI goes up most for eugenol. The colors go as far as the largest
+    # response to any odor in any condition
+    assert list(page.heatmap.order) == list(range(ROIS))[::-1]
     assert page.shown["limit"] == rounded_up(abs(corrected_z(0))) == 20.0
     np.testing.assert_allclose(page.shown["window"], (0.0, 2.0))
 
-    # On the map, the first ROI red and the last blue, over the image
+    # On the map, the first ROI blue and the last red, over the image
     overlay = page.canvas.overlay
     first, last = overlay.pixelColor(2, 2), overlay.pixelColor(2 + 6 * 9, 2)
-    assert first.red() > first.blue() and last.blue() > last.red()
+    assert first.blue() > first.red() and last.red() > last.blue()
     assert overlay.pixelColor(0, 10).alpha() == 0  # no ROI there
     assert page.canvas.caption == "Response (0–2.0 s)"
     assert page.line.text() == (
@@ -304,7 +328,7 @@ def test_the_heatmap_keeps_the_order_of_its_reference(app, tmp_path):
     up = list(range(ROIS))  # the first ROI first: Acetophenone
 
     # The odor shown sorts it, in the first condition whatever is shown
-    page.odor.setCurrentIndex(page.odor.findData("eugenol"))
+    page.odor.setCurrentIndex(page.odor.findData("3 - eugenol"))
     page.refresh()
     assert list(page.heatmap.order) == up[::-1]
     page.condition.setCurrentIndex(1)  # where eugenol does the opposite
@@ -315,7 +339,7 @@ def test_the_heatmap_keeps_the_order_of_its_reference(app, tmp_path):
     page.refresh()
     assert list(page.heatmap.order) == up
     page.sort_condition.setCurrentIndex(1)
-    page.sort_odor.setCurrentIndex(page.sort_odor.findData("Acetophenone"))
+    page.sort_odor.setCurrentIndex(page.sort_odor.findData("4 - Acetophenone"))
     page.refresh()
     assert list(page.heatmap.order) == up
 
@@ -518,10 +542,10 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     # response; the odor even with a box of the page in focus
     page = window.traces
     QTest.keyClick(window, Qt.Key.Key_Down)
-    assert page.odor.currentText() == "eugenol (1)"
+    assert page.odor.currentText() == "4 - Acetophenone"
     page.condition.setFocus()
     QTest.keyClick(page.condition, Qt.Key.Key_Down)
-    assert page.odor.currentText() == "Acetophenone (1)"
+    assert page.odor.currentText() == "3 - eugenol"
     assert page.condition.currentIndex() == 0
     assert not window.average_action.isEnabled()
     QTest.keyClick(window, Qt.Key.Key_Right)
