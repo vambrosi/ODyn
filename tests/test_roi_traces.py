@@ -32,7 +32,8 @@ def with_onsets(db, frame=2, programs=False):
     Every acquisition of the group with its odor on at `frame` and off 3
     frames later, in bursts 10 s apart in `sync.h5` (at 1 kHz, frames 70
     samples apart); with `programs`, also a trial each, the first two in
-    one program and the last in another.
+    one program and the last in another, and the condition of each: the
+    first at baseline, the last under ketamine, the second not noted.
     """
     with db._locked() as con, con:
         con.execute("""
@@ -83,6 +84,16 @@ def with_onsets(db, frame=2, programs=False):
                     VALUES (?, ?, ?, ?, ?, 'na', ?, ?, 1);
                 """,
                 [acq_id, at, at, at, acq_id - 1, acq_id, program_id],
+            )
+
+        for acq_id, condition in [(1, "baseline"), (3, "ket/xyl")]:
+            con.execute(
+                """
+                INSERT INTO annotations
+                    (target_type, target_id, key, value, method_call_id)
+                    VALUES ('acquisition', ?, 'condition', ?, 900);
+                """,
+                [acq_id, condition],
             )
 
 
@@ -188,6 +199,7 @@ def test_the_traces_of_rois_and_their_neuropil_are_saved_per_call(group):
     with h5py.File(path) as handle:
         assert list(handle["odor_ids"]) == [-1, -1, -1]
         assert list(handle["odors"].asstr()[()]) == ["", "", ""]
+        assert list(handle["conditions"].asstr()[()]) == ["", "", ""]
         assert json.loads(handle.attrs["neuropil"]) == {
             "gap_um": 2.0,
             "area_um2": 350.0,
@@ -237,6 +249,7 @@ def test_the_traces_keep_the_wheel_speed_and_the_odor_and_program_of_each(
         assert list(handle["program_ids"]) == [1, 1, 2]
         programs = read_table(handle["programs"])
         assert list(programs["program_name"]) == ["pre", "post"]
+        assert list(handle["conditions"].asstr()[()]) == ["baseline", "", "ket/xyl"]
 
 
 def test_a_traces_file_reads_the_same_without_the_database(behaving):
@@ -246,7 +259,8 @@ def test_a_traces_file_reads_the_same_without_the_database(behaving):
     np.testing.assert_array_equal(traces.wheel, described.wheel)
     assert traces.method_call_id == described.method_call_id
 
-    # The odor and program of each acquisition, as the file has them
+    # The odor, program, and condition of each acquisition, as the file has
+    # them, and as the database has them
     assert list(traces.acquisitions["odor"]) == [
         "mineral oil",
         "eugenol",
@@ -254,6 +268,9 @@ def test_a_traces_file_reads_the_same_without_the_database(behaving):
     ]
     assert list(traces.acquisitions["odor_id"]) == [0, 1, 2]
     assert list(traces.acquisitions["program_id"]) == [1, 1, 2]
+    conditions = ["baseline", "", "ket/xyl"]  # the second none
+    assert list(traces.acquisitions["condition"].fillna("")) == conditions
+    assert list(described.acquisitions["condition"].fillna("")) == conditions
     assert list(traces.programs["program_name"]) == ["pre", "post"]
     assert list(described.programs["program_name"]) == ["pre", "post"]
     assert (traces.group_id, traces.version) == (behaving.group_id, TRACES_VERSION)

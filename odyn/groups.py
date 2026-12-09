@@ -185,9 +185,9 @@ TRACE_CHUNK_FRAMES = 32
 
 # What a traces file holds, by version: 1 the traces of the ROIs and of their
 # neuropil, the ROI table, and the odors; 2 also the wheel speed during each
-# frame, when each odor stopped, and the program of each acquisition. Files
-# without a version are 1.
-TRACES_VERSION = 2
+# frame, when each odor stopped, and the program of each acquisition; 3 also
+# the condition of each acquisition. Files without a version are 1.
+TRACES_VERSION = 3
 
 
 def neuropil_masks(
@@ -286,8 +286,8 @@ class RoiTraces:
     - `F`: brightness, with shape acquisition x frame x ROI;
     - `times`: when each frame happened, in seconds from the odor onset;
     - `roi_labels`: the ROI numbers, in the order of the last axis;
-    - `acquisitions`: odor, program and outcome of each acquisition, in the
-    order of the first axis;
+    - `acquisitions`: odor, program, condition, and outcome of each
+    acquisition, in the order of the first axis;
     - `Fneu`: the brightness of the neuropil around each ROI, as `F` (see
     `neuropil_masks`), `None` in files saved without it. `corrected` takes
     it out (suite2p uses `F - 0.7 * Fneu`);
@@ -337,9 +337,10 @@ class RoiTraces:
     def read(cls, path: str | Path) -> RoiTraces:
         """
         The ROI traces in the file `path` (`Group.save_roi_traces`), read
-        without the database: the odor (`odor_id` and `odor`) and the
-        `program_id` of each acquisition are as the file has them, from when
-        it was saved (`Group.roi_traces` reads them from the database).
+        without the database: the odor (`odor_id` and `odor`), the
+        `program_id`, and the `condition` of each acquisition are as the file
+        has them, from when it was saved (`Group.roi_traces` reads them from
+        the database).
 
         **USAGE**
         ```python
@@ -358,6 +359,9 @@ class RoiTraces:
             odors = handle["odors"].asstr()[()] if "odors" in handle else None
             program_ids = optional("program_ids")
             programs = read_table(handle["programs"]) if "programs" in handle else None
+            conditions = (
+                handle["conditions"].asstr()[()] if "conditions" in handle else None
+            )
             neuropil = handle.attrs.get("neuropil")
 
             traces = cls(
@@ -373,6 +377,11 @@ class RoiTraces:
                             else [str(odor) or None for odor in odors]
                         ),
                         "program_id": _known(program_ids, len(acq_ids)),
+                        "condition": (
+                            [None] * len(acq_ids)
+                            if conditions is None
+                            else [str(condition) or None for condition in conditions]
+                        ),
                     },
                     index=pd.Index(acq_ids, name="acq_id"),
                 ),
@@ -4109,6 +4118,8 @@ class Group(CallRecorder):
         - `odor_off`, when each odor stopped, in seconds from its onset;
         - `program_ids` and `programs/` (the id, name, and start of each), the
         olfactometer program of each acquisition (-1 for none);
+        - `conditions`, the condition each acquisition was recorded in (its
+        `condition` annotation; empty for none);
         - `rois/`, the table of the ROIs from the mask file when it has one
         (curated sets do), with `neuropil_pixels`;
         - the attribute `version`, `TRACES_VERSION`.
@@ -4275,6 +4286,13 @@ class Group(CallRecorder):
                     data=trials["program_id"].fillna(-1).to_numpy(dtype=np.int64),
                 )
                 write_table(handle.create_group("programs"), program_table)
+                handle.create_dataset(
+                    "conditions",
+                    data=np.asarray(
+                        [c or "" for c in self._conditions(chosen)], dtype=object
+                    ),
+                    dtype=h5py.string_dtype(),
+                )
                 write_table(handle.create_group("rois"), table)
 
                 handle.attrs["version"] = TRACES_VERSION
@@ -4314,11 +4332,11 @@ class Group(CallRecorder):
         `traces.F` has shape acquisition x frame x ROI, `traces.times` says
         when each frame happened relative to the odor onset, and
         `traces.acquisitions` says what each acquisition was: its odor (and
-        its name, `odor`), program and outcome, read from the database rather
-        than from the file (`RoiTraces.read`), so a later correction shows up
-        here, and so are the programs, `traces.programs`. `traces.Fneu` is the
-        neuropil around each ROI, and `traces.rois` the table of the ROIs (see
-        `RoiTraces`).
+        its name, `odor`), program, condition, and outcome, read from the
+        database rather than from the file (`RoiTraces.read`), so a later
+        correction shows up here, and so are the programs,
+        `traces.programs`. `traces.Fneu` is the neuropil around each ROI, and
+        `traces.rois` the table of the ROIs (see `RoiTraces`).
 
         **ALERT**: run `save_roi_traces()` first. Acquisitions the database
         cannot describe are kept, with their odor and outcome left empty.
@@ -4364,8 +4382,8 @@ class Group(CallRecorder):
 
     def _describe(self, acq_ids: np.ndarray) -> pd.DataFrame:
         """
-        Odor (its id and, in `odor`, its name), program and outcome of each
-        acquisition, in the order given.
+        Odor (its id and, in `odor`, its name), program, condition, and
+        outcome of each acquisition, in the order given.
 
         Rows the database cannot describe are kept and left empty, so the
         frame stays lined up with the first axis of `F`.
@@ -4397,8 +4415,24 @@ class Group(CallRecorder):
                 for odor in described["odor_id"]
             ],
         )
+        described["condition"] = self._conditions(acq_ids)
 
         return described
+
+    def _conditions(self, acq_ids) -> list[None | str]:
+        """
+        The condition each acquisition was recorded in (its `condition`
+        annotation, from the ranges of the session page), `None` for none,
+        in the order given.
+        """
+        annotations = self.db.annotations_for("acquisition")
+
+        if "condition" not in annotations.columns:
+            return [None] * len(acq_ids)
+
+        found = annotations["condition"].reindex(list(acq_ids))
+
+        return [None if pd.isna(value) else str(value) for value in found]
 
     def z_score_average_movies(
         self, *, photobleach_window_s: float = 1.0, only_approved: bool = True
