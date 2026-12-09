@@ -481,6 +481,36 @@ def test_rois_are_selected_on_the_map_and_the_heatmap(app, tmp_path):
     assert page.plots.rows[0].note == "Select ROIs on map or heatmap"
 
 
+def test_a_drag_with_shift_on_the_map_adds_the_rois_in_its_rectangle(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    page.resize(1000, 700)
+    page.show()
+    app.processEvents()
+    page.pick(9)
+    canvas, shift = page.canvas, Qt.KeyboardModifier.ShiftModifier
+
+    # From above the third ROI to below the fifth: those three join, in
+    # their order, and the rectangle shows while the drag goes on
+    start = canvas.canvas_point(0.5, 2 + 6 * 2 - 0.5).toPoint()
+    end = canvas.canvas_point(5.5, 2 + 6 * 4 + 2.5).toPoint()
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, shift, start)
+    QTest.mouseMove(canvas, end)
+    assert canvas._band is not None
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, shift, end)
+    assert page.selected == [9, 2, 3, 4] and canvas._band is None
+    assert page.slots == {9: 0, 2: 1, 3: 2, 4: 3}
+
+    # Without Shift, a drag pans and selects nothing; with Shift and no
+    # drag, a click adds as before
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(canvas, end)
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=end)
+    assert page.selected == [9, 2, 3, 4]
+    middle = canvas.canvas_point(2.5, 2 + 6 * 7 + 0.5).toPoint()
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, shift, middle)
+    assert page.selected == [9, 2, 3, 4, 7]
+
+
 def test_the_neuropil_is_found_again_as_the_traces_had_it(tmp_path):
     found = load(write_traces(tmp_path), tmp_path, tmp_path / "mean.tif")
     counts = [len(pixels) for pixels in found["neuropils"]]

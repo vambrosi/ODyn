@@ -32,11 +32,12 @@ Each trial is measured against its own frames before the odor, as z-scores
   colors), every ROI is gray and their mean is drawn over them.
 
 A click on a ROI, on the map or the heatmap, selects it (again: lets it
-go), and Shift adds it or takes it away; Select all and Clear selection
-are on the bar of the window. A click or a drag on the plots shows that
-time on the map, and the window steps it a frame (arrows left and right),
-goes back to the response (Back to average), and steps the odor (arrows up
-and down). The wheel zooms the map and a drag pans it.
+go), and Shift adds it or takes it away; a drag with Shift on the map adds
+the ROIs whose middles are in the rectangle it draws. Select all and Clear
+selection are on the bar of the window. A click or a drag on the plots
+shows that time on the map, and the window steps it a frame (arrows left
+and right), goes back to the response (Back to average), and steps the
+odor (arrows up and down). The wheel zooms the map and a drag pans it.
 """
 
 from __future__ import annotations
@@ -85,7 +86,7 @@ from PySide6.QtWidgets import (
 from ..groups import NEUROPIL_FACTOR, RoiTraces, baseline_z_scores, neuropil_masks
 from ..segmentation import read_curated
 from . import style
-from .canvas import OUTLINE_PX, CellCanvas, gray8, levels16, outline
+from .canvas import DRAG_PX, OUTLINE_PX, CellCanvas, gray8, levels16, outline
 
 # The trials by the condition noted for each acquisition, those without one
 # apart; with none noted, by program; with one program or none, all of them
@@ -398,6 +399,21 @@ def rounded_up(value: float) -> float:
     )
 
 
+def middles(pixels: list[np.ndarray], width: int) -> np.ndarray:
+    """
+    The middle of each ROI of `pixels` (indices into an image `width` wide),
+    as (row, column) in image units, a pixel spanning one; NaN for none.
+    """
+    found = np.full((len(pixels), 2), np.nan)
+
+    for roi, each in enumerate(pixels):
+        if len(each):
+            rows, columns = np.divmod(each, width)
+            found[roi] = rows.mean() + 0.5, columns.mean() + 0.5
+
+    return found
+
+
 def strips(traces: RoiTraces) -> list[tuple[str, np.ndarray, str, tuple]]:
     """
     What the strips beside the heatmap show of each ROI, by name, with its
@@ -583,37 +599,83 @@ class TraceCanvas(CellCanvas):
     The map: the canvas of the curation (`CellCanvas`), the ROIs filled in
     its `overlay`, and the selected outlined in `colors` (by kind), thin so
     their fills still show; what the fills show is in `caption`, at the top
-    left. `modifiers` are those of the last click.
+    left. `modifiers` are those of the last click. A drag with Shift draws a
+    rectangle instead of panning, and `boxed(rectangle)` gives it, in image
+    units, as the drag ends.
     """
+
+    boxed = Signal(QRectF)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.colors: dict[str, QColor] = {}
         self.caption = ""
         self.modifiers = Qt.KeyboardModifier.NoModifier
+        self._band_from: None | QPointF = None  # where a drag with Shift began
+        self._band: None | QRectF = None  # the rectangle it has drawn so far
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         super().paintEvent(event)
 
-        if self.image is None or not self.caption or not self.outlines:
+        if self.image is None:
             return
 
         painter = QPainter(self)
-        metrics = QFontMetricsF(self.font())
-        box = QRectF(
-            8, 8, metrics.horizontalAdvance(self.caption) + 14, metrics.height() + 8
-        )
-        painter.fillRect(box, QColor(0, 0, 0, 170))
-        painter.setPen(QColor(255, 255, 255))
-        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self.caption)
+
+        if self._band is not None:
+            painter.setPen(QPen(QColor(255, 255, 255), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(255, 255, 255, 40))
+            painter.drawRect(self._band)
+
+        if self.caption and self.outlines:
+            metrics = QFontMetricsF(self.font())
+            box = QRectF(
+                8, 8, metrics.horizontalAdvance(self.caption) + 14, metrics.height() + 8
+            )
+            painter.fillRect(box, QColor(0, 0, 0, 170))
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self.caption)
+
         painter.end()
 
     def _pens(self, kind: str, scale: float) -> list[QPen]:
         return [QPen(self.colors[kind], OUTLINE_PX / scale)]
 
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        shift = event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+        left = event.button() == Qt.MouseButton.LeftButton
+        self._band_from = event.position() if shift and left else None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        if self._band_from is None:
+            super().mouseMoveEvent(event)
+            return
+
+        moved = event.position() - self._band_from
+
+        if self._band is not None or abs(moved.x()) + abs(moved.y()) >= DRAG_PX:
+            self._band = QRectF(self._band_from, event.position()).normalized()
+            self.update()
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self.modifiers = event.modifiers()
-        super().mouseReleaseEvent(event)
+        band, self._band, self._band_from = self._band, None, None
+
+        if band is None:  # a click, or a drag that pans
+            super().mouseReleaseEvent(event)
+            return
+
+        self._press = None  # so the canvas takes it for no click
+        self.update()
+        band = band.intersected(self.target_rect())
+
+        if not band.isEmpty():
+            corners = (
+                self.image_point(band.topLeft()),
+                self.image_point(band.bottomRight()),
+            )
+            self.boxed.emit(QRectF(*corners).normalized())
 
 
 # --------------------------------------------------------------------------- #
@@ -1256,6 +1318,7 @@ class TracesPage(QWidget):
         self.look = (0.5, 1.0)  # its gamma and brightness
         self.where: None | np.ndarray = None  # 1 + the ROI of each pixel
         self.pixels: list[np.ndarray] = []
+        self.middles = np.zeros((0, 2))  # of each ROI, as (row, column)
         self.neuropils: list[np.ndarray] = []
         self.about: dict = {}
         self.conditions: list[tuple[str, np.ndarray]] = []
@@ -1280,6 +1343,7 @@ class TracesPage(QWidget):
 
         self.canvas = TraceCanvas()
         self.canvas.clicked.connect(self._clicked)
+        self.canvas.boxed.connect(self._boxed)
         self.heatmap = ResponseHeatmap()
         self.heatmap.picked.connect(self.pick)
         self.plots = TracePlots()
@@ -1402,6 +1466,7 @@ class TracesPage(QWidget):
         self.traces = result["traces"]
         self.where, self.about = result["where"], result["about"]
         self.pixels, self.neuropils = result["pixels"], result["neuropils"]
+        self.middles = middles(self.pixels, self.where.shape[1])
         self.levels = result["levels"]
         self.strips = strips(self.traces)
         self.selected, self.slots, self.shown, self.moment = [], {}, {}, None
@@ -1556,6 +1621,25 @@ class TracesPage(QWidget):
         if roi >= 0:
             shift = self.canvas.modifiers & Qt.KeyboardModifier.ShiftModifier
             self.pick(roi, bool(shift))
+
+    def _boxed(self, box: QRectF) -> None:
+        """
+        A rectangle drawn on the map: the ROIs whose middles are in it join
+        the selection, in their order.
+        """
+        rows, columns = self.middles.T
+        inside = (
+            (box.top() <= rows)
+            & (rows <= box.bottom())
+            & (box.left() <= columns)
+            & (columns <= box.right())
+        )
+        chosen = set(self.selected)
+        added = [int(roi) for roi in np.flatnonzero(inside) if roi not in chosen]
+
+        if added:
+            self.selected += added
+            self._selection_changed()
 
     def _many(self) -> bool:
         """Whether more ROIs are selected than there are colors."""

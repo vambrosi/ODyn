@@ -186,6 +186,7 @@ SHARED = ("outlines", "fit", "image", "help")
 TRACE_MOUSE = (
     ("Click", "Select a ROI, on map or heatmap"),
     ("Shift+click", "Add or remove a ROI"),
+    ("Shift+drag", "Add ROIs in a rectangle"),
     ("Click on plots", "Show that time on map"),
     ("Drag", "Pan the map"),
     ("Wheel", "Zoom the map"),
