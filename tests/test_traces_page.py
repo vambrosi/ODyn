@@ -468,7 +468,7 @@ def test_rois_are_selected_on_the_map_and_the_heatmap(app, tmp_path):
     legend = [name for _, name in page.plots.legend]
     assert legend == ["ROI 4", "ROI 6", "ROI 2", "Trials"]
 
-    # Past eight, each ROI is gray under their mean, and thin on the map
+    # Past five, each ROI is gray under their mean, and white on the map
     page.select_all()
     assert page.selected[:3] == [3, 5, 1] and len(page.selected) == ROIS
     assert {kind for _, _, kind in page.canvas.shapes} == {"many"}

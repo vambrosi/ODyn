@@ -28,7 +28,7 @@ Each trial is measured against its own frames before the odor, as z-scores
   lighter and their mean over them; and the wheel speed in those trials.
   Each plot keeps one range for every ROI, odor, and condition, so they
   all compare (it holds all but the few ROIs furthest out), and the cell
-  and the corrected share theirs. Past eight ROIs (more than there are
+  and the corrected share theirs. Past five ROIs (more than there are
   colors), every ROI is gray and their mean is drawn over them.
 
 A click on a ROI, on the map or the heatmap, selects it (again: lets it
@@ -138,28 +138,11 @@ WHEEL_LEAST = (-2.0, 10.0)
 ROI_PERCENT = 1.0
 
 # The selected ROIs, each with the first color free as it is selected: on
-# the window, in its theme, and on the black of the map and the heatmap
+# the window, in its theme, and on the black of the map, the dark set. No
+# blue, orange, or red, which are near the colors of the responses
 SLOTS = {
-    "light": (
-        "#257de0",
-        "#f47230",
-        "#00b894",
-        "#f2a600",
-        "#ee7fac",
-        "#008a17",
-        "#6a4ce2",
-        "#ec4647",
-    ),
-    "dark": (
-        "#338ced",
-        "#e76624",
-        "#00a888",
-        "#d28e05",
-        "#e24d8b",
-        "#0aac23",
-        "#9887ef",
-        "#eb6263",
-    ),
+    "light": ("#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"),
+    "dark": ("#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef"),
 }
 MANY = "#ffffff"  # the outlines of the selected ROIs past the colors
 
@@ -167,8 +150,9 @@ MANY = "#ffffff"  # the outlines of the selected ROIs past the colors
 FILL_ALPHA = 200
 NEUROPIL_ALPHA = 120
 
-# The trials in the plots, lighter than their mean
+# The trials in the plots, lighter than their mean, and the time hovered
 TRIAL_ALPHA = 80
+HOVER_ALPHA = 120
 
 OLD_TRACES = (
     "These traces were saved by an older version, without the programs and "
@@ -597,10 +581,9 @@ class _Loader(QThread):
 class TraceCanvas(CellCanvas):
     """
     The map: the canvas of the curation (`CellCanvas`), the ROIs filled in
-    its `overlay`, and the selected outlined in `colors` (by kind) over a
-    dark ring, so they show on any fill (thin and with none past the
-    colors, `many`); what the fills show is in `caption`, at the top left.
-    `modifiers` are those of the last click.
+    its `overlay`, and the selected outlined in `colors` (by kind), thin so
+    their fills still show; what the fills show is in `caption`, at the top
+    left. `modifiers` are those of the last click.
     """
 
     def __init__(self, parent=None):
@@ -626,12 +609,7 @@ class TraceCanvas(CellCanvas):
         painter.end()
 
     def _pens(self, kind: str, scale: float) -> list[QPen]:
-        if kind == "many":  # thin, so the fills still show
-            return [QPen(self.colors[kind], OUTLINE_PX / scale)]
-
-        width = OUTLINE_PX * 1.8 / scale
-
-        return [QPen(QColor(0, 0, 0, 200), width * 2.4), QPen(self.colors[kind], width)]
+        return [QPen(self.colors[kind], OUTLINE_PX / scale)]
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self.modifiers = event.modifiers()
@@ -933,9 +911,10 @@ class TracePlots(QWidget):
     Rows of lines over the same times (`set_plots`), each with its label and
     range at the left (a trial far out of it is cut), the odor shaded while
     on, the seconds under the last row, and the legend above, after the
-    unit. A solid line marks the time the map shows (`moment`, a frame).
-    Hovering marks the time, and names the values of the row there; a click
-    or a drag picks the time (`moment_picked(frame)`).
+    unit. A solid line in the color of the text marks the time the map
+    shows (`moment`, a frame). Hovering marks the time, fainter, and names
+    the values of the row there; a click or a drag picks the time
+    (`moment_picked(frame)`).
     """
 
     moment_picked = Signal(int)
@@ -1045,16 +1024,14 @@ class TracePlots(QWidget):
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self._picture)
 
-        palette = self.palette()
+        text = self.palette().color(QPalette.ColorRole.WindowText)
         marks = []
 
         if self.moment is not None and len(self.times):
-            chosen = palette.color(QPalette.ColorRole.Highlight)
-            marks.append((float(self.times[self.moment]), QPen(chosen, 2)))
+            marks.append((float(self.times[self.moment]), QPen(text, 2)))
 
         if self.marker is not None and len(self.times):
-            text = palette.color(QPalette.ColorRole.WindowText)
-            marks.append((self.marker, QPen(text, 1)))
+            marks.append((self.marker, _pen(text, 1, HOVER_ALPHA)))
 
         for time, pen in marks:
             painter.setPen(pen)
@@ -1805,13 +1782,18 @@ class TracesPage(QWidget):
         return self._outlines[roi]
 
     def _mark(self) -> None:
-        """The selected ROIs, at the left of their rows of the heatmap."""
-        many = self._many()
+        """
+        The selected ROIs, at the left of their rows of the heatmap, on the
+        window: in the colors for its theme, or in the text color past them.
+        """
+        if self._many():
+            text = self.palette().color(QPalette.ColorRole.WindowText)
+            self.heatmap.set_marks({roi: text for roi in self.selected})
+            return
+
+        colors = SLOTS["dark" if style.is_dark() else "light"]
         self.heatmap.set_marks(
-            {
-                roi: QColor(MANY if many else SLOTS["dark"][self.slots[roi]])
-                for roi in self.selected
-            }
+            {roi: QColor(colors[self.slots[roi]]) for roi in self.selected}
         )
 
     def _plot(self) -> None:
