@@ -31,8 +31,7 @@ basin and the image.
   outlines and each dashed set, shown or hidden; fit, and the brightness and
   gamma of the image; Select all, Clear selection, and Back to average, of
   the trace page; the shortcuts (`KEYS`, on a card in the middle of the
-  image); and Submit, at its foot. The tools of no use on the page shown
-  are greyed.
+  image); and Submit, at its foot. The tools of the other page are hidden.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -632,7 +631,7 @@ class CurationWindow(QWidget):
         bar, holder = self._bar("ROIs")
         self.undo_action = self._action(bar, "undo", self.undo)
         self.redo_action = self._action(bar, "redo", self.redo)
-        bar.addSeparator()
+        undo_gap = bar.addSeparator()
         self.outlines = self._action(
             bar, "outlines", self._outlines_toggled, checked=True
         )
@@ -653,7 +652,7 @@ class CurationWindow(QWidget):
         self.image_button = bar.widgetForAction(self.image_action)
         self.image_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.image_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
-        bar.addSeparator()
+        trace_gap = bar.addSeparator()
         self.select_action = self._action(bar, "select-all", self.traces.select_all)
         # Esc has a shortcut of its own (`_escape`), so none here
         self.clear_action = self._action(bar, "clear-focus", None)
@@ -669,7 +668,22 @@ class CurationWindow(QWidget):
         filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         bar.addWidget(filler)
         self.submit_action = self._action(bar, "submit", self._submit)
-        self.submit_action.setVisible(self.submit is not None)
+
+        # The tools of one page, hidden on the other (`_enable`)
+        self.curate_tools = [
+            self.undo_action,
+            self.redo_action,
+            undo_gap,
+            self.show_rejected,
+            self.show_excluded,
+            self.show_dropped,
+        ]
+        self.trace_tools = [
+            trace_gap,
+            self.select_action,
+            self.clear_action,
+            self.average_action,
+        ]
 
         return holder
 
@@ -1509,9 +1523,20 @@ class CurationWindow(QWidget):
         self._enable()
 
     def _enable(self) -> None:
-        """Each tool as the page shown and what it shows allow."""
+        """
+        The tools of the page shown, each as what it shows allows; those of
+        the other page hidden.
+        """
         curating = self.pages.currentIndex() == CURATE_STEP
         tracing = not curating and self.traces.traces is not None
+
+        for action in self.curate_tools:
+            action.setVisible(curating)
+
+        for action in self.trace_tools:
+            action.setVisible(not curating)
+
+        self.submit_action.setVisible(curating and self.submit is not None)
         self.select_action.setEnabled(tracing)
         self.clear_action.setEnabled(tracing and bool(self.traces.selected))
         self.average_action.setEnabled(tracing and self.traces.moment is not None)
@@ -1521,9 +1546,6 @@ class CurationWindow(QWidget):
 
         for shortcut in self.trace_keys:
             shortcut.setEnabled(tracing)
-
-        for action in (self.show_rejected, self.show_excluded, self.show_dropped):
-            action.setEnabled(curating)
 
         ready = curating and self.curation is not None
         picked = ready and self.selected is not None
@@ -1541,8 +1563,8 @@ class CurationWindow(QWidget):
         self.reject.setEnabled(has_cell)
         self.follow.setEnabled(own and not grown)
         self.use_basin.setEnabled(picked and self.selected <= self.curation.basin_count)
-        self.undo_action.setEnabled(curating and bool(self.undo_stack))
-        self.redo_action.setEnabled(curating and bool(self.redo_stack))
+        self.undo_action.setEnabled(bool(self.undo_stack))
+        self.redo_action.setEnabled(bool(self.redo_stack))
         kept = ready and any(cell.kept for cell in self.curation.cells.values())
         self.submit_action.setEnabled(self.submit is not None and kept)
 

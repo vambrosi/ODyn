@@ -531,9 +531,10 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     window.loader.wait()
     app.processEvents()
     traces = next(a for a in window.steps.actions() if a.text() == "Traces")
-    assert traces.isEnabled() and not window.select_action.isEnabled()
+    assert traces.isEnabled() and window.undo_action.isVisible()
+    assert not window.select_action.isVisible()
 
-    # Ctrl+2 shows the newest traces; the tools of the curation grey
+    # Ctrl+2 shows the newest traces; the tools of the curation hide
     window.activateWindow()
     assert QTest.qWaitForWindowActive(window, 2000)
     QTest.keySequence(window, QKeySequence("Ctrl+2"))
@@ -545,7 +546,8 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
 
     assert window.pages.currentIndex() == TRACES_STEP
     assert window.traces.path == newest
-    assert window.select_action.isEnabled() and not window.undo_action.isEnabled()
+    assert window.select_action.isVisible() and window.select_action.isEnabled()
+    assert not any(a.isVisible() for a in window.curate_tools)
     assert not any(key.isEnabled() for key in window.curate_keys)
 
     # Ctrl+A selects every ROI there, and Esc lets them go
@@ -572,6 +574,8 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     # Back to the curation, its tools again, and not the arrows
     QTest.keySequence(window, QKeySequence("Ctrl+1"))
     assert window.pages.currentIndex() == 0
+    assert all(a.isVisible() for a in window.curate_tools)
+    assert not any(a.isVisible() for a in window.trace_tools)
     assert all(key.isEnabled() for key in window.curate_keys)
     assert not any(key.isEnabled() for key in window.trace_keys)
     window.close()
