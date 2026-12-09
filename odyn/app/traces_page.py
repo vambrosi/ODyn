@@ -26,9 +26,10 @@ Each trial is measured against its own frames before the odor, as z-scores
 - **The plots**, of the selected ROIs over time: the cell, its neuropil,
   and the cell once a of its neuropil is taken out (corrected), each trial
   lighter and their mean over them; and the wheel speed in those trials.
-  Each plot keeps its range for every odor and condition, so they compare,
-  and the cell and the corrected share theirs. Past eight ROIs (more than
-  there are colors), every ROI is gray and their mean is drawn over them.
+  Each plot keeps one range for every ROI, odor, and condition, so they
+  all compare (it holds all but the few ROIs furthest out), and the cell
+  and the corrected share theirs. Past eight ROIs (more than there are
+  colors), every ROI is gray and their mean is drawn over them.
 
 A click on a ROI, on the map or the heatmap, selects it (again: lets it
 go), and Shift adds it or takes it away; Select all and Clear selection
@@ -131,6 +132,10 @@ NEUROPIL_RANGE = (0.0, 1.0)
 
 # The range of the wheel speed (cm/s) at the least, so a still mouse is flat
 WHEEL_LEAST = (-2.0, 10.0)
+
+# The ranges of the plots hold the means of every ROI but this percent of
+# them furthest out each way, so a few far out do not flatten the others
+ROI_PERCENT = 1.0
 
 # The selected ROIs, each with the first color free as it is selected: on
 # the window, in its theme, and on the black of the map and the heatmap
@@ -343,19 +348,30 @@ def kept_span(
     least: None | tuple[float, float] = None,
 ) -> None | tuple[float, float]:
     """
-    The range a plot of `values` (acquisition x frame, and ROIs maybe)
-    keeps, whatever the odor and condition: the means of every group of
-    trials of `groups` (every odor in every condition) and, with `trials`,
-    the middle 96% of those trials; with 0 in it, and `least` at the least.
-    `None` without values.
+    The range a plot of `values` (acquisition x frame, and ROI maybe)
+    keeps, whatever the ROI, odor, and condition: the means of every group
+    of trials of `groups` (every odor in every condition) of every ROI but
+    the `ROI_PERCENT` furthest out each way, and with `trials`, the middle
+    96% of those trials; with 0 in it, and `least` at the least. `None`
+    without values.
     """
+    if not groups:
+        return None
+
+    means = np.stack([values[group].mean(axis=0) for group in groups])
+    rois = means.shape[2] if means.ndim == 3 else 1  # one for the wheel
+    each = means.reshape(-1, rois)  # the means of each ROI, a column each
+    each = each[:, np.isfinite(each).any(axis=0)]
     ends = []
 
-    for group in groups:
-        ends += _ends(values[group].mean(axis=0), (0, 100))
+    if each.size:
+        lows, highs = np.sort(np.nanmin(each, axis=0)), np.sort(np.nanmax(each, axis=0))
+        out = int(len(lows) * ROI_PERCENT / 100)  # the ROIs left out each way
+        ends += [float(lows[out]), float(highs[-1 - out])]
 
-    if trials and groups:
-        ends += _ends(values[np.concatenate(groups)], (2, 98))
+    if trials:
+        # Every seventh value is plenty to find the middle 96%, and quicker
+        ends += _ends(values[np.concatenate(groups)].reshape(-1)[::7], (2, 98))
 
     if not ends:
         return None
@@ -1089,8 +1105,10 @@ class TracePlots(QWidget):
                 row.label,
             )
 
-            if span is None:
+            if span is None or not row.lines:
                 painter.drawText(area, Qt.AlignmentFlag.AlignCenter, row.note)
+
+            if span is None:
                 continue
 
             for value, align in (
@@ -1275,7 +1293,7 @@ class TracesPage(QWidget):
         self._parts: dict[tuple, np.ndarray] = {}  # by part, measure, and a
         self._limits: dict[tuple, float] = {}  # by measure and a
         self._order: None | tuple[tuple, np.ndarray] = None  # by its reference
-        self._spans: None | tuple[tuple, list] = None  # by what sets them
+        self._spans: dict[tuple, None | tuple] = {}  # as `_parts`
         self._outlines: dict[int, tuple[QPainterPath, QRectF]] = {}
 
         self.refreshing = QTimer(self)
@@ -1411,7 +1429,7 @@ class TracesPage(QWidget):
         self.strips = strips(self.traces)
         self.selected, self.slots, self.shown, self.moment = [], {}, {}, None
         self._parts, self._limits, self._outlines = {}, {}, {}
-        self._order = self._spans = None
+        self._spans, self._order = {}, None
         self.canvas.fit()
         self.show_image()
         self.conditions = conditions(self.traces)
@@ -1654,37 +1672,32 @@ class TracesPage(QWidget):
 
         return self._order[1]
 
+    def _span(self, part: str) -> None | tuple[float, float]:
+        """`kept_span` of `part` (`_part`), kept as `_part` keeps it."""
+        measure, neuropil = self.measure.currentText(), self._neuropil()
+        key = (part, measure, neuropil if part == CORRECTED else None)
+
+        if key not in self._spans:
+            if part == CORRECTED:
+                self._spans = {k: v for k, v in self._spans.items() if k[0] != part}
+
+            self._spans[key] = kept_span(self._part(part), self.groups)
+
+        return self._spans[key]
+
     def _plot_spans(self) -> list[None | tuple[float, float]]:
         """
-        The ranges of the plots, the same for every odor and condition: the
-        cell and the corrected share theirs, and the wheel holds
-        `WHEEL_LEAST` at the least. Worked out again only as the ROIs
-        selected, the measure, or a change.
+        The ranges of the plots, the same for every ROI, odor, and condition
+        (`kept_span`): the cell and the corrected share theirs, and the wheel
+        holds `WHEEL_LEAST` at the least.
         """
-        key = (tuple(self.selected), self.measure.currentText(), self._neuropil())
+        shared = _union(self._span(CELL), self._span(CORRECTED))
+        wheel = self.traces.wheel
+        moved = (
+            None if wheel is None else kept_span(wheel, self.groups, least=WHEEL_LEAST)
+        )
 
-        if self._spans is None or self._spans[0] != key:
-            spans: list[None | tuple[float, float]] = [None, None, None]
-
-            if self.selected:
-                rois = list(self.selected)
-                cell, neuropil, corrected = (
-                    kept_span(
-                        self._part(part)[:, :, rois], self.groups, not self._many()
-                    )
-                    for part in (CELL, NEUROPIL, CORRECTED)
-                )
-                shared = _union(cell, corrected)
-                spans = [shared, neuropil, shared]
-
-            wheel = self.traces.wheel
-            least = WHEEL_LEAST
-            spans.append(
-                None if wheel is None else kept_span(wheel, self.groups, least=least)
-            )
-            self._spans = (key, spans)
-
-        return self._spans[1]
+        return [shared, self._span(NEUROPIL), shared, moved]
 
     # ----------------------------------------------------------------- #
     # Showing

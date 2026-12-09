@@ -356,15 +356,17 @@ def test_the_heatmap_keeps_the_order_of_its_reference(app, tmp_path):
     assert page.heatmap.order is kept
 
 
-def test_the_plots_keep_their_ranges_for_every_odor_and_condition(app, tmp_path):
+def test_the_plots_keep_their_ranges_for_every_roi_odor_and_condition(app, tmp_path):
     page = loaded(app, TracesPage(), tmp_path)
+    ranges = list(page.plots.ranges)  # set before any ROI is selected
     page.pick(9)
-    ranges = list(page.plots.ranges)
+    assert page.plots.ranges == ranges
 
     # The cell and the corrected share theirs, which holds every response of
-    # the ROI; the neuropil has its own, and the wheel holds -2 to 10
+    # every ROI; the neuropil has its own, and the wheel holds -2 to 10
     assert ranges[0] == ranges[2]
     assert ranges[0][0] < corrected_z(9, "Acetophenone") < corrected_z(9) < ranges[0][1]
+    assert ranges[0][0] < corrected_z(0) < corrected_z(0, "Acetophenone") < ranges[0][1]
     assert ranges[1] != ranges[0] and ranges[1][1] > NEUROPIL_Z
     assert ranges[3][0] < -2 and ranges[3][1] > 10
 
@@ -386,6 +388,20 @@ def test_the_plots_keep_their_ranges_for_every_odor_and_condition(app, tmp_path)
     assert [line.name for line in page.plots.rows[2].lines] == ["", "ROI 10"]
     assert [name for _, name in page.plots.legend] == ["ROI 10", "Trials"]
     assert page.plots.unit == "z-score"
+
+    # Whatever ROIs are selected
+    page.pick(4)
+    page.pick(0, add=True)
+    assert page.plots.ranges == ranges
+    page.select_all()
+    assert page.plots.ranges == ranges
+
+    # All but the 1% of ROIs furthest out each way: of 101, one far out
+    # leaves the range as it was
+    cell = part_signals(page.traces, CELL, "z-score", 0.7)
+    many = np.concatenate([cell] * 10, axis=2)
+    far = np.concatenate([many, cell[:, :, :1] * 50], axis=2)
+    assert kept_span(far, page.groups) == kept_span(many, page.groups)
 
 
 def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):
