@@ -2,10 +2,9 @@
 `odyn.app.traces_page`, offscreen: the trace page of the curation window,
 on a traces file written by hand (ten ROIs, in two conditions and two
 programs, two odors each), with its conditions, odors, and parts, the
-colors of the responses,
-the order of the heatmap and the ranges of the plots (the same for every
-odor and condition), the selection, the time on the map, and the steps and
-keys of the window.
+colors of the means in the odor window, the order of the heatmap and the
+ranges of the plots (the same for every odor and condition), the
+selection, the time on the map, and the steps and keys of the window.
 """
 
 import json
@@ -292,7 +291,7 @@ def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
     assert list(shades) == [0x38, 0x38, 0x8F, 0xE6, 0xE6, 0]
 
 
-def test_the_page_shows_the_rois_by_response(app, tmp_path):
+def test_the_page_shows_the_odor_window_of_every_roi(app, tmp_path):
     page = loaded(app, TracesPage(), tmp_path)
     assert [page.condition.itemText(i) for i in range(2)] == ["baseline", "ket/xyl"]
     assert page.odor.currentText() == "3 - eugenol"
@@ -301,9 +300,9 @@ def test_the_page_shows_the_rois_by_response(app, tmp_path):
     ]
     assert page.neuropil_line.text() == "0.70"
 
-    # Sorted by the response to the odor shown, in the first condition: the
-    # last ROI goes up most for eugenol. The colors go as far as the largest
-    # response to any odor in any condition
+    # Sorted by the mean in the odor window of the odor shown, in the first
+    # condition: the last ROI goes up most for eugenol. The colors go as far
+    # as the largest mean in the odor window of any odor in any condition
     assert list(page.heatmap.order) == list(range(ROIS))[::-1]
     assert page.shown["limit"] == rounded_up(abs(corrected_z(0))) == 20.0
     np.testing.assert_allclose(page.shown["window"], (0.0, 2.0))
@@ -313,7 +312,7 @@ def test_the_page_shows_the_rois_by_response(app, tmp_path):
     first, last = overlay.pixelColor(2, 2), overlay.pixelColor(2 + 6 * 9, 2)
     assert first.blue() > first.red() and last.red() > last.blue()
     assert overlay.pixelColor(0, 10).alpha() == 0  # no ROI there
-    assert page.canvas.caption == "Response (0–2.0 s)"
+    assert page.canvas.caption == "Odor window (0–2.0 s)"
     assert page.line.text() == (
         "1 trial, odor on for 2.0 s; 10 ROIs submitted by alice on 2026-12-01 "
         "at 09:30"
@@ -345,8 +344,8 @@ def test_the_heatmap_keeps_the_order_of_its_reference(app, tmp_path):
     page.refresh()
     assert list(page.heatmap.order) == up
 
-    # Each ROI by its largest response to any odor, up or down: the least
-    # changing first, as the larger of each pair goes down
+    # Each ROI by its largest mean in the odor window to any odor, up or
+    # down: the least changing first, as the larger of each pair goes down
     page.sort_odor.setCurrentIndex(page.sort_odor.findData(OVERALL))
     page.refresh()
     assert list(page.heatmap.order) == [4, 5, 3, 6, 2, 7, 1, 8, 0, 9]
@@ -364,8 +363,8 @@ def test_the_plots_keep_their_ranges_for_every_roi_odor_and_condition(app, tmp_p
     page.pick(9)
     assert page.plots.ranges == ranges
 
-    # The three of z-scores share one, which holds every response of every
-    # ROI here; the wheel speed has its own, which holds -2 to 10
+    # The three of z-scores share one, which holds every ROI here, to every
+    # odor; the wheel speed has its own, which holds -2 to 10
     assert ranges[0] == ranges[1] == ranges[2] == page.spans["z"]
     assert ranges[0][0] < corrected_z(9, "Acetophenone") < corrected_z(9) < ranges[0][1]
     assert ranges[0][0] < corrected_z(0) < corrected_z(0, "Acetophenone") < ranges[0][1]
@@ -539,15 +538,15 @@ def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):
     last = page.canvas.overlay.pixelColor(2 + 6 * 9, 2)
     assert last.red() > last.blue()
 
-    # A frame on, or back; and back to the response
+    # A frame on, or back; and back to the odor window
     page.step_moment(1)
     assert page.moment == 2
     page.step_moment(-5)
     assert page.moment == 0
-    page.show_response()
-    assert page.moment is None and page.canvas.caption == "Response (0–2.0 s)"
+    page.show_window()
+    assert page.moment is None and page.canvas.caption == "Odor window (0–2.0 s)"
 
-    # From the response, a step goes to the odor onset
+    # From the odor window, a step goes to the odor onset
     page.step_moment(1)
     assert page.traces.times[page.moment] == 0.0
 
@@ -700,7 +699,7 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     assert window.traces.selected == []
 
     # The arrows step the odor (round) and the time, and A goes back to the
-    # response; the odor even with a box of the page in focus
+    # odor window; the odor even with a box of the page in focus
     page = window.traces
     QTest.keyClick(window, Qt.Key.Key_Down)
     assert page.odor.currentText() == "4 - Acetophenone"

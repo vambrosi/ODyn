@@ -666,7 +666,7 @@ class CurationWindow(QWidget):
         self.clear_action.triggered.connect(
             lambda _=False: self.traces.clear_selection()
         )
-        self.average_action = self._action(bar, "average", self.traces.show_response)
+        self.average_action = self._action(bar, "average", self.traces.show_window)
         self.fit_shown_action = self._action(bar, "fit-shown", self.traces.fit_shown)
         self.fit_all_action = self._action(bar, "fit-all", self.traces.fit_all)
         bar.addSeparator()

@@ -12,17 +12,17 @@ Each trial is measured against its own frames before the odor, as z-scores
 (in units of how much it varies then), and then the trials are averaged.
 
 - **The map**: the mean image the ROIs were curated on, each ROI filled
-  with the color of its response (its mean, corrected, while the odor is
-  on), or of its value at a time picked on the plots; the selected ROIs
-  outlined in their colors, with their neuropil.
-- **The heatmap**: every ROI over time, sorted by its response in a
-  reference condition and to a reference odor (at first, the first
-  condition and the odor shown), or by its largest response there to any
-  odor (`OVERALL`): the most excited at the top and the most inhibited at
-  the bottom. Two strips at its left: the area of each ROI, and its
-  neuropil over its brightness. Its colors are those of the map: gray at 0,
-  red above, and blue below, as far as the responses to every odor in every
-  condition go, so all of them compare.
+  with the color of its mean, corrected, in the odor window (while the
+  valve is open), or of its value at a time picked on the plots; the
+  selected ROIs outlined in their colors, with their neuropil.
+- **The heatmap**: every ROI over time, sorted by its mean in the odor
+  window, in a reference condition and to a reference odor (at first, the
+  first condition and the odor shown), or by the largest such mean there,
+  up or down, to any odor (`OVERALL`): the most excited at the top and the
+  most inhibited at the bottom. Two strips at its left: the area of each
+  ROI, and its neuropil over its brightness. Its colors are those of the
+  map: gray at 0, red above, and blue below, as far as the means in the
+  odor window go for every odor in every condition, so all of them compare.
 - **The plots**, of the selected ROIs over time: the cell, its neuropil,
   and the cell once a of its neuropil is taken out (corrected), each trial
   lighter and their mean over them; and the wheel speed in those trials.
@@ -37,7 +37,7 @@ go), and Shift adds it or takes it away; a drag with Shift on the map adds
 the ROIs whose middles are in the rectangle it draws. Select all and Clear
 selection are on the bar of the window. A click or a drag on the plots
 shows that time on the map, and the window steps it a frame (arrows left
-and right), goes back to the response (Back to average), and steps the
+and right), goes back to the odor window (Back to average), and steps the
 odor (arrows up and down). The wheel zooms the map and a drag pans it.
 
 The ranges of the plots change only as asked: the wheel over a plot zooms
@@ -113,7 +113,7 @@ MEASURES = {"z-score": baseline_z_scores}
 CELL, NEUROPIL, CORRECTED = "Cell", "Neuropil", "Corrected"
 
 # The reference of the order of the heatmap: the condition and odor shown,
-# or, for each ROI, its largest response, up or down, to any odor
+# or, for each ROI, its largest mean in the odor window to any odor, up or down
 CURRENT_CONDITION = "Current condition"
 CURRENT_ODOR = "Current odor"
 OVERALL = "Overall max activity"
@@ -121,15 +121,15 @@ OVERALL = "Overall max activity"
 # The slider of a, in F - a Fneu, from 0 to 1 in these steps
 NEUROPIL_STEP = 0.05
 
-# How far the colors go: this percentile of the size of the responses, to
-# every odor in every condition, rounded up to one of these times a power of
-# 10
+# How far the colors go: this percentile of the size of the means in the
+# odor window, of every odor in every condition, rounded up to one of these
+# times a power of 10
 LIMIT_PERCENT = 99.0
 ROUND_STEPS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 
-# The responses, on black: gray at 0, lighter and redder above it and bluer
-# below, each arm one hue, its lightness (OKLab) rising evenly from the
-# middle to the end of the arm, where the limit is
+# The values on the map and the heatmap, on black: gray at 0, lighter and
+# redder above it and bluer below, each arm one hue, its lightness (OKLab)
+# rising evenly from the middle to the end of the arm, where the limit is
 MIDDLE = "#383838"
 COLOR_STEPS = 257  # odd, so 0 has a step of its own
 ABOVE = ("#5e3f3e", "#7d4947", "#9b5452", "#b8605e", "#d66c6a", "#f47977", "#ff9591")
@@ -156,7 +156,7 @@ ZOOM_STEP = 0.8
 
 # The selected ROIs, each with the first color free as it is selected: on
 # the window, in its theme, and on the black of the map, the dark set. No
-# blue, orange, or red, which are near the colors of the responses
+# blue, orange, or red, which are near the colors of the map and the heatmap
 SLOTS = {
     "light": ("#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"),
     "dark": ("#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef"),
@@ -279,10 +279,10 @@ def odor_window(traces: RoiTraces, trials: np.ndarray) -> tuple[float, float]:
     return 0.0, float(np.nanmedian(traces.odor_off[trials]))
 
 
-def responses(
+def window_means(
     means: np.ndarray, times: np.ndarray, window: tuple[float, float]
 ) -> np.ndarray:
-    """The mean of each ROI (column of `means`) while the odor is on."""
+    """The mean of each ROI (column of `means`) in the odor `window`."""
     on = (times >= window[0]) & (times <= window[1])
 
     return means[on].mean(axis=0)
@@ -293,16 +293,16 @@ def color_limit(
 ) -> float:
     """
     How far from 0 the colors go for `signals` (`part_signals` of
-    `traces`): the `LIMIT_PERCENT` percentile of the size of the responses
-    of every ROI to each group of trials of `groups` (every odor in every
-    condition, so they compare), rounded up (`rounded_up`).
+    `traces`): the `LIMIT_PERCENT` percentile of the size of the means in
+    the odor window of every ROI in each group of trials of `groups` (every
+    odor in every condition, so they compare), rounded up (`rounded_up`).
     """
     sizes = []
 
     for trials in groups:
         window = odor_window(traces, trials)
         means = signals[trials].mean(axis=0)
-        sizes.append(np.abs(responses(means, traces.times, window)))
+        sizes.append(np.abs(window_means(means, traces.times, window)))
 
     joined = np.concatenate([np.zeros(0), *sizes])
     joined = joined[np.isfinite(joined)]
@@ -317,12 +317,13 @@ def strongest(
     traces: RoiTraces, signals: np.ndarray, groups: list[np.ndarray]
 ) -> np.ndarray:
     """
-    The largest response of each ROI, up or down, to any group of trials of
-    `groups` (the odors of a condition), with its sign: `OVERALL`.
+    The largest mean in the odor window of each ROI, up or down, in any
+    group of trials of `groups` (the odors of a condition), with its sign:
+    `OVERALL`.
     """
     found = np.stack(
         [
-            responses(
+            window_means(
                 signals[trials].mean(axis=0),
                 traces.times,
                 odor_window(traces, trials),
@@ -700,7 +701,7 @@ class TraceCanvas(CellCanvas):
 # --------------------------------------------------------------------------- #
 
 
-class ResponseHeatmap(QWidget):
+class TraceHeatmap(QWidget):
     """
     Every ROI over time, a row each in the order given, with the strips at
     its left (`strips`, each named above it with its range), the color bar
@@ -726,7 +727,7 @@ class ResponseHeatmap(QWidget):
         self.limit = 1.0
         self.times = np.zeros(0)
         self.window = (0.0, 0.0)
-        self.response = np.zeros(0)
+        self.window_means = np.zeros(0)
         self.labels = np.zeros(0, int)
         self.strips: list[tuple[str, np.ndarray, str, tuple]] = []
         self.measure = ""
@@ -746,13 +747,13 @@ class ResponseHeatmap(QWidget):
         limit: float,
         times: np.ndarray,
         window: tuple[float, float],
-        response: np.ndarray,
+        window_means: np.ndarray,
         labels: np.ndarray,
         shown_strips: list[tuple[str, np.ndarray, str, tuple]],
         measure: str,
     ) -> None:
         self.values, self.order, self.limit = values, order, limit
-        self.times, self.window, self.response = times, window, response
+        self.times, self.window, self.window_means = times, window, window_means
         self.labels, self.strips, self.measure = labels, shown_strips, measure
         self._image = _rgb_image(diverging(values[:, order].T, limit))
         self._strip_images = [
@@ -940,7 +941,8 @@ class ResponseHeatmap(QWidget):
             return
 
         roi, frame = found
-        lines = [f"ROI {self.labels[roi]}, response {_number(self.response[roi])}"]
+        mean = _number(self.window_means[roi])
+        lines = [f"ROI {self.labels[roi]}, odor window {mean}"]
 
         if frame is not None:
             value = self.values[frame, roi]
@@ -1539,7 +1541,7 @@ class TracesPage(QWidget):
         self.canvas = TraceCanvas()
         self.canvas.clicked.connect(self._clicked)
         self.canvas.boxed.connect(self._boxed)
-        self.heatmap = ResponseHeatmap()
+        self.heatmap = TraceHeatmap()
         self.heatmap.picked.connect(self.pick)
         self.plots = TracePlots()
         self.plots.moment_picked.connect(self.show_moment)
@@ -1752,21 +1754,21 @@ class TracesPage(QWidget):
             self.odor.setCurrentIndex((self.odor.currentIndex() + step) % count)
 
     def show_moment(self, frame: None | int) -> None:
-        """The map at `frame`, or (`None`) the response."""
+        """The map at `frame`, or (`None`) the odor window."""
         self.moment = frame
         self._paint_map()
         self.heatmap.set_moment(frame)
         self.plots.set_moment(frame)
         self.changed.emit()
 
-    def show_response(self) -> None:
-        """The response on the map, not a time."""
+    def show_window(self) -> None:
+        """The odor window on the map, not a time."""
         self.show_moment(None)
 
     def step_moment(self, step: int) -> None:
         """
         The time on the map `step` frames on (back, if negative), from the
-        odor onset when the map shows the response.
+        odor onset when the map shows the odor window.
         """
         if self.traces is None:
             return
@@ -1923,7 +1925,7 @@ class TracesPage(QWidget):
                 trials = odors.get(odor, shown["trials"])
                 means = corrected[trials].mean(axis=0)
                 window = odor_window(traces, trials)
-                values = responses(means, traces.times, window)
+                values = window_means(means, traces.times, window)
 
             self._order = (key, sorted_rois(values))
 
@@ -2015,7 +2017,7 @@ class TracesPage(QWidget):
         odor, trials = self.odors[max(0, self.odor.currentIndex())]
         means = corrected[trials].mean(axis=0)
         window = odor_window(traces, trials)
-        response = responses(means, traces.times, window)
+        in_window = window_means(means, traces.times, window)
         self.shown = {
             "measure": measure,
             "neuropil": neuropil,
@@ -2024,7 +2026,7 @@ class TracesPage(QWidget):
             "trials": trials,
             "means": means,
             "window": window,
-            "response": response,
+            "window_means": in_window,
             "limit": self._limits[(measure, neuropil)],
         }
         self.shown["order"] = self._sorted(corrected)
@@ -2034,7 +2036,7 @@ class TracesPage(QWidget):
             self.shown["limit"],
             traces.times,
             window,
-            response,
+            in_window,
             traces.roi_labels,
             self.strips,
             measure,
@@ -2047,8 +2049,8 @@ class TracesPage(QWidget):
 
     def _paint_map(self) -> None:
         """
-        The ROIs in the colors of their response (or of the time shown), the
-        selected outlined.
+        The ROIs in the colors of their means in the odor window (or at the
+        time shown), the selected outlined.
         """
         shown = self.shown
 
@@ -2056,9 +2058,9 @@ class TracesPage(QWidget):
             return
 
         if self.moment is None:
-            values = shown["response"]
+            values = shown["window_means"]
             start, end = shown["window"]
-            self.canvas.caption = f"Response ({start:g}–{end:.1f} s)"
+            self.canvas.caption = f"Odor window ({start:g}–{end:.1f} s)"
         else:
             values = shown["means"][self.moment]
             time = f"{self.traces.times[self.moment]:.2f}".replace("-", "−")
