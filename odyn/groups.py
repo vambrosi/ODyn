@@ -186,7 +186,8 @@ TRACE_CHUNK_FRAMES = 32
 # What a traces file holds, by version: 1 the traces of the ROIs and of their
 # neuropil, the ROI table, and the odors; 2 also the wheel speed during each
 # frame, when each odor stopped, and the program of each acquisition; 3 also
-# the condition of each acquisition. Files without a version are 1.
+# the condition of each acquisition. Files without a version are 1. A new one
+# goes in docs/roi-traces.md too, which says how to read them from other code
 TRACES_VERSION = 3
 
 
@@ -4426,6 +4427,8 @@ class Group(CallRecorder):
         - the attribute `version`, `TRACES_VERSION`.
 
         Returns the path of the file; `roi_traces()` reads the last one.
+        `docs/roi-traces.md` says what it holds, and how to read it from other
+        code.
 
         **TIPS**
 

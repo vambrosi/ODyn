@@ -53,3 +53,4 @@ Check the `notebooks` folder to get more detailed examples.
 ## Design notes
 
 - [How ODyn uses its database](docs/database.md): the lock, the caches, the call logs, the migrations, and what they assume about the lab that uses them.
+- [The ROI traces file](docs/roi-traces.md): what the traces of the ROIs hold, how they are made, and how to read them from other code.
