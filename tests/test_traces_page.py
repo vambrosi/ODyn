@@ -22,8 +22,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
-    from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtGui import QColor, QKeySequence
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QColor, QKeySequence, QMouseEvent, QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
@@ -43,6 +43,8 @@ from odyn.app.traces_page import (  # noqa: E402
     NO_TRACES,
     OLD_TRACES,
     OVERALL,
+    START_PERCENT,
+    ZOOM_STEP,
     TracesPage,
     conditions,
     diverging,
@@ -362,12 +364,13 @@ def test_the_plots_keep_their_ranges_for_every_roi_odor_and_condition(app, tmp_p
     page.pick(9)
     assert page.plots.ranges == ranges
 
-    # The cell and the corrected share theirs, which holds every response of
-    # every ROI; the neuropil has its own, and the wheel holds -2 to 10
-    assert ranges[0] == ranges[2]
+    # The three of z-scores share one, which holds every response of every
+    # ROI here; the wheel speed has its own, which holds -2 to 10
+    assert ranges[0] == ranges[1] == ranges[2] == page.spans["z"]
     assert ranges[0][0] < corrected_z(9, "Acetophenone") < corrected_z(9) < ranges[0][1]
     assert ranges[0][0] < corrected_z(0) < corrected_z(0, "Acetophenone") < ranges[0][1]
-    assert ranges[1] != ranges[0] and ranges[1][1] > NEUROPIL_Z
+    assert ranges[1][1] > NEUROPIL_Z
+    assert ranges[3] == page.spans["wheel"]
     assert ranges[3][0] < -2 and ranges[3][1] > 10
 
     for condition in (0, 1):
@@ -396,12 +399,122 @@ def test_the_plots_keep_their_ranges_for_every_roi_odor_and_condition(app, tmp_p
     page.select_all()
     assert page.plots.ranges == ranges
 
-    # All but the 1% of ROIs furthest out each way: of 101, one far out
-    # leaves the range as it was
+    # Fitted to all, the 1% of ROIs furthest out each way are left out: of
+    # 101, one far out leaves the range as it was. At first, 10%: the means
+    # of ten far out of 110 leave it within those of the others
     cell = part_signals(page.traces, CELL, "z-score", 0.7)
     many = np.concatenate([cell] * 10, axis=2)
     far = np.concatenate([many, cell[:, :, :1] * 50], axis=2)
     assert kept_span(far, page.groups) == kept_span(many, page.groups)
+    farther = np.concatenate([many, cell[:, :, :10] * 50], axis=2)
+    low, high = kept_span(farther, page.groups, False, percent=START_PERCENT)
+    widest = kept_span(many, page.groups, False, percent=0.0)
+    assert widest[0] <= low and high <= widest[1]
+
+
+def send_wheel(plots, row: int, notches: float, at: float = 0.5) -> None:
+    """The mouse wheel over `row` of `plots`, `at` down its height."""
+    area = plots._areas()[row]
+    point = QPointF(area.center().x(), area.top() + at * area.height())
+    event = QWheelEvent(
+        point,
+        QPointF(plots.mapToGlobal(point.toPoint())),
+        QPoint(),
+        QPoint(0, round(120 * notches)),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(plots, event)
+
+
+def send_drag(widget, start: QPointF, end: QPointF) -> None:
+    """A drag with the left button, from `start` to `end`."""
+    left = Qt.MouseButton.LeftButton
+
+    for kind, at, buttons in (
+        (QEvent.Type.MouseButtonPress, start, left),
+        (QEvent.Type.MouseMove, end, left),
+        (QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.NoButton),
+    ):
+        event = QMouseEvent(
+            kind,
+            at,
+            QPointF(widget.mapToGlobal(at.toPoint())),
+            left,
+            buttons,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(widget, event)
+
+
+def test_the_plot_ranges_change_only_as_asked(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    page.resize(1000, 700)
+    page.show()
+    app.processEvents()
+    page.pick(4)
+    plots = page.plots
+    first = plots.ranges[0]
+    wheel_speed = plots.ranges[3]
+
+    # The wheel over a plot of z-scores zooms the three, around the pointer
+    send_wheel(plots, 0, 1)
+    low, high = plots.ranges[0]
+    assert plots.ranges[1] == plots.ranges[2] == (low, high) == page.spans["z"]
+    assert high - low == pytest.approx((first[1] - first[0]) * ZOOM_STEP)
+    assert (low + high) / 2 == pytest.approx((first[0] + first[1]) / 2)
+    assert plots.ranges[3] == wheel_speed
+
+    # It stays as ROIs, odors, and conditions change
+    page.pick(9)
+    page.odor.setCurrentIndex(1)
+    page.condition.setCurrentIndex(1)
+    page.refresh()
+    assert plots.ranges[0] == (low, high)
+
+    # Over the wheel speed, only its own
+    send_wheel(plots, 3, -2)
+    assert plots.ranges[0] == (low, high)
+    assert plots.ranges[3] != wheel_speed and plots.ranges[3] == page.spans["wheel"]
+
+    # A drag on the numbers at the left moves the range, by as much as the
+    # drag goes over the plot
+    area = plots._areas()[1]
+    start = QPointF(10, area.center().y())
+    send_drag(plots, start, start + QPointF(0, area.height() / 4))
+    moved = plots.ranges[0]
+    assert moved[1] - moved[0] == pytest.approx(high - low)
+    assert moved[0] == pytest.approx(low + (high - low) / 4)
+    assert plots.ranges[2] == moved == page.spans["z"]
+
+    # A double-click on the top number types it: a high under the low is
+    # not taken, and Esc leaves it as it was
+    top = QPoint(20, round(area.top()) + 4)
+    QTest.mouseDClick(plots, Qt.MouseButton.LeftButton, pos=top)
+    assert plots.editor.isVisible()
+    plots.editor.setText(f"{moved[0] - 1:g}")
+    QTest.keyClick(plots.editor, Qt.Key.Key_Return)
+    assert plots.editor.isVisible() and plots.ranges[0] == moved
+    QTest.keyClick(plots.editor, Qt.Key.Key_Escape)
+    assert not plots.editor.isVisible() and plots.ranges[0] == moved
+    QTest.mouseDClick(plots, Qt.MouseButton.LeftButton, pos=top)
+    plots.editor.setText("30")
+    QTest.keyClick(plots.editor, Qt.Key.Key_Return)
+    assert not plots.editor.isVisible()
+    assert plots.ranges[0] == plots.ranges[2] == (moved[0], 30.0) == page.spans["z"]
+
+    # Fitted to what the plots show: ROI 10, in the trials shown; then to
+    # every ROI, odor, and condition
+    page.fit_shown()
+    shown = plots.ranges[0]
+    assert shown[0] < 0 < shown[1] and shown[1] - shown[0] < 30.0 - moved[0]
+    assert shown[0] < corrected_z(9, "Acetophenone", 1) < shown[1]
+    page.fit_all()
+    every = plots.ranges[0]
+    assert every[0] < corrected_z(0) < corrected_z(9) < every[1]
+    assert plots.ranges[1] == plots.ranges[2] == every == page.spans["z"]
 
 
 def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):
@@ -600,6 +713,15 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     assert page.moment == 4 and window.average_action.isEnabled()
     QTest.keyClick(window, Qt.Key.Key_A)
     assert page.moment is None and not window.average_action.isEnabled()
+
+    # F fits the plot ranges to what they show, and Shift+F to every ROI
+    page.pick(4)
+    first = page.plots.ranges[0]
+    QTest.keyClick(window, Qt.Key.Key_F)
+    shown = page.plots.ranges[0]
+    assert shown != first and shown[1] < corrected_z(9)
+    QTest.keyClick(window, Qt.Key.Key_F, Qt.KeyboardModifier.ShiftModifier)
+    assert page.plots.ranges[0][1] > corrected_z(9)
 
     # Back to the curation, its tools again, and not the arrows
     QTest.keySequence(window, QKeySequence("Ctrl+1"))

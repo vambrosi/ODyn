@@ -29,9 +29,10 @@ basin and the image.
   excluded by Cellpose violet, dashed.
 - **The bar at the right**, as in the other windows: undo and redo; the
   outlines and each dashed set, shown or hidden; fit, and the brightness and
-  gamma of the image; Select all, Clear selection, and Back to average, of
-  the trace page; the shortcuts (`KEYS`, on a card in the middle of the
-  image); and Submit, at its foot. The tools of the other page are hidden.
+  gamma of the image; Select all, Clear selection, Back to average, and the
+  two fits of the plot ranges, of the trace page; the shortcuts (`KEYS`, on
+  a card in the middle of the image); and Submit, at its foot. The tools of
+  the other page are hidden.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -181,6 +182,8 @@ TRACE_KEYS = {
     "odors": ("Up, Down", "Previous or next odor"),
     "frames": ("Left, Right", "Previous or next frame"),
     "average": ("A", "Back to average"),
+    "fit-shown": ("F", "Fit plot ranges to what they show"),
+    "fit-all": ("Shift+F", "Fit plot ranges to all ROIs"),
 }
 SHARED = ("outlines", "fit", "image", "help")
 TRACE_MOUSE = (
@@ -188,6 +191,9 @@ TRACE_MOUSE = (
     ("Shift+click", "Add or remove a ROI"),
     ("Shift+drag", "Add ROIs in a rectangle"),
     ("Click on plots", "Show that time on map"),
+    ("Wheel on plots", "Zoom their range"),
+    ("Drag their numbers", "Move their range"),
+    ("Double-click a number", "Type it"),
     ("Drag", "Pan the map"),
     ("Wheel", "Zoom the map"),
 )
@@ -544,7 +550,7 @@ class CurationWindow(QWidget):
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.traces = TracesPage()
         self.traces.changed.connect(self._enable)
-        self.trace_help = self._help_card(self.traces.canvas, trace_page=True)
+        self.trace_help = self._help_card(self.traces, trace_page=True)
         self.traces.canvas.viewed.connect(self._place_help)
 
         self.pages = QStackedWidget()
@@ -661,6 +667,8 @@ class CurationWindow(QWidget):
             lambda _=False: self.traces.clear_selection()
         )
         self.average_action = self._action(bar, "average", self.traces.show_response)
+        self.fit_shown_action = self._action(bar, "fit-shown", self.traces.fit_shown)
+        self.fit_all_action = self._action(bar, "fit-all", self.traces.fit_all)
         bar.addSeparator()
         self.help_action = self._action(bar, "help", self._show_help, checked=False)
 
@@ -684,6 +692,8 @@ class CurationWindow(QWidget):
             self.select_action,
             self.clear_action,
             self.average_action,
+            self.fit_shown_action,
+            self.fit_all_action,
         ]
 
         return holder
@@ -790,8 +800,9 @@ class CurationWindow(QWidget):
 
     def _help_card(self, parent: QWidget, trace_page: bool = False) -> QFrame:
         """
-        The shortcuts and what the mouse does, in the middle of the image:
-        of the curation, or with `trace_page`, of the traces.
+        The shortcuts and what the mouse does, in the middle of `parent`:
+        of the curation (over its image), or with `trace_page`, of the
+        traces (over the whole page, as its list is longer).
         """
         card = _Help(parent)
         card.setObjectName("help")
@@ -1491,7 +1502,7 @@ class CurationWindow(QWidget):
         self._place_help()
 
     def _place_help(self) -> None:
-        """The shortcuts card, in the middle of the image."""
+        """The shortcuts card, in the middle of its image or page."""
         for card in (self.help, self.trace_help):
             if card.isVisible():
                 canvas = card.parentWidget()
@@ -1541,6 +1552,8 @@ class CurationWindow(QWidget):
         self.select_action.setEnabled(tracing)
         self.clear_action.setEnabled(tracing and bool(self.traces.selected))
         self.average_action.setEnabled(tracing and self.traces.moment is not None)
+        self.fit_shown_action.setEnabled(tracing)
+        self.fit_all_action.setEnabled(tracing)
 
         for shortcut in self.curate_keys:
             shortcut.setEnabled(curating)

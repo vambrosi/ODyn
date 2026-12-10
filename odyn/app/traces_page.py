@@ -26,10 +26,11 @@ Each trial is measured against its own frames before the odor, as z-scores
 - **The plots**, of the selected ROIs over time: the cell, its neuropil,
   and the cell once a of its neuropil is taken out (corrected), each trial
   lighter and their mean over them; and the wheel speed in those trials.
-  Each plot keeps one range for every ROI, odor, and condition, so they
-  all compare (it holds all but the few ROIs furthest out), and the cell
-  and the corrected share theirs. Past five ROIs (more than there are
-  colors), every ROI is gray and their mean is drawn over them.
+  The three plots of z-scores share one range, and the wheel speed has its
+  own; each stays as ROIs, odors, and conditions change, so they compare.
+  At first, the range of the z-scores holds all but the 10% of ROIs that
+  go furthest each way. Past five ROIs (more than there are colors), every
+  ROI is gray and their mean is drawn over them.
 
 A click on a ROI, on the map or the heatmap, selects it (again: lets it
 go), and Shift adds it or takes it away; a drag with Shift on the map adds
@@ -38,6 +39,12 @@ selection are on the bar of the window. A click or a drag on the plots
 shows that time on the map, and the window steps it a frame (arrows left
 and right), goes back to the response (Back to average), and steps the
 odor (arrows up and down). The wheel zooms the map and a drag pans it.
+
+The ranges of the plots change only as asked: the wheel over a plot zooms
+its range around the pointer, a drag on the numbers at its left moves it,
+and a double-click on one of them types it; F fits the ranges to the
+plots shown, and Shift+F to every ROI, odor, and condition (all but the 1%
+of ROIs furthest out each way).
 """
 
 from __future__ import annotations
@@ -52,7 +59,9 @@ import numpy as np
 import tifffile
 
 from PySide6.QtCore import (
+    QEvent,
     QPointF,
+    QRect,
     QRectF,
     QSignalBlocker,
     QSize,
@@ -75,6 +84,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QSizePolicy,
     QSlider,
     QSplitter,
@@ -134,9 +144,15 @@ NEUROPIL_RANGE = (0.0, 1.0)
 # The range of the wheel speed (cm/s) at the least, so a still mouse is flat
 WHEEL_LEAST = (-2.0, 10.0)
 
-# The ranges of the plots hold the means of every ROI but this percent of
-# them furthest out each way, so a few far out do not flatten the others
+# A range fitted to all the data holds the means of every ROI but this
+# percent of them furthest out each way, so a few far out do not flatten
+# the others; at first, the range of the z-scores leaves out more, so a
+# typical ROI fills about half its plot (the strongest run off it)
 ROI_PERCENT = 1.0
+START_PERCENT = 10.0
+
+# A notch of the mouse wheel over a plot narrows its range this much
+ZOOM_STEP = 0.8
 
 # The selected ROIs, each with the first color free as it is selected: on
 # the window, in its theme, and on the black of the map, the dark set. No
@@ -331,14 +347,15 @@ def kept_span(
     groups: list[np.ndarray],
     trials: bool = True,
     least: None | tuple[float, float] = None,
+    percent: float = ROI_PERCENT,
 ) -> None | tuple[float, float]:
     """
-    The range a plot of `values` (acquisition x frame, and ROI maybe)
-    keeps, whatever the ROI, odor, and condition: the means of every group
-    of trials of `groups` (every odor in every condition) of every ROI but
-    the `ROI_PERCENT` furthest out each way, and with `trials`, the middle
-    96% of those trials; with 0 in it, and `least` at the least. `None`
-    without values.
+    The range that holds a plot of `values` (acquisition x frame, and ROI
+    maybe), whatever the ROI, odor, and condition: the means of every
+    group of trials of `groups` (every odor in every condition, say) of
+    every ROI but the `percent` furthest out each way, and with `trials`,
+    the middle 96% of those trials; with 0 in it, and `least` at the least.
+    `None` without values.
     """
     if not groups:
         return None
@@ -351,7 +368,7 @@ def kept_span(
 
     if each.size:
         lows, highs = np.sort(np.nanmin(each, axis=0)), np.sort(np.nanmax(each, axis=0))
-        out = int(len(lows) * ROI_PERCENT / 100)  # the ROIs left out each way
+        out = int(len(lows) * percent / 100)  # the ROIs left out each way
         ends += [float(lows[out]), float(highs[-1 - out])]
 
     if trials:
@@ -957,8 +974,8 @@ class Line:
 class PlotRow:
     """
     A row of the plots: its label, its lines (in the order drawn), whether 0
-    gets a line, what it says when it has none, and its range (`span`; from
-    its lines when `None`).
+    gets a line, what it says when it has none, its range (`span`; from its
+    lines when `None`), and the rows it shares that range with (`group`).
     """
 
     label: str
@@ -966,6 +983,58 @@ class PlotRow:
     zero: bool = False
     note: str = ""
     span: None | tuple[float, float] = None
+    group: str = ""
+
+
+class EndEdit(QLineEdit):
+    """
+    An end of a range, typed over its number: Return takes it (`typed`),
+    if `fits` it; Esc, or a click elsewhere, leaves it as it was.
+    """
+
+    typed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.fits = lambda value: True
+        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.hide()
+
+    def event(self, event) -> bool:  # noqa: D102 (Qt's)
+        # Esc is this one's, not the window's (which clears the selection)
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and event.key() == Qt.Key.Key_Escape
+        ):
+            event.accept()
+            return True
+
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            super().keyPressEvent(event)
+            return
+
+        try:
+            value = float(self.text().strip().replace("−", "-"))
+        except ValueError:
+            value = math.nan
+
+        if not (math.isfinite(value) and self.fits(value)):
+            self.selectAll()  # to type again
+            return
+
+        self.hide()
+        self.typed.emit(value)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        super().focusOutEvent(event)
+        self.hide()
 
 
 class TracePlots(QWidget):
@@ -977,9 +1046,15 @@ class TracePlots(QWidget):
     shows (`moment`, a frame). Hovering marks the time, fainter, and names
     the values of the row there; a click or a drag picks the time
     (`moment_picked(frame)`).
+
+    The rows of a group share a range, which the mouse changes: the wheel
+    over a row zooms it around the pointer, a drag on the numbers at the
+    left moves it, and a double-click on one of them types it (`EndEdit`).
+    Each change says the new range (`spans_changed({group: span})`).
     """
 
     moment_picked = Signal(int)
+    spans_changed = Signal(dict)
 
     LEFT_PX = 84
     LEGEND_PX = 24
@@ -998,6 +1073,10 @@ class TracePlots(QWidget):
         self.marker: None | float = None
         self.moment: None | int = None
         self._picture: None | QPixmap = None
+        self._moving: None | tuple[int, float, tuple[float, float]] = None
+        self._typing: tuple[int, int] = (0, 0)  # the row, and its end (high 1)
+        self.editor = EndEdit(self)
+        self.editor.typed.connect(self._typed)
         self.setMouseTracking(True)
         self.setMinimumHeight(3 * self.ROW_MIN_PX + self.LEGEND_PX + self.AXIS_PX)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -1244,17 +1323,126 @@ class TracePlots(QWidget):
 
         return int(np.abs(self.times - time).argmin())
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        frame = self._frame_at(event.position().x())
+    def _row_at(self, y: float) -> None | int:
+        """The row at height `y` with a range, if any."""
+        for index, (area, span) in enumerate(zip(self._areas(), self.ranges)):
+            if span is not None and area.top() <= y <= area.bottom():
+                return index
 
-        if frame is not None and event.button() == Qt.MouseButton.LeftButton:
+        return None
+
+    def _set_span(self, index: int, span: tuple[float, float]) -> None:
+        """
+        The range of row `index`, and of the rows of its group, at `span`,
+        if it is one (its low under its high); said with `spans_changed`.
+        """
+        low, high = float(span[0]), float(span[1])
+
+        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+            return
+
+        group = self.rows[index].group
+
+        for other, row in enumerate(self.rows):
+            if other == index or (group and row.group == group):
+                row.span = self.ranges[other] = (low, high)
+
+        self._picture = None
+        self.update()
+
+        if group:
+            self.spans_changed.emit({group: (low, high)})
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        """The range of the row under the pointer, zoomed around it."""
+        y = event.position().y()
+        index = self._row_at(y)
+        steps = event.angleDelta().y() / 120  # a notch is 120
+
+        if index is None or not steps:
+            event.ignore()
+            return
+
+        area, (low, high) = self._areas()[index], self.ranges[index]
+        at = low + (area.bottom() - y) / area.height() * (high - low)
+        scale = ZOOM_STEP**steps
+        self._set_span(index, (at - (at - low) * scale, at + (high - at) * scale))
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        self._moving = None  # a drag let go outside, say
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        position = event.position()
+
+        if position.x() < self.LEFT_PX:  # on the numbers: a drag moves them
+            index = self._row_at(position.y())
+
+            if index is not None:
+                self._moving = (index, position.y(), self.ranges[index])
+
+            return
+
+        frame = self._frame_at(position.x())
+
+        if frame is not None:
             self.moment_picked.emit(frame)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        self._moving = None
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        """On the top or the bottom number at the left of a row: type it."""
+        position = event.position()
+        index = self._row_at(position.y())
+
+        if index is None or position.x() >= self.LEFT_PX:
+            return
+
+        area = self._areas()[index]
+        tall = QFontMetricsF(self.font()).height() + 4
+
+        if position.y() <= area.top() + tall:
+            self._type(index, 1)
+        elif position.y() >= area.bottom() - tall:
+            self._type(index, 0)
+
+    def _type(self, index: int, end: int) -> None:
+        """The editor over the `end` number (0 low, 1 high) of row `index`."""
+        area, span = self._areas()[index], self.ranges[index]
+        tall = round(QFontMetricsF(self.font()).height() + 8)
+        top = round(area.top()) if end else round(area.bottom()) - tall
+        self._typing = (index, end)
+        other = span[1 - end]
+        self.editor.fits = (lambda v: v < other) if end == 0 else (lambda v: v > other)
+        self.editor.setGeometry(QRect(2, top, self.LEFT_PX - 6, tall))
+        self.editor.setText(f"{span[end]:.3g}")
+        self.editor.show()
+        self.editor.setFocus()
+        self.editor.selectAll()
+
+    def _typed(self, value: float) -> None:
+        index, end = self._typing
+
+        if index < len(self.ranges) and self.ranges[index] is not None:
+            span = list(self.ranges[index])
+            span[end] = value
+            self._set_span(index, (span[0], span[1]))
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         if not len(self.times):
             return
 
         position = event.position()
+
+        if self._moving is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            index, start, (low, high) = self._moving
+            area = self._areas()[index]
+            shift = (position.y() - start) / area.height() * (high - low)
+            self._set_span(index, (low + shift, high + shift))
+            return
 
         if event.buttons() & Qt.MouseButton.LeftButton:  # a drag: the time
             frame = self._frame_at(position.x())
@@ -1263,6 +1451,12 @@ class TracePlots(QWidget):
                 self.moment_picked.emit(frame)
 
             return
+
+        # On the numbers at the left, a drag moves the range
+        if position.x() < self.LEFT_PX and self._row_at(position.y()) is not None:
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.unsetCursor()
 
         for area, row in zip(self._areas(), self.rows):
             if not (area.left() <= position.x() <= area.right()):
@@ -1303,9 +1497,9 @@ class TracePlots(QWidget):
 class TracesPage(QWidget):
     """
     The page (see the module description). `load` reads a traces file, and
-    `show_image` shows the mean image at a gamma and a brightness.
-    `changed` fires as ROIs are selected or let go, and as the map shows
-    another time.
+    `show_image` shows the mean image at a gamma and a brightness;
+    `fit_shown` and `fit_all` fit the ranges of the plots. `changed` fires
+    as ROIs are selected or let go, and as the map shows another time.
     """
 
     changed = Signal()
@@ -1333,7 +1527,8 @@ class TracesPage(QWidget):
         self._parts: dict[tuple, np.ndarray] = {}  # by part, measure, and a
         self._limits: dict[tuple, float] = {}  # by measure and a
         self._order: None | tuple[tuple, np.ndarray] = None  # by its reference
-        self._spans: dict[tuple, None | tuple] = {}  # as `_parts`
+        self.spans: dict[str, None | tuple[float, float]] = {}  # by plot group
+        self._spans_for: None | str = None  # the measure they are in
         self._outlines: dict[int, tuple[QPainterPath, QRectF]] = {}
 
         self.refreshing = QTimer(self)
@@ -1348,6 +1543,7 @@ class TracesPage(QWidget):
         self.heatmap.picked.connect(self.pick)
         self.plots = TracePlots()
         self.plots.moment_picked.connect(self.show_moment)
+        self.plots.spans_changed.connect(lambda spans: self.spans.update(spans))
         self.line = QLabel("")
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -1471,7 +1667,7 @@ class TracesPage(QWidget):
         self.strips = strips(self.traces)
         self.selected, self.slots, self.shown, self.moment = [], {}, {}, None
         self._parts, self._limits, self._outlines = {}, {}, {}
-        self._spans, self._order = {}, None
+        self._order, self._spans_for = None, None
         self.canvas.fit()
         self.show_image()
         self.conditions = conditions(self.traces)
@@ -1733,32 +1929,69 @@ class TracesPage(QWidget):
 
         return self._order[1]
 
-    def _span(self, part: str) -> None | tuple[float, float]:
-        """`kept_span` of `part` (`_part`), kept as `_part` keeps it."""
-        measure, neuropil = self.measure.currentText(), self._neuropil()
-        key = (part, measure, neuropil if part == CORRECTED else None)
-
-        if key not in self._spans:
-            if part == CORRECTED:
-                self._spans = {k: v for k, v in self._spans.items() if k[0] != part}
-
-            self._spans[key] = kept_span(self._part(part), self.groups)
-
-        return self._spans[key]
-
-    def _plot_spans(self) -> list[None | tuple[float, float]]:
+    def _fitted(self, percent: float) -> dict[str, None | tuple[float, float]]:
         """
-        The ranges of the plots, the same for every ROI, odor, and condition
-        (`kept_span`): the cell and the corrected share theirs, and the wheel
+        The ranges of the plots of z-scores (`z`, together) and of the
+        wheel speed that hold every ROI, odor, and condition but `percent`
+        of the ROIs furthest out each way (`kept_span`); the wheel speed
         holds `WHEEL_LEAST` at the least.
         """
-        shared = _union(self._span(CELL), self._span(CORRECTED))
+        z = _union(
+            *(
+                kept_span(self._part(part), self.groups, percent=percent)
+                for part in (CELL, NEUROPIL, CORRECTED)
+            )
+        )
         wheel = self.traces.wheel
         moved = (
             None if wheel is None else kept_span(wheel, self.groups, least=WHEEL_LEAST)
         )
 
-        return [shared, self._span(NEUROPIL), shared, moved]
+        return {"z": z, "wheel": moved}
+
+    def fit_shown(self) -> None:
+        """
+        The ranges of the plots to what they show: the selected ROIs (with
+        their trials, unless past the colors) and the wheel speed, in the
+        trials shown. With none selected, the z-scores keep theirs.
+        """
+        shown, traces = self.shown, self.traces
+
+        if not shown or traces is None:
+            return
+
+        trials = shown["trials"]
+        every = [np.arange(len(trials))]
+
+        if self.selected:
+            chosen = np.array(self.selected)
+            self.spans["z"] = _union(
+                *(
+                    kept_span(
+                        self._part(part)[trials][:, :, chosen],
+                        every,
+                        trials=not self._many(),
+                        percent=0.0,
+                    )
+                    for part in (CELL, NEUROPIL, CORRECTED)
+                )
+            )
+
+        if traces.wheel is not None:
+            self.spans["wheel"] = kept_span(
+                traces.wheel[trials], every, least=WHEEL_LEAST
+            )
+
+        self._plot()
+
+    def fit_all(self) -> None:
+        """
+        The ranges of the plots to every ROI, odor, and condition, but the
+        `ROI_PERCENT` of ROIs furthest out each way.
+        """
+        if self.shown and self.traces is not None:
+            self.spans.update(self._fitted(ROI_PERCENT))
+            self._plot()
 
     # ----------------------------------------------------------------- #
     # Showing
@@ -1895,13 +2128,23 @@ class TracesPage(QWidget):
         behind = palette.color(QPalette.ColorRole.Window)
         colors = SLOTS["dark" if style.is_dark() else "light"]
         trials = shown["trials"]
-        spans = self._plot_spans()
+
+        if self._spans_for != shown["measure"]:  # new traces, or a new measure
+            self.spans.update(self._fitted(START_PERCENT))
+            self._spans_for = shown["measure"]
+
         rows = [
-            PlotRow(part, zero=True, span=span)
-            for part, span in zip((CELL, NEUROPIL, CORRECTED), spans)
+            PlotRow(part, zero=True, span=self.spans["z"], group="z")
+            for part in (CELL, NEUROPIL, CORRECTED)
         ]
         rows.append(
-            PlotRow("Wheel (cm/s)", zero=True, note="No wheel speed", span=spans[3])
+            PlotRow(
+                "Wheel (cm/s)",
+                zero=True,
+                note="No wheel speed",
+                span=self.spans["wheel"],
+                group="wheel",
+            )
         )
         legend: list[tuple[QPen, str]] = []
         parts = [self._part(part) for part in (CELL, NEUROPIL, CORRECTED)]

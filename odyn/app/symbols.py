@@ -129,6 +129,8 @@ GLYPHS = {
     "curate": ("draw", "", "c"),
     "traces": ("earthquake", "", "t"),
     "average": ("timer_off", "", "a"),
+    "fit-shown": ("unfold_less", "", "f"),
+    "fit-all": ("unfold_more", "", "F"),
     "redo": ("redo", "", ">"),
     "outlines": ("bubble_chart", "", "o"),
     "show-rejected": ("block", "visibility", "r"),
