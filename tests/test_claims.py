@@ -187,6 +187,57 @@ def test_rois_are_recorded_as_their_curator_then_their_traces_extracted(
     assert "traces --group 1 --user alice" in script
 
 
+def saved_traces(db, group_id, path):
+    """A `save_roi_traces` call that saved the file `path`; its id."""
+    recorded(db, group_id, "Group.save_roi_traces", None)
+
+    with db._locked() as con, con:
+        call_id = con.execute(
+            "SELECT MAX(method_call_id) FROM method_calls"
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO outputs (method_call_id, file_path, removed)"
+            " VALUES (?, ?, 0);",
+            [call_id, path],
+        )
+
+    return call_id
+
+
+def test_traces_checked_are_recorded_unless_newer_ones_came(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    db, group_id = a_tested_experiment(tmp_path)
+    first, second = (f"outputs/Group_{group_id}_x_roi_traces_{i}.h5" for i in (1, 2))
+
+    def check(path):
+        claim(tmp_path, None, group_id, "traces", "alice", path=path)
+        report = TickReport()
+        apply_claims(tmp_path, None, report)
+
+        return report
+
+    # Nothing to check yet
+    assert not check(first).claims
+    assert pending_claims(tmp_path)[(group_id, "traces")]["failed"] == (
+        "no ROI traces saved"
+    )
+
+    # The file shown on the page, the newest: recorded as its author
+    saved_traces(db, group_id, first)
+    assert check(first).claims == [f"traces of group {group_id} for alice"]
+    calls = db.calls
+    checks = calls[calls["method_name"] == "Group.check_traces"]
+    assert checks["user"].tolist() == ["alice", "alice"]
+    assert checks["call_output"].tolist()[-1] == {"traces": first}
+
+    # Newer ones saved since the page read it: refused
+    saved_traces(db, group_id, second)
+    assert not check(first).claims
+    assert pending_claims(tmp_path)[(group_id, "traces")]["failed"] == (
+        "newer traces saved since"
+    )
+
+
 @pytest.mark.parametrize(
     "then, why",
     [

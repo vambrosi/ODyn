@@ -682,6 +682,56 @@ def test_the_page_says_when_it_has_no_traces_to_show(app, tmp_path):
     assert page.canvas.message == OLD_TRACES and page.traces is None
 
 
+def test_the_window_opens_on_traces_waiting_for_a_check(app, tmp_path):
+    mean, candidates = files(tmp_path)
+    newest = write_traces(tmp_path, call_id=12)
+    checked = []
+
+    def opened(check_traces=None) -> CurationWindow:
+        window = CurationWindow(
+            "20260304/m1/e1",
+            1,
+            mean,
+            candidates,
+            tmp_path / "draft.json",
+            main_folder=tmp_path,
+            project=None,
+            check_traces=check_traces,
+            first_step=TRACES_STEP,
+        )
+        window.show()
+        window.loader.wait()
+        window.traces.loader.wait()
+        deadline = time.monotonic() + 5
+
+        while window.traces.traces is None and time.monotonic() < deadline:
+            QTest.qWait(20)
+
+        return window
+
+    # On the traces, with a way to mark them checked at the foot of the bar
+    window = opened(checked.append)
+    assert window.pages.currentIndex() == TRACES_STEP
+    assert window.traces.path == newest
+    assert window.check_action.isVisible() and window.check_action.isEnabled()
+    assert not window.submit_action.isVisible()
+
+    # Ctrl+Return marks the file shown; not from the curation
+    window.activateWindow()
+    assert QTest.qWaitForWindowActive(window, 2000)
+    QTest.keySequence(window, QKeySequence("Ctrl+Return"))
+    assert checked == [newest]
+    QTest.keySequence(window, QKeySequence("Ctrl+1"))
+    assert not window.check_action.isVisible()
+    window.close()
+
+    # Checked already: no way to mark them again
+    window = opened()
+    assert window.pages.currentIndex() == TRACES_STEP
+    assert not window.check_action.isVisible()
+    window.close()
+
+
 def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     mean, candidates = files(tmp_path)
     write_traces(tmp_path, call_id=4)

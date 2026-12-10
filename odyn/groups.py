@@ -4380,6 +4380,45 @@ class Group(CallRecorder):
             programs=programs[["program_name", "program_start"]],
         )
 
+    @record_call
+    def check_traces(self, *, traces_path: None | str = None) -> str:
+        """
+        Record that the traces of the ROIs of this group were looked at (the
+        trace page of the curation window) and found sound: the last step of
+        its segmentation. Returns the file checked, the newest saved
+        (`save_roi_traces`), relative to the main folder; `traces_path`, if
+        given, must be it.
+
+        **USAGE**
+        ```python
+        group = db.groups[some_index]
+        group.check_traces()
+        ```
+
+        Traces saved again need checking again (the QC page says so).
+        """
+        calls = self.latest_calls("Group.save_roi_traces")
+        files = self.outputs
+        files = files[
+            files["method_call_id"].isin(calls.index) & ~files["removed"].astype(bool)
+        ]
+
+        if files.empty:
+            raise ValueError("no ROI traces saved")
+
+        newest = files.sort_values("method_call_id").iloc[-1]
+        path = str(newest["file_path"])
+
+        # Checked on the page, then newer ones saved before this is recorded
+        if traces_path is not None and Path(traces_path).as_posix() != path:
+            raise ValueError("newer traces saved since")
+
+        self.note_consumed(int(newest["method_call_id"]))
+        logger.info(f"Traces checked: {path}")
+        self.set_output({"traces": path})
+
+        return path
+
     def _describe(self, acq_ids: np.ndarray) -> pd.DataFrame:
         """
         Odor (its id and, in `odor`, its name), program, condition, and

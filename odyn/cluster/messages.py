@@ -171,6 +171,8 @@ def apply_claims(main_folder: Path, project: None | str, report: TickReport) -> 
                 )
             elif step == "rois":
                 record_rois(db, group_id, content)
+            elif step == "traces":
+                group.check_traces(traces_path=content["path"])
             else:
                 raise ValueError(f"Unknown QC step {step!r}")
 

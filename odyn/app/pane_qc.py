@@ -17,12 +17,13 @@ experiment approved (`segmentation_rows`): its Cellpose candidates, its ROIs
 and their traces, with Curate ROIs to open the window its ROIs are curated
 in (`curation_window`), on its candidates, read from the share (two files,
 not videos), and Submit there to hand them to the cluster; a page of the
-same window shows their traces.
+same window shows their traces, which someone then marks as checked (the
+window opens on that page once there are traces).
 
 Hide done, on by default, keeps the approved experiments out of the motion
-correction tab, and those with traces out of the segmentation one. The page
-opens on the first tab with rows; once a tab is picked, reloads keep it
-until the user changes.
+correction tab, and those with their traces checked out of the segmentation
+one. The page opens on the first tab with rows; once a tab is picked,
+reloads keep it until the user changes.
 """
 
 from __future__ import annotations
@@ -76,7 +77,13 @@ from ..segmentation import Curated, curated_name, group_files
 from ..shared import atomic_write
 from . import cache
 from .context import Context
-from .curation_window import DRAFT_VERSION, CurationWindow, draft_name
+from .curation_window import (
+    CURATE_STEP,
+    DRAFT_VERSION,
+    TRACES_STEP,
+    CurationWindow,
+    draft_name,
+)
 from ..drafts.draft import Draft
 from .mcor_window import McorWindow, Run
 from .models import FrameModel, fit_columns, sortable
@@ -129,7 +136,7 @@ SEGMENTATION_COLUMNS = [
     "curated at",
     "draft here",
 ]
-SEGMENTATION_HIDDEN = ["group_id", "user", "curatable"]
+SEGMENTATION_HIDDEN = ["group_id", "user", "curatable", "traced", "checkable"]
 
 # How far the segmentation of an approved experiment is (`segmentation_status`)
 FINDING = "finding candidates"
@@ -137,10 +144,16 @@ CANDIDATES_STOPPED = "candidates stopped"
 TO_CURATE = "ready to curate"
 EXTRACTING = "extracting traces"
 TRACES_STOPPED = "traces stopped"
+TO_CHECK = "ready to check traces"
 DONE = "done"
 CHECKED_AGAIN = "motion correction checked again"
 ROIS_CLAIMED = "submitted by {user} (waiting for cluster)"
 ROIS_REFUSED = "refused submission: {failed}"
+CHECK_CLAIMED = "traces checked by {user} (waiting for cluster)"
+CHECK_REFUSED = "refused traces check: {failed}"
+
+# The decisions the segmentation tab shows, not the motion correction one
+SEGMENTATION_CLAIMS = ("rois", "traces")
 
 
 def my_queue(
@@ -532,11 +545,11 @@ def with_claims(
     excluded = list(experiments["excluded"])
 
     for index, group_id in enumerate(experiments["group_id"]):
-        # The ROIs are the segmentation tab's (`segmentation_rows`)
+        # The ROIs and their traces are the segmentation tab's
         mine = {
             step: found
             for (group, step), found in claimed.items()
-            if group == group_id and step != "rois"
+            if group == group_id and step not in SEGMENTATION_CLAIMS
         }
         refused = [(step, found) for step, found in mine.items() if found.get("failed")]
 
@@ -572,11 +585,14 @@ def segmentation_rows(
     """
     One row per experiment of `experiments` (from `my_experiments`) whose
     motion correction was approved, for the segmentation tab: how far it is
-    (`segmentation_status`, or the ROIs `claimed` and not recorded yet), how
+    (`segmentation_status`, or the ROIs or the check of their traces
+    `claimed` and not recorded yet), how
     many ROIs were recorded, by whom and when, and whether this computer has
     a draft of `user` (beside where `base` keeps copies). Hidden: `group_id`,
-    `user` (whose the experiment is) and `curatable` (whether Curate ROIs
-    opens on it). Reads only this computer's disk.
+    `user` (whose the experiment is), `curatable` (whether Curate ROIs
+    opens on it), `traced` (whether on its traces), and `checkable`
+    (whether they can be marked as checked, none claimed yet). Reads only
+    this computer's disk.
     """
     approvals = {int(group): found for group, found in summary["approvals"].items()}
     picks = {int(group): found for group, found in summary["picks"].items()}
@@ -592,16 +608,24 @@ def segmentation_rows(
 
         steps = states.get(group_id, {})
         status, curatable = segmentation_status(approval, picks.get(group_id), steps)
-        rois = (
-            steps.get("rois") if status in (EXTRACTING, TRACES_STOPPED, DONE) else None
-        )
+        traced, checkable = status in (TO_CHECK, DONE), status == TO_CHECK
+        with_rois = (EXTRACTING, TRACES_STOPPED, TO_CHECK, DONE)
+        rois = steps.get("rois") if status in with_rois else None
         count = "" if rois is None else rois.get("count", "")
+        checked = (claimed or {}).get((group_id, "traces"))
         found = (claimed or {}).get((group_id, "rois"))
 
+        if checked is not None and checked.get("failed"):
+            status = CHECK_REFUSED.format(**checked)
+        elif checked is not None:
+            status, checkable = CHECK_CLAIMED.format(**checked), False
+
+        # New ROIs say more than a check of the traces of the ones before
         if found is not None and found.get("failed"):
             status = ROIS_REFUSED.format(**found)
         elif found is not None:
             status, count = ROIS_CLAIMED.format(**found), found.get("rois", "")
+            checkable = False
 
         first = str(row["path"]).split(", ")[0]
         _, candidates = group_files(main_folder, first, group_id)
@@ -618,6 +642,8 @@ def segmentation_rows(
                 "group_id": group_id,
                 "user": row["user"],
                 "curatable": curatable,
+                "traced": traced,
+                "checkable": checkable,
             }
         )
 
@@ -632,7 +658,8 @@ def segmentation_status(
     `approval` and `pick` (`cluster.latest_approvals`, `latest_picks`) and
     the `steps` of its segmentation (`cluster.segmentation_states`), and
     whether its ROIs can be curated: only once candidates were made after
-    the approval, and if no test was picked since.
+    the approval, and if no test was picked since. Its traces wait to be
+    checked (`Group.check_traces`) until a check newer than them: then done.
     """
     if pick is not None and pick["call_id"] > approval["call_id"]:
         return CHECKED_AGAIN, False
@@ -667,7 +694,9 @@ def segmentation_status(
     traces = since("traces", rois["call_id"])
 
     if traces is not None and traces["state"] == "done":
-        return DONE, True
+        checked = since("checked", traces["call_id"])
+
+        return (DONE if checked and checked["state"] == "done" else TO_CHECK), True
 
     if traces is not None and traces["state"] == "failed":
         return TRACES_STOPPED, True
@@ -829,7 +858,7 @@ class QcPane(QWidget):
         self.curate = QPushButton("Curate ROIs")
         self.curate.setStatusTip("Curate ROIs from Cellpose candidates")
         self.curate.clicked.connect(self._curate)
-        self.hide_traced = self._hide_box("Hide the experiments with traces saved")
+        self.hide_traced = self._hide_box("Hide the experiments with traces checked")
         self.segmentation_view = self._table(
             "Segmentation",
             "ROI curation progress",
@@ -1290,7 +1319,9 @@ class QcPane(QWidget):
         Open the ROI curation window of the experiment selected in the
         segmentation tab, on the candidates and mean image on the share, with
         the draft of this user kept here (beside where its files would be
-        copied), and its traces from the share too, on their page.
+        copied), and its traces from the share too, on their page: shown
+        first once there are traces to check or checked, and with a way to
+        mark them as checked while they wait for it.
         """
         row = self._selected(self.segmentation_view, self.segmentation_shown)
 
@@ -1321,6 +1352,12 @@ class QcPane(QWidget):
             ),
             main_folder=self.main_folder,
             project=self.context.worker.project,
+            check_traces=(
+                (lambda path: self._check_traces(row, path))
+                if row["checkable"]
+                else None
+            ),
+            first_step=TRACES_STEP if row["traced"] else CURATE_STEP,
         )
         window.closed.connect(lambda: self.curations.pop(group_id, None))
         self.curations[group_id] = window
@@ -1416,6 +1453,37 @@ class QcPane(QWidget):
             self.reload()
 
         self._background(make, made)
+
+    def _check_traces(self, row: pd.Series, path: Path) -> None:
+        """
+        Once confirmed, claim the check of the traces in the file `path`, of
+        the experiment in the segmentation `row` (the cluster records it as
+        `Group.check_traces`, unless newer traces were saved since). The
+        window closes once claimed.
+        """
+        group_id = int(row["group_id"])
+        window = self.curations.get(group_id)
+
+        if window is None:
+            return
+
+        if not self.context.confirm(
+            "Check traces",
+            f"Mark the traces of {row['path']} as checked?",
+            "Mark checked",
+            parent=window,
+        ):
+            return
+
+        def checked():
+            window.close()
+            self.context.status.emit(
+                f"Traces of {row['path']} checked; the cluster records it at "
+                "its next run"
+            )
+
+        relative = Path(path).relative_to(self.main_folder).as_posix()
+        self._claim(row, "traces", checked, window, path=relative)
 
     def _approve(self, key: str, excluded: list[int]) -> None:
         """

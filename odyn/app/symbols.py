@@ -142,6 +142,7 @@ GLYPHS = {
     "reject": ("block", "", "x"),
     "help": ("keyboard", "", "?"),
     "submit": ("verified", "", "s"),
+    "check-traces": ("task_alt", "", "k"),
 }
 
 

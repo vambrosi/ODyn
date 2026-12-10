@@ -4,7 +4,8 @@ an approved experiment: the Cellpose candidates of the group
 (`odyn.segmentation`) over its mean image, as cells to keep, resize, add and
 reject (`Curation`). As the motion correction window, it has its steps on a
 bar at the left, a page each: Curate ROIs, described here, and Traces, what
-the ROIs submitted do (`traces_page`), once the cluster has their traces.
+the ROIs submitted do (`traces_page`), once the cluster has their traces
+(where the QC page opens it then).
 
 The cells start as Cellpose keeps them at its defaults. The cells kept have
 solid outlines; those not kept are dashed and hidden unless shown, in three
@@ -31,8 +32,9 @@ basin and the image.
   outlines and each dashed set, shown or hidden; fit, and the brightness and
   gamma of the image; Select all, Clear selection, Back to average, and the
   two fits of the plot ranges, of the trace page; the shortcuts (`KEYS`, on
-  a card in the middle of the image); and Submit, at its foot. The tools of
-  the other page are hidden.
+  a card in the middle of the image); and at its foot Submit, or on the
+  trace page, while its traces wait for a check, Mark traces as checked.
+  The tools of the other page are hidden.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -50,9 +52,10 @@ picked up when the window opens again on the same candidates. Without one,
 the window starts from the ROIs submitted last for the same candidates, if
 any, and else from the cells Cellpose keeps. Submit, at the foot of the bar,
 hands the ROIs as they stand (`Curated`) to the QC page, which writes them
-beside the candidates and claims them for the cluster; nothing else goes to
-the share from here. The candidates, the mean image and the ROIs submitted
-before are read from the share, off the main thread.
+beside the candidates and claims them for the cluster, and Mark traces as
+checked hands it the traces file shown, whose check it claims; nothing else
+goes to the share from here. The candidates, the mean image and the ROIs
+submitted before are read from the share, off the main thread.
 """
 
 from __future__ import annotations
@@ -184,6 +187,7 @@ TRACE_KEYS = {
     "average": ("A", "Back to average"),
     "fit-shown": ("F", "Fit plot ranges to what they show"),
     "fit-all": ("Shift+F", "Fit plot ranges to all ROI means"),
+    "check-traces": ("Ctrl+Return", "Mark traces as checked"),
 }
 SHARED = ("outlines", "fit", "image", "help")
 TRACE_MOUSE = (
@@ -493,7 +497,9 @@ class CurationWindow(QWidget):
     (`Curated`) and their counts (`count_lines`); without `submit` there is
     no Submit. The trace page reads the newest traces of the group in the
     main folder `main_folder` (of `project`, if any); without it there is
-    none. `closed` fires as the window closes.
+    none. Mark traces as checked calls `check_traces(path)` with the file
+    shown there; without `check_traces` there is none. The window opens on
+    `first_step`. `closed` fires as the window closes.
     """
 
     closed = Signal()
@@ -509,6 +515,8 @@ class CurationWindow(QWidget):
         submit=None,
         main_folder: None | Path = None,
         project: None | str = None,
+        check_traces=None,
+        first_step: int = CURATE_STEP,
     ):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
@@ -519,6 +527,7 @@ class CurationWindow(QWidget):
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = Path(draft)
         self.submit = submit
+        self.check_traces = check_traces
         self.main_folder = None if main_folder is None else Path(main_folder)
         self.project = project
         self.found: None | Candidates = None
@@ -568,7 +577,7 @@ class CurationWindow(QWidget):
 
         self._shortcuts()
         self._show_image()  # the trace page takes the look of the image
-        self._enable()
+        self.show_step(first_step)
         self.resize(1300, 850)
 
         self.loader = _Loader(self.mean, self.candidates, self.group_id, self)
@@ -672,11 +681,12 @@ class CurationWindow(QWidget):
         bar.addSeparator()
         self.help_action = self._action(bar, "help", self._show_help, checked=False)
 
-        # The decision at the foot, as in the other windows
+        # The decision at the foot, as in the other windows, one per page
         filler = QWidget()
         filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         bar.addWidget(filler)
         self.submit_action = self._action(bar, "submit", self._submit)
+        self.check_action = self._action(bar, "check-traces", self._check_traces)
 
         # The tools of one page, hidden on the other (`_enable`)
         self.curate_tools = [
@@ -1549,6 +1559,9 @@ class CurationWindow(QWidget):
             action.setVisible(not curating)
 
         self.submit_action.setVisible(curating and self.submit is not None)
+        checking = self.check_traces is not None
+        self.check_action.setVisible(not curating and checking)
+        self.check_action.setEnabled(tracing and checking)
         self.select_action.setEnabled(tracing)
         self.clear_action.setEnabled(tracing and bool(self.traces.selected))
         self.average_action.setEnabled(tracing and self.traces.moment is not None)
@@ -1607,6 +1620,11 @@ class CurationWindow(QWidget):
         self._settle()
         self.save_draft()
         self.submit(self.curation.curated(), count_lines(self.curation.cells.values()))
+
+    def _check_traces(self) -> None:
+        """Hand the traces file shown, once read, to `check_traces`."""
+        if self.check_traces is not None and self.traces.traces is not None:
+            self.check_traces(self.traces.path)
 
     def save_draft(self) -> None:
         """Keep the edits on this computer (as they change, and on closing)."""

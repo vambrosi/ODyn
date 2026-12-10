@@ -167,6 +167,7 @@ SEGMENTATION_STEPS = {
     "candidates": "Group.save_cellpose_candidates",
     "rois": "Group.import_mask",
     "traces": "Group.save_roi_traces",
+    "checked": "Group.check_traces",
 }
 
 # The jobs of the segmentation, by the kind in their name (`odyn.cluster.mcor`)
