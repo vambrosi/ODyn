@@ -26,13 +26,12 @@ try:
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
 
+from odyn.app.canvas import COLORS, outline  # noqa: E402
 from odyn.app.curation_window import (  # noqa: E402
-    COLORS,
     LEGEND,
     CurationWindow,
     count_lines,
     counts_text,
-    outline,
     size_at,
     size_position,
 )
@@ -178,8 +177,10 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
     legend = [label.text() for label in window.findChildren(QLabel)]
     assert all(text in legend for text in LEGEND.values())
 
-    # The bar: undo and redo, what is shown, the image, and the shortcuts;
-    # Submit at its foot (with nothing to hand the ROIs to, hidden)
+    # The bar: undo and redo, what is shown, the image, the selection, the
+    # time, and the plot ranges of the trace page, and the shortcuts; Submit
+    # and the check of the traces at its foot (with nothing to hand them to,
+    # hidden)
     groups = [[]]
     bars = window.findChildren(QToolBar)
     bar = next(bar for bar in bars if bar.windowTitle() == "ROIs")
@@ -199,8 +200,20 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
             "Show cells excluded by Cellpose",
         ],
         ["Show whole image", "Brightness and gamma"],
-        ["Shortcuts", "Submit the ROIs"],
+        [
+            "Select all ROIs",
+            "Clear selection",
+            "Back to average",
+            "Fit plot ranges to what they show",
+            "Fit plot ranges to all ROI means",
+        ],
+        ["Shortcuts", "Submit the ROIs", "Mark traces as checked"],
     ]
+
+    # The steps at the left: no traces to read without the main folder
+    steps = next(bar for bar in bars if bar.windowTitle() == "Steps")
+    assert [action.text() for action in steps.actions()] == ["Curate ROIs", "Traces"]
+    assert [action.isEnabled() for action in steps.actions()] == [True, False]
     window.close()
 
 

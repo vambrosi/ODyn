@@ -8,8 +8,9 @@ looking like different sizes.
 
 **Every icon is a shape, not a picture.** Only its coverage is kept and the
 color is this module's: quiet at rest, the full text color when hovered, and
-the highlighted-text color, filled in, when chosen. That is what lets one
-drawing follow a dark or a light theme.
+the highlighted-text color, filled in, when chosen; fainter when greyed, and
+filled in if chosen. That is what lets one drawing follow a dark or a light
+theme.
 
 The glyphs come from Material Symbols Rounded (`assets/material-symbols`), a
 variable font: a glyph is named by its icon name (the font turns `science`
@@ -51,8 +52,10 @@ FONT_FILE = (
 # look soft on a high-density screen.
 WIDTH, HEIGHT = 48, 48
 
-# How far the resting color sits from the text color, towards the background.
+# How far the resting color sits from the text color, towards the background,
+# and the greyed one.
 DIMMED = 0.45
+FADED = 0.7
 
 # How much of the square a glyph's em box fills (the font leaves room around
 # each picture inside its em box, so this is larger than a label's box), and
@@ -122,7 +125,12 @@ GLYPHS = {
     "report": ("monitoring", "", "r"),
     "saved-files": ("folder_open", "", "o"),
     "pick": ("check_circle", "", "p"),
-    # The ROI curation window (`curation_window`)
+    # The ROI curation window (`curation_window`), and its trace page
+    "curate": ("draw", "", "c"),
+    "traces": ("earthquake", "", "t"),
+    "average": ("timer_off", "", "a"),
+    "fit-shown": ("unfold_less", "", "f"),
+    "fit-all": ("unfold_more", "", "F"),
     "redo": ("redo", "", ">"),
     "outlines": ("bubble_chart", "", "o"),
     "show-rejected": ("block", "visibility", "r"),
@@ -134,6 +142,7 @@ GLYPHS = {
     "reject": ("block", "", "x"),
     "help": ("keyboard", "", "?"),
     "submit": ("verified", "", "s"),
+    "check-traces": ("task_alt", "", "k"),
 }
 
 
@@ -165,14 +174,22 @@ def _family() -> str:
     return families[0] if families else ""
 
 
-def _shades() -> tuple[str, str, str]:
-    """The resting, the hovered and the chosen color, all from the palette."""
+def _shades() -> tuple[str, str, str, str]:
+    """
+    The resting, the hovered, the chosen and the greyed color, all from the
+    palette.
+    """
     palette = QApplication.palette()
     bright = palette.color(QPalette.ColorRole.WindowText)
     behind = palette.color(QPalette.ColorRole.Window)
     chosen = palette.color(QPalette.ColorRole.HighlightedText)
 
-    return _towards(bright, behind, DIMMED).name(), bright.name(), chosen.name()
+    return (
+        _towards(bright, behind, DIMMED).name(),
+        bright.name(),
+        chosen.name(),
+        _towards(bright, behind, FADED).name(),
+    )
 
 
 def _towards(color: QColor, other: QColor, amount: float) -> QColor:
@@ -186,7 +203,13 @@ def _towards(color: QColor, other: QColor, amount: float) -> QColor:
 
 @lru_cache(maxsize=None)
 def _shaded(
-    glyph: str, badge: str, label: str, dim: str, bright: str, chosen: str
+    glyph: str,
+    badge: str,
+    label: str,
+    dim: str,
+    bright: str,
+    chosen: str,
+    faded: str,
 ) -> QIcon:
     """
     The shades of one shape, as an icon Qt picks from by state.
@@ -210,6 +233,8 @@ def _shaded(
                 (QIcon.Mode.Selected, QIcon.State.On),
             ),
         ),
+        (outlined, faded, ((QIcon.Mode.Disabled, QIcon.State.Off),)),
+        (filled, faded, ((QIcon.Mode.Disabled, QIcon.State.On),)),
     ):
         tinted = _tint(shape, shade)
 

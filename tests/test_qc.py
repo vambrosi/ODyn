@@ -156,7 +156,7 @@ def test_the_segmentation_of_an_approved_experiment_goes_step_by_step():
     steps["candidates"] = call(12)
     assert segmentation_status(approval, None, steps) == ("ready to curate", True)
 
-    # ROIs recorded: their traces, then done
+    # ROIs recorded: their traces, a check of them, then done
     steps["rois"] = call(13)
     assert segmentation_status(approval, None, steps) == ("extracting traces", True)
     steps["jobs"] = {"traces": job("out_of_memory")}
@@ -164,14 +164,20 @@ def test_the_segmentation_of_an_approved_experiment_goes_step_by_step():
     steps["traces"] = call(14, "failed")
     assert segmentation_status(approval, None, steps)[0] == "traces stopped"
     steps["traces"] = call(15)
+    assert segmentation_status(approval, None, steps) == ("ready to check traces", True)
+    steps["checked"] = call(16)
     assert segmentation_status(approval, None, steps) == ("done", True)
 
+    # Traces saved again: checked again
+    steps["traces"] = call(17)
+    assert segmentation_status(approval, None, steps)[0] == "ready to check traces"
+
     # Candidates made again since the ROIs: curated again
-    steps["candidates"] = call(16)
+    steps["candidates"] = call(18)
     assert segmentation_status(approval, None, steps) == ("ready to curate", True)
 
     # A test picked after the approval: nothing to curate until approved again
-    pick = {"call_id": 17}
+    pick = {"call_id": 19}
     assert segmentation_status(approval, pick, steps) == (
         "motion correction checked again",
         False,
@@ -209,6 +215,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
                 "candidates": {**done, "call_id": 11},
                 "rois": {**done, "call_id": 12, "count": 540},
                 "traces": {**done, "call_id": 13},
+                "checked": {**done, "call_id": 14},
             },
             "2": {"candidates": {**done, "call_id": 21}},
         },
@@ -235,6 +242,8 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     assert rows["curated at"].tolist() == ["2026-11-17 11:00", ""]
     assert rows["draft here"].tolist() == ["", "yes"]
     assert rows["curatable"].tolist() == [True, True]
+    assert rows["traced"].tolist() == [True, False]  # opened on the traces
+    assert rows["checkable"].tolist() == [False, False]  # checked already
 
     # The motion correction rows are not about ROIs, even refused ones
     refused = {(1, "rois"): {"user": "bob", "failed": "new Cellpose candidates"}}
@@ -246,6 +255,43 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     assert segmentation_rows(experiments, summary, tmp_path, "ana", None, refused)[
         "status"
     ].tolist() == ["refused submission: new Cellpose candidates", "ready to curate"]
+
+    # Traces not checked yet; then a check of them claimed, or refused, and
+    # new ROIs, which say more
+    del summary["segmentation"]["1"]["checked"]
+
+    def first(claimed):
+        rows = segmentation_rows(experiments, summary, tmp_path, "ana", None, claimed)
+        columns = ["status", "ROIs", "traced", "checkable"]
+
+        return tuple(rows[column].tolist()[0] for column in columns)
+
+    assert first({}) == ("ready to check traces", 540, True, True)
+    checked = {(1, "traces"): {"user": "bob", "path": "outputs/t.h5"}}
+    assert first(checked) == (
+        "traces checked by bob (waiting for cluster)",
+        540,
+        True,
+        False,
+    )
+    late = {(1, "traces"): {"user": "bob", "failed": "newer traces saved since"}}
+    assert first(late) == (
+        "refused traces check: newer traces saved since",
+        540,
+        True,
+        True,  # checked again, on the newer ones
+    )
+    assert first({**checked, (1, "rois"): {"user": "ana", "rois": 3}}) == (
+        "submitted by ana (waiting for cluster)",
+        3,
+        True,
+        False,
+    )
+    assert with_claims(experiments, late)["status"].tolist() == [
+        "approved",
+        "approved",
+        "ready to compare",
+    ]
 
 
 def test_the_view_says_how_far_each_segmentation_is(tmp_path, monkeypatch):

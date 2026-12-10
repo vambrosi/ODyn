@@ -6,6 +6,8 @@ the olfactometer's odor valve, the camera strobe, the respiration probe and the
 wheel encoder. This module turns the frame clock and the valve into
 per-acquisition numbers (`SyncBlock`s) without touching the database;
 `Database.process_sync` matches them to acquisitions and trials and stores them.
+It also averages another channel over each frame (`frame_means`), as the ROI
+traces do with the wheel speed.
 
 The file layout is the writer's (`record_behavior.py` on the rig): root
 attributes `mouse`, `experiment`, `rate_hz`, `start_time`, and after Stop
@@ -45,6 +47,11 @@ FRAGMENT_FRACTION = 0.5
 FRAME_CHANNEL = "2pFrameSync"
 ODOR_CHANNEL = "odorPulse"
 CAMERA_CHANNEL = "cameraFrameSync"
+
+# The encoder has the two pulse channels and the wheel speed the writer works
+# out from them (cm/s, smoothed), each named in its `column_names`
+ENCODER_CHANNEL = "encoder"
+WHEEL_SPEED = "Velocity"
 
 
 @dataclass
@@ -147,6 +154,72 @@ def read_channel(path: str | Path, name: str) -> np.ndarray:
         data = f[name][:]
 
     return np.asarray(data if data.ndim == 1 else data[:, 0], dtype=np.float32)
+
+
+def frame_means(
+    path: str | Path,
+    channel: str,
+    column: str,
+    bursts: list[tuple[int, int, float, int, int]],
+) -> list[np.ndarray]:
+    """
+    The mean of a column of `channel` (one of its `column_names`) during each
+    frame of each burst, as float32. A burst `(start_sample, frame_count,
+    period_s, first, stop)` is one of the frame clock (a `SyncBlock`), of
+    which frames `first` to `stop - 1` are wanted. A frame lasts from its
+    rising edge to the next, the last one as long as the average: the
+    median period is in whole samples, so frames placed by it drift (by a
+    third of a frame over 400 frames at 5 kHz). Frames the recording ends
+    before are NaN.
+
+    Only the samples of the bursts are read, never a whole session.
+    """
+    with h5py.File(path, "r") as f:
+        rate = float(f.attrs["rate_hz"])
+        clock = f[FRAME_CHANNEL]
+        dataset = f[channel]
+        index = list(_plain(dataset.attrs["column_names"])).index(column)
+        recorded = dataset.shape[0]
+        means = []
+
+        for start, count, period, first, stop in bursts:
+            mean = np.full(stop - first, np.nan, np.float32)
+
+            # From the sample before the burst (its first edge is the first
+            # high sample) to a little past its end, as if low before that,
+            # so a burst at the very start of the file has its first edge
+            low = max(start - 1, 0)
+            reach = min(start + int(np.ceil((count + 2) * period * rate)), recorded)
+            signal = np.asarray(clock[low:reach])
+            signal = signal if signal.ndim == 1 else signal[:, 0]
+            edges = rising_edges(np.append(0.0, signal)) - 1 + low
+            edges = edges[edges >= start][:count]
+
+            if not edges.size:
+                means.append(mean)
+                continue
+
+            if edges.size > 1:
+                interval = (edges[-1] - edges[0]) / (edges.size - 1)
+            else:
+                interval = period * rate
+
+            bounds = np.append(edges, edges[-1] + int(round(interval)))
+            frames = np.arange(first, min(stop, edges.size))
+            frames = frames[bounds[frames + 1] <= recorded]
+
+            if frames.size:
+                begin, end = int(bounds[frames[0]]), int(bounds[frames[-1] + 1])
+                values = np.asarray(dataset[begin:end, index], np.float64)
+
+                # Cumulative sums, so each frame takes exactly its own samples
+                sums = np.concatenate([[0.0], np.cumsum(values)])
+                lows, highs = bounds[frames] - begin, bounds[frames + 1] - begin
+                mean[frames - first] = (sums[highs] - sums[lows]) / (highs - lows)
+
+            means.append(mean)
+
+    return means
 
 
 def _attrs(node) -> Object:

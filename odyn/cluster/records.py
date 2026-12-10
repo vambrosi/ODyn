@@ -167,6 +167,7 @@ SEGMENTATION_STEPS = {
     "candidates": "Group.save_cellpose_candidates",
     "rois": "Group.import_mask",
     "traces": "Group.save_roi_traces",
+    "checked": "Group.check_traces",
 }
 
 # The jobs of the segmentation, by the kind in their name (`odyn.cluster.mcor`)
@@ -525,6 +526,47 @@ def groups_without_cellpose_candidates(db: Database) -> list[tuple[int, str]]:
         missing.append((int(group_id), where))
 
     return missing
+
+
+def groups_with_stale_traces(db: Database) -> list[tuple[int, str, int, str]]:
+    """
+    The groups whose newest ROI traces an older `save_roi_traces` saved, so
+    they lack what was added since (`TRACES_VERSION`): `(group_id,
+    experiment folders, version of the file, who made it)`.
+    """
+    import h5py
+
+    from ..groups import TRACES_VERSION
+
+    calls = db.calls
+    saved = calls[calls["method_name"] == "Group.save_roi_traces"]
+    files = db.outputs
+    kept = files["method_call_id"].isin(saved.index) & ~files["removed"].astype(bool)
+    files = files[kept]
+    newest: dict[int, tuple[int, str]] = {}
+
+    for call_id, path in zip(files["method_call_id"], files["file_path"]):
+        group_id = int(saved.loc[call_id, "group_id"])
+
+        if int(call_id) > newest.get(group_id, (0, ""))[0]:
+            newest[group_id] = (int(call_id), str(path))
+
+    stale = []
+
+    for group_id, (call_id, path) in sorted(newest.items()):
+        try:
+            with h5py.File(db.main_folder / path, "r") as handle:
+                version = int(handle.attrs.get("version", 1))
+
+        except OSError:  # gone from the share: nothing to bring up to date
+            continue
+
+        if version < TRACES_VERSION:
+            group = db.groups[group_id]
+            where = ", ".join(str(p) for p in group.experiments["exp_path"])
+            stale.append((group_id, where, version, str(saved.loc[call_id, "user"])))
+
+    return stale
 
 
 def groups_without_full_report(db: Database) -> list[tuple[int, str]]:
