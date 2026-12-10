@@ -122,7 +122,7 @@ class CellCanvas(QWidget):
     as large, between the two; `cross` the pixel the selected cell grows
     from, when it has no pixels; `message` shows while there is no image.
     `viewed` fires when the part of the image shown changes (a zoom, a pan,
-    a new size).
+    a new size). Without `image_shown`, black stands in for the image.
     """
 
     clicked = Signal(int, int)
@@ -137,6 +137,7 @@ class CellCanvas(QWidget):
         self.overlay: None | QImage = None
         self.cross: None | tuple[int, int] = None
         self.outlines = True
+        self.image_shown = True
         self.message = ""
         self._press: None | QPointF = None
         self._dragged = False
@@ -238,7 +239,9 @@ class CellCanvas(QWidget):
         target, source = self.target_rect(), self.source_rect()
         scale = target.width() / source.width()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, scale < 1)
-        painter.drawImage(target, self.image, source)
+
+        if self.image_shown:
+            painter.drawImage(target, self.image, source)
 
         if self.outlines:
             if self.overlay is not None:

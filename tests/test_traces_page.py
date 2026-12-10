@@ -29,6 +29,7 @@ try:
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
 
+from odyn.app.canvas import CellCanvas  # noqa: E402
 from odyn.app.curation_window import TRACES_STEP, CurationWindow  # noqa: E402
 from odyn.app.traces_page import (  # noqa: E402
     ABOVE,
@@ -542,6 +543,72 @@ def test_the_plot_ranges_change_only_as_asked(app, tmp_path):
     assert plots.ranges[1] == plots.ranges[2] == every == page.spans["z"]
 
 
+def test_the_colors_go_as_far_as_typed_on_the_color_bar(app, tmp_path):
+    page = loaded(app, TracesPage(), tmp_path)
+    page.resize(1000, 700)
+    page.show()
+    app.processEvents()
+    heatmap = page.heatmap
+    fitted = page.shown["limit"]
+    bar = heatmap._areas()[3]
+
+    def typed(y: float, text: str) -> None:
+        spot = QPoint(round(bar.right()) + 8, round(y))
+        QTest.mouseDClick(heatmap, Qt.MouseButton.LeftButton, pos=spot)
+        assert heatmap.editor.isVisible()
+        heatmap.editor.setText(text)
+        QTest.keyClick(heatmap.editor, Qt.Key.Key_Return)
+
+    def fill(roi: int) -> QColor:
+        row, column = divmod(int(page.pixels[roi][0]), page.where.shape[1])
+
+        return page.canvas.overlay.pixelColor(column, row)
+
+    # 0 is not taken, and Esc leaves the colors as they were
+    typed(bar.top(), "0")
+    assert heatmap.editor.isVisible()
+    QTest.keyClick(heatmap.editor, Qt.Key.Key_Escape)
+    assert not heatmap.editor.isVisible() and page.shown["limit"] == fitted
+
+    # The top number typed: as far each way, on the heatmap and the map
+    typed(bar.top(), "0.5")
+    assert not heatmap.editor.isVisible()
+    assert page.shown["limit"] == heatmap.limit == 0.5
+    roi = 9
+    value = page.shown["window_means"][roi]
+    assert fill(roi).getRgb() == (*diverging(np.array([value]), 0.5)[0], 200)
+
+    # It stays as odors, conditions, and a change; the bottom number too,
+    # whatever its sign
+    page.odor.setCurrentIndex(1)
+    page.condition.setCurrentIndex(1)
+    page.neuropil.setValue(page.neuropil.value() - 1)
+    page.refresh()
+    assert page.shown["limit"] == 0.5
+    typed(bar.bottom(), "-2")
+    assert page.shown["limit"] == heatmap.limit == 2.0
+
+    # Fitted again: as far as the means in the odor window go
+    page.fit_colors()
+    assert page.shown["limit"] == heatmap.limit == fitted
+
+    # The mean image left out: black under the fills, opaque now
+    page.show_mean(False)
+    assert not page.canvas.image_shown and fill(roi).alpha() == 255
+    page.show_mean(True)
+    assert page.canvas.image_shown and fill(roi).alpha() == 200
+
+
+def test_the_canvas_leaves_its_image_out_as_asked(app):
+    canvas = CellCanvas()
+    canvas.resize(100, 100)
+    canvas.set_image(np.full((10, 10), 200, np.uint8))
+    middle = QPoint(50, 50)
+    assert canvas.grab().toImage().pixelColor(middle).red() == 200
+    canvas.image_shown = False
+    assert canvas.grab().toImage().pixelColor(middle).getRgb()[:3] == (0, 0, 0)
+
+
 def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):
     page = loaded(app, TracesPage(), tmp_path)
     page.resize(1000, 700)
@@ -797,6 +864,16 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     assert shown != first and shown[1] < corrected_z(9)
     QTest.keyClick(window, Qt.Key.Key_F, Qt.KeyboardModifier.ShiftModifier)
     assert page.plots.ranges[0][1] > corrected_z(9)
+
+    # H fits the colors of the heatmap again, and M hides the mean image
+    page.typed_limit = 0.5
+    page.refresh()
+    QTest.keyClick(window, Qt.Key.Key_H)
+    assert page.typed_limit is None and page.shown["limit"] != 0.5
+    QTest.keyClick(window, Qt.Key.Key_M)
+    assert not page.canvas.image_shown and not window.mean_action.isChecked()
+    QTest.keyClick(window, Qt.Key.Key_M)
+    assert page.canvas.image_shown
 
     # Back to the curation, its tools again, and not the arrows
     QTest.keySequence(window, QKeySequence("Ctrl+1"))

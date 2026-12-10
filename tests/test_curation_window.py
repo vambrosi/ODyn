@@ -199,13 +199,14 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
             "Show cells excluded by area",
             "Show cells excluded by Cellpose",
         ],
-        ["Show whole image", "Brightness and gamma"],
+        ["Show whole image", "Brightness and gamma", "Show mean image"],
         [
             "Select all ROIs",
             "Clear selection",
             "Back to average",
             "Fit plot ranges to what they show",
             "Fit plot ranges to all ROI means",
+            "Fit heatmap colors",
         ],
         ["Shortcuts", "Submit the ROIs", "Mark traces as checked"],
     ]

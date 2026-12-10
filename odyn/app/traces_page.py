@@ -11,10 +11,11 @@ F - a Fneu, 0.7 at first, as suite2p does), and what sorts the heatmap.
 Each trial is measured against its own frames before the odor, as z-scores
 (in units of how much it varies then), and then the trials are averaged.
 
-- **The map**: the mean image the ROIs were curated on, each ROI filled
-  with the color of its mean, corrected, in the odor window (while the
-  valve is open), or of its value at a time picked on the plots; the
-  selected ROIs outlined in their colors, with their neuropil.
+- **The map**: the mean image the ROIs were curated on (or black, as
+  asked), each ROI filled with the color of its mean, corrected, in the
+  odor window (while the valve is open), or of its value at a time picked
+  on the plots; the selected ROIs outlined in their colors, with their
+  neuropil.
 - **The heatmap**: every ROI over time, sorted by its mean in the odor
   window, in a reference condition and to a reference odor (at first, the
   first condition and the odor shown), or by the largest such mean there,
@@ -22,7 +23,8 @@ Each trial is measured against its own frames before the odor, as z-scores
   most inhibited at the bottom. Two strips at its left: the area of each
   ROI, and its neuropil over its brightness. Its colors are those of the
   map: gray at 0, red above, and blue below, as far as the means in the
-  odor window go for every odor in every condition, so all of them compare.
+  odor window go for every odor in every condition, so all of them compare,
+  or as far as typed on the color bar.
 - **The plots**, of the selected ROIs over time: the cell, its neuropil,
   and the cell once a of its neuropil is taken out (corrected), each trial
   lighter and their mean over them; and the wheel speed in those trials.
@@ -44,6 +46,9 @@ The ranges of the plots change only as asked: the wheel over a plot zooms
 its range around the pointer, a drag on the numbers at its left moves it,
 and a double-click on one of them types it; F fits the ranges to every
 line shown, and Shift+F to the means of every ROI, odor, and condition.
+The colors go as far as typed after a double-click on either number of the
+color bar, the same way each side, until they are fitted again (H) or
+other traces are read.
 """
 
 from __future__ import annotations
@@ -733,10 +738,13 @@ class TraceHeatmap(QWidget):
     at its right, dashed lines where the odor starts and stops, and a solid
     one at the time the map shows (`moment`, a frame). The selected ROIs are
     marked at the left of their rows (`marks`). A click on a row picks its
-    ROI (`picked(roi, shift)`), and hovering it says what it is.
+    ROI (`picked(roi, shift)`), and hovering it says what it is. A
+    double-click on the number at either end of the color bar types how far
+    the colors go each way (`limit_typed`).
     """
 
     picked = Signal(int, bool)
+    limit_typed = Signal(float)
 
     TITLE_PX = 24  # above the heatmap, or the names of the strips if taller
     STRIP_PX = 12
@@ -761,6 +769,8 @@ class TraceHeatmap(QWidget):
         self._image: None | QImage = None
         self._strip_images: list[QImage] = []
         self._bar: None | QImage = None
+        self.editor = EndEdit(self)
+        self.editor.typed.connect(lambda value: self.limit_typed.emit(abs(value)))
         self.setMouseTracking(True)
         self.setMinimumWidth(240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -957,6 +967,36 @@ class TraceHeatmap(QWidget):
         if found is not None and event.button() == Qt.MouseButton.LeftButton:
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self.picked.emit(found[0], shift)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        """On the number at the top or the bottom of the color bar: type it."""
+        if self._image is None:
+            return
+
+        bar = self._areas()[3]
+        position = event.position()
+        near = QFontMetricsF(self.font()).height()
+
+        if position.x() < bar.left():
+            return
+
+        for value, y in ((self.limit, bar.top()), (-self.limit, bar.bottom())):
+            if abs(position.y() - y) <= near:
+                self._type(value, y)
+                return
+
+    def _type(self, value: float, y: float) -> None:
+        """The editor over the color bar number `value`, at height `y`."""
+        left = round(self._areas()[3].left())
+        tall = round(QFontMetricsF(self.font()).height() + 8)
+        self.editor.fits = lambda typed: typed != 0  # either sign, the same
+        self.editor.setGeometry(
+            QRect(left, round(y - tall / 2), self.width() - left - 2, tall)
+        )
+        self.editor.setText(f"{value:.3g}")
+        self.editor.show()
+        self.editor.setFocus()
+        self.editor.selectAll()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         found = self._at(event.position())
@@ -1553,6 +1593,7 @@ class TracesPage(QWidget):
         self.loader: None | _Loader = None
         self._parts: dict[tuple, np.ndarray] = {}  # by part, measure, and a
         self._limits: dict[tuple, float] = {}  # by measure and a
+        self.typed_limit: None | float = None  # the colors as typed, if so
         self._order: None | tuple[tuple, np.ndarray] = None  # by its reference
         self.spans: dict[str, None | tuple[float, float]] = {}  # by plot group
         self._spans_for: None | str = None  # the measure they are in
@@ -1568,6 +1609,7 @@ class TracesPage(QWidget):
         self.canvas.boxed.connect(self._boxed)
         self.heatmap = TraceHeatmap()
         self.heatmap.picked.connect(self.pick)
+        self.heatmap.limit_typed.connect(self._limit_typed)
         self.plots = TracePlots()
         self.plots.moment_picked.connect(self.show_moment)
         self.plots.spans_changed.connect(lambda spans: self.spans.update(spans))
@@ -1694,7 +1736,7 @@ class TracesPage(QWidget):
         self.strips = strips(self.traces)
         self.selected, self.slots, self.shown, self.moment = [], {}, {}, None
         self._parts, self._limits, self._outlines = {}, {}, {}
-        self._order, self._spans_for = None, None
+        self._order, self._spans_for, self.typed_limit = None, None, None
         self.canvas.fit()
         self.show_image()
         self.conditions = conditions(self.traces)
@@ -2024,6 +2066,23 @@ class TracesPage(QWidget):
             self.spans.update(self._fitted(0.0, trials=False))
             self._plot()
 
+    def _limit_typed(self, limit: float) -> None:
+        """The colors as far as `limit` each way, until fitted again."""
+        self.typed_limit = limit
+        self.refresh()
+
+    def fit_colors(self) -> None:
+        """The colors as far as the odor window means go (`color_limit`)."""
+        if self.typed_limit is not None:
+            self.typed_limit = None
+            self.refresh()
+
+    def show_mean(self, shown: bool) -> None:
+        """The mean image under the ROIs, or black (and their fills opaque)."""
+        self.canvas.image_shown = shown
+        self._paint_map()
+        self.canvas.update()
+
     # ----------------------------------------------------------------- #
     # Showing
     # ----------------------------------------------------------------- #
@@ -2056,7 +2115,7 @@ class TracesPage(QWidget):
             "means": means,
             "window": window,
             "window_means": in_window,
-            "limit": self._limits[(measure, neuropil)],
+            "limit": self.typed_limit or self._limits[(measure, neuropil)],
         }
         self.shown["order"] = self._sorted(corrected)
         self.heatmap.set_data(
@@ -2098,7 +2157,8 @@ class TracesPage(QWidget):
         count = len(self.pixels)
         table = np.zeros((count + 1, 4), np.uint8)
         table[1:, :3] = diverging(values, shown["limit"])
-        table[1:, 3] = np.where(np.isfinite(values), FILL_ALPHA, 0)
+        alpha = FILL_ALPHA if self.canvas.image_shown else 255
+        table[1:, 3] = np.where(np.isfinite(values), alpha, 0)
         colors = table[self.where]
         many = self._many()
 

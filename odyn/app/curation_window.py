@@ -30,8 +30,9 @@ basin and the image.
   excluded by Cellpose violet, dashed.
 - **The bar at the right**, as in the other windows: undo and redo; the
   outlines and each dashed set, shown or hidden; fit, and the brightness and
-  gamma of the image; Select all, Clear selection, Back to average, and the
-  two fits of the plot ranges, of the trace page; the shortcuts (`KEYS`, on
+  gamma of the image; the mean image shown or not, Select all, Clear
+  selection, Back to average, the two fits of the plot ranges, and the fit
+  of the heatmap colors, of the trace page; the shortcuts (`KEYS`, on
   a card in the middle of the image); and at its foot Submit, or on the
   trace page, while its traces wait for a check, Mark traces as checked.
   The tools of the other page are hidden.
@@ -187,6 +188,8 @@ TRACE_KEYS = {
     "average": ("A", "Back to average"),
     "fit-shown": ("F", "Fit plot ranges to what they show"),
     "fit-all": ("Shift+F", "Fit plot ranges to all ROI means"),
+    "fit-colors": ("H", "Fit heatmap colors"),
+    "mean-image": ("M", "Show mean image"),
     "check-traces": ("Ctrl+Return", "Mark traces as checked"),
 }
 SHARED = ("outlines", "fit", "image", "help")
@@ -197,7 +200,7 @@ TRACE_MOUSE = (
     ("Click on plots", "Show that time on map"),
     ("Wheel on plots", "Zoom their range"),
     ("Drag their numbers", "Move their range"),
-    ("Double-click a number", "Type it"),
+    ("Double-click a number", "Type it (plots and color bar)"),
     ("Drag", "Pan the map"),
     ("Wheel", "Zoom the map"),
 )
@@ -668,6 +671,9 @@ class CurationWindow(QWidget):
         self.image_button = bar.widgetForAction(self.image_action)
         self.image_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.image_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
+        self.mean_action = self._action(
+            bar, "mean-image", self.traces.show_mean, checked=True
+        )
         trace_gap = bar.addSeparator()
         self.select_action = self._action(bar, "select-all", self.traces.select_all)
         # Esc has a shortcut of its own (`_escape`), so none here
@@ -678,6 +684,7 @@ class CurationWindow(QWidget):
         self.average_action = self._action(bar, "average", self.traces.show_window)
         self.fit_shown_action = self._action(bar, "fit-shown", self.traces.fit_shown)
         self.fit_all_action = self._action(bar, "fit-all", self.traces.fit_all)
+        self.fit_colors_action = self._action(bar, "fit-colors", self.traces.fit_colors)
         bar.addSeparator()
         self.help_action = self._action(bar, "help", self._show_help, checked=False)
 
@@ -698,12 +705,14 @@ class CurationWindow(QWidget):
             self.show_dropped,
         ]
         self.trace_tools = [
+            self.mean_action,
             trace_gap,
             self.select_action,
             self.clear_action,
             self.average_action,
             self.fit_shown_action,
             self.fit_all_action,
+            self.fit_colors_action,
         ]
 
         return holder
@@ -1567,6 +1576,8 @@ class CurationWindow(QWidget):
         self.average_action.setEnabled(tracing and self.traces.moment is not None)
         self.fit_shown_action.setEnabled(tracing)
         self.fit_all_action.setEnabled(tracing)
+        self.fit_colors_action.setEnabled(tracing)
+        self.mean_action.setEnabled(tracing)
 
         for shortcut in self.curate_keys:
             shortcut.setEnabled(curating)

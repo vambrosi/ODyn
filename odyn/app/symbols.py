@@ -131,6 +131,8 @@ GLYPHS = {
     "average": ("timer_off", "", "a"),
     "fit-shown": ("unfold_less", "", "f"),
     "fit-all": ("unfold_more", "", "F"),
+    "fit-colors": ("gradient", "", "h"),
+    "mean-image": ("image", "", "m"),
     "redo": ("redo", "", ">"),
     "outlines": ("bubble_chart", "", "o"),
     "show-rejected": ("block", "visibility", "r"),
