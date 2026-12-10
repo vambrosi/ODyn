@@ -48,6 +48,7 @@ from odyn.app.traces_page import (  # noqa: E402
     conditions,
     diverging,
     grays,
+    held_span,
     kept_span,
     load,
     odor_trials,
@@ -269,6 +270,12 @@ def test_each_part_is_measured_against_its_frames_before_the_odor(tmp_path):
     assert kept_span(np.full((2, 3), np.nan), groups) is None
     assert kept_span(np.zeros((2, 3)), groups, least=(-2, 10)) == (-2.6, 10.6)
 
+    # Or every value given, the same way
+    span = held_span(np.array([1.0, np.nan, 3.0]), np.array([-1.0]))
+    assert span == pytest.approx((-1.2, 3.2))
+    assert held_span(np.full(3, np.nan)) is None
+    assert held_span(np.zeros(2), least=(-2, 10)) == pytest.approx((-2.6, 10.6))
+
 
 def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
     colors = diverging(np.array([0.0, 2.0, -2.0, 5.0, np.nan]), limit=2.0)
@@ -398,17 +405,19 @@ def test_the_plots_keep_their_ranges_for_every_roi_odor_and_condition(app, tmp_p
     page.select_all()
     assert page.plots.ranges == ranges
 
-    # Fitted to all, the 1% of ROIs furthest out each way are left out: of
-    # 101, one far out leaves the range as it was. At first, 10%: the means
-    # of ten far out of 110 leave it within those of the others
+    # At first, 10% of the ROIs furthest out each way are left out: the
+    # means of ten far out of 110 leave the range within those of the
+    # others. Fitted to all, none is
     cell = part_signals(page.traces, CELL, "z-score", 0.7)
     many = np.concatenate([cell] * 10, axis=2)
-    far = np.concatenate([many, cell[:, :, :1] * 50], axis=2)
-    assert kept_span(far, page.groups) == kept_span(many, page.groups)
-    farther = np.concatenate([many, cell[:, :, :10] * 50], axis=2)
+    far = cell[:, :, :10] * 50
+    farther = np.concatenate([many, far], axis=2)
     low, high = kept_span(farther, page.groups, False, percent=START_PERCENT)
-    widest = kept_span(many, page.groups, False, percent=0.0)
+    widest = kept_span(many, page.groups, False)
     assert widest[0] <= low and high <= widest[1]
+    means = np.stack([far[group].mean(axis=0) for group in page.groups])
+    low, high = kept_span(farther, page.groups, False)
+    assert low < np.nanmin(means) and np.nanmax(means) < high
 
 
 def send_wheel(plots, row: int, notches: float, at: float = 0.5) -> None:
@@ -504,14 +513,31 @@ def test_the_plot_ranges_change_only_as_asked(app, tmp_path):
     assert not plots.editor.isVisible()
     assert plots.ranges[0] == plots.ranges[2] == (moved[0], 30.0) == page.spans["z"]
 
-    # Fitted to what the plots show: ROI 10, in the trials shown; then to
-    # every ROI, odor, and condition
+    # Fitted to every line the plots show (ROI 10, in the trials shown),
+    # with 0 in it and 5% more each way; the wheel speed -2 to 10 at least
     page.fit_shown()
     shown = plots.ranges[0]
-    assert shown[0] < 0 < shown[1] and shown[1] - shown[0] < 30.0 - moved[0]
+    drawn = np.hstack([line.values for row in plots.rows[:3] for line in row.lines])
+    low, high = min(np.nanmin(drawn), 0), max(np.nanmax(drawn), 0)
+    pad = (high - low) * 0.05
+    assert shown == pytest.approx((low - pad, high + pad))
     assert shown[0] < corrected_z(9, "Acetophenone", 1) < shown[1]
+    speeds = np.hstack([line.values for line in plots.rows[3].lines])
+    low, high = min(np.nanmin(speeds), -2), max(np.nanmax(speeds), 10)
+    pad = (high - low) * 0.05
+    assert plots.ranges[3] == pytest.approx((low - pad, high + pad))
+
+    # Then to the means of every ROI, odor, and condition
     page.fit_all()
     every = plots.ranges[0]
+    means = [
+        page._part(part)[group].mean(axis=0)
+        for part in (CELL, NEUROPIL, CORRECTED)
+        for group in page.groups
+    ]
+    low, high = min(np.nanmin(means), 0), max(np.nanmax(means), 0)
+    pad = (high - low) * 0.05
+    assert every == pytest.approx((low - pad, high + pad))
     assert every[0] < corrected_z(0) < corrected_z(9) < every[1]
     assert plots.ranges[1] == plots.ranges[2] == every == page.spans["z"]
 

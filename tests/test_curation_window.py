@@ -204,7 +204,7 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
             "Clear selection",
             "Back to average",
             "Fit plot ranges to what they show",
-            "Fit plot ranges to all ROIs",
+            "Fit plot ranges to all ROI means",
         ],
         ["Shortcuts", "Submit the ROIs"],
     ]

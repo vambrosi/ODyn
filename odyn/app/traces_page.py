@@ -42,9 +42,8 @@ odor (arrows up and down). The wheel zooms the map and a drag pans it.
 
 The ranges of the plots change only as asked: the wheel over a plot zooms
 its range around the pointer, a drag on the numbers at its left moves it,
-and a double-click on one of them types it; F fits the ranges to the
-plots shown, and Shift+F to every ROI, odor, and condition (all but the 1%
-of ROIs furthest out each way).
+and a double-click on one of them types it; F fits the ranges to every
+line shown, and Shift+F to the means of every ROI, odor, and condition.
 """
 
 from __future__ import annotations
@@ -144,11 +143,9 @@ NEUROPIL_RANGE = (0.0, 1.0)
 # The range of the wheel speed (cm/s) at the least, so a still mouse is flat
 WHEEL_LEAST = (-2.0, 10.0)
 
-# A range fitted to all the data holds the means of every ROI but this
-# percent of them furthest out each way, so a few far out do not flatten
-# the others; at first, the range of the z-scores leaves out more, so a
-# typical ROI fills about half its plot (the strongest run off it)
-ROI_PERCENT = 1.0
+# At first, the range of the z-scores holds the means of every ROI but this
+# percent of them furthest out each way, so a typical ROI fills about half
+# its plot (the strongest run off it); the fits leave none out
 START_PERCENT = 10.0
 
 # A notch of the mouse wheel over a plot narrows its range this much
@@ -348,7 +345,7 @@ def kept_span(
     groups: list[np.ndarray],
     trials: bool = True,
     least: None | tuple[float, float] = None,
-    percent: float = ROI_PERCENT,
+    percent: float = 0.0,
 ) -> None | tuple[float, float]:
     """
     The range that holds a plot of `values` (acquisition x frame, and ROI
@@ -376,11 +373,39 @@ def kept_span(
         # Every seventh value is plenty to find the middle 96%, and quicker
         ends += _ends(values[np.concatenate(groups)].reshape(-1)[::7], (2, 98))
 
+    return _padded(ends, least)
+
+
+def held_span(
+    *values: np.ndarray, least: None | tuple[float, float] = None
+) -> None | tuple[float, float]:
+    """
+    The range that holds every one of `values`, with 0 in it and `least` at
+    the least, padded as `kept_span` pads; `None` without values.
+    """
+    ends = []
+
+    for array in values:
+        finite = array[np.isfinite(array)]
+
+        if finite.size:
+            ends += [float(finite.min()), float(finite.max())]
+
+    return _padded(ends, least)
+
+
+def _padded(
+    ends: list[float], least: None | tuple[float, float] = None
+) -> None | tuple[float, float]:
+    """
+    The range from the lowest of `ends` to the highest, with 0 and `least`
+    in it and 5% more each way; `None` without ends.
+    """
     if not ends:
         return None
 
     if least is not None:
-        ends += list(least)
+        ends = [*ends, *least]
 
     low, high = min(min(ends), 0.0), max(max(ends), 0.0)
     pad = (high - low) * 0.05 or 1.0
@@ -1931,31 +1956,37 @@ class TracesPage(QWidget):
 
         return self._order[1]
 
-    def _fitted(self, percent: float) -> dict[str, None | tuple[float, float]]:
+    def _fitted(
+        self, percent: float, trials: bool = True
+    ) -> dict[str, None | tuple[float, float]]:
         """
         The ranges of the plots of z-scores (`z`, together) and of the
-        wheel speed that hold every ROI, odor, and condition but `percent`
-        of the ROIs furthest out each way (`kept_span`); the wheel speed
-        holds `WHEEL_LEAST` at the least.
+        wheel speed that hold the means of every ROI, odor, and condition
+        but `percent` of the ROIs furthest out each way, and with `trials`,
+        the middle of the trials (`kept_span`); the wheel speed holds
+        `WHEEL_LEAST` at the least.
         """
         z = _union(
             *(
-                kept_span(self._part(part), self.groups, percent=percent)
+                kept_span(self._part(part), self.groups, trials, percent=percent)
                 for part in (CELL, NEUROPIL, CORRECTED)
             )
         )
         wheel = self.traces.wheel
         moved = (
-            None if wheel is None else kept_span(wheel, self.groups, least=WHEEL_LEAST)
+            None
+            if wheel is None
+            else kept_span(wheel, self.groups, trials, least=WHEEL_LEAST)
         )
 
         return {"z": z, "wheel": moved}
 
     def fit_shown(self) -> None:
         """
-        The ranges of the plots to what they show: the selected ROIs (with
-        their trials, unless past the colors) and the wheel speed, in the
-        trials shown. With none selected, the z-scores keep theirs.
+        The ranges of the plots to every line they show, in the trials
+        shown: each trial of the selected ROIs (past the colors, the mean of
+        each ROI), and of the wheel speed (`held_span`). With none selected,
+        the z-scores keep theirs.
         """
         shown, traces = self.shown, self.traces
 
@@ -1963,36 +1994,34 @@ class TracesPage(QWidget):
             return
 
         trials = shown["trials"]
-        every = [np.arange(len(trials))]
+        fitted = {}
 
         if self.selected:
             chosen = np.array(self.selected)
-            self.spans["z"] = _union(
-                *(
-                    kept_span(
-                        self._part(part)[trials][:, :, chosen],
-                        every,
-                        trials=not self._many(),
-                        percent=0.0,
-                    )
-                    for part in (CELL, NEUROPIL, CORRECTED)
-                )
-            )
+            lines = [
+                self._part(part)[trials][:, :, chosen]
+                for part in (CELL, NEUROPIL, CORRECTED)
+            ]
+
+            if self._many():  # the mean of each ROI, not its trials
+                lines = [values.mean(axis=0) for values in lines]
+
+            fitted["z"] = held_span(*lines)
 
         if traces.wheel is not None:
-            self.spans["wheel"] = kept_span(
-                traces.wheel[trials], every, least=WHEEL_LEAST
-            )
+            fitted["wheel"] = held_span(traces.wheel[trials], least=WHEEL_LEAST)
 
+        self.spans.update({k: span for k, span in fitted.items() if span is not None})
         self._plot()
 
     def fit_all(self) -> None:
         """
-        The ranges of the plots to every ROI, odor, and condition, but the
-        `ROI_PERCENT` of ROIs furthest out each way.
+        The ranges of the plots to the means of every ROI, odor, and
+        condition, and of the wheel speed (`_fitted`, leaving none out); a
+        single trial may go past them.
         """
         if self.shown and self.traces is not None:
-            self.spans.update(self._fitted(ROI_PERCENT))
+            self.spans.update(self._fitted(0.0, trials=False))
             self._plot()
 
     # ----------------------------------------------------------------- #

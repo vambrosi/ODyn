@@ -183,7 +183,7 @@ TRACE_KEYS = {
     "frames": ("Left, Right", "Previous or next frame"),
     "average": ("A", "Back to average"),
     "fit-shown": ("F", "Fit plot ranges to what they show"),
-    "fit-all": ("Shift+F", "Fit plot ranges to all ROIs"),
+    "fit-all": ("Shift+F", "Fit plot ranges to all ROI means"),
 }
 SHARED = ("outlines", "fit", "image", "help")
 TRACE_MOUSE = (
