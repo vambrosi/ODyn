@@ -27,7 +27,7 @@ import h5py
 
 with h5py.File(path, "r") as f:
     F = f["F"][()]  # acquisition x frame x ROI
-    times = f["times"][()]  # seconds from the odor onset
+    times = f["times"][()]  # seconds from the stimulus onset
     odors = f["odors"].asstr()[()]
 ```
 
@@ -46,12 +46,12 @@ odors = h5read(path, '/odors');            % a cell array of text
 |---|---|---|
 | `F` | acquisition x frame x ROI, float32 | The mean of the pixels of each ROI in the motion-corrected movie |
 | `Fneu` | acquisition x frame x ROI, float32 | The same over the neuropil of each ROI; NaN for a ROI with none |
-| `times` | frame, float64 | When each frame is, in seconds from the odor onset |
+| `times` | frame, float64 | When each frame is, in seconds from the stimulus onset |
 | `acq_ids` | acquisition, int64 | The acquisitions, in the order they were recorded |
 | `roi_labels` | ROI, int64 | The label of each ROI, as in the ROI file |
 | `odor_ids` | acquisition, int64 | The odor of each acquisition (-1 for none) |
 | `odors` | acquisition, text | Its name ("" for none) |
-| `odor_off` | acquisition, float64 | When the valve closed, in seconds from the onset |
+| `odor_off` | acquisition, float64 | When the stimulus stopped (the valve closed), in seconds from the onset; NaN when nothing says |
 | `wheel` | acquisition x frame, float32 | The wheel speed during each frame, in cm/s; NaN without a sync file |
 | `program_ids` | acquisition, int64 | The olfactometer program of each acquisition (-1 for none) |
 | `programs/` | table | `program_id`, `program_name`, and `program_start` (text) of each program |
@@ -85,16 +85,24 @@ These are the choices a reader has to know about.
 
 - **Which acquisitions.** Only those whose motion correction was approved
   (by default), so the ones left out at the raw check or the approval are
-  not in the file. Of those, only the ones with an odor onset (their sync
-  file processed), since the others cannot be aligned. So `acq_ids` can
-  skip; match acquisitions by id, not by position.
-- **Alignment.** Each acquisition is cut around its own odor onset, the
-  frame during which the valve opened, as the rig DAQ recorded the frame
-  clock and the valve line together. Every acquisition keeps the same
+  not in the file. Of those, only the ones with a stimulus onset (see
+  below), since the others cannot be aligned. So `acq_ids` can skip; match
+  acquisitions by id, not by position.
+- **Stimulus onset.** The odor onset, the frame during which the valve
+  opened, as the rig DAQ recorded the frame clock and the valve line
+  together (the sync file processed). Without a sync file, the experiment
+  annotations `stim_onset_s` and `stim_duration_s` give it instead, for a
+  stimulus at a fixed time in every recording: the onset is the frame
+  during which `stim_onset_s` falls, counting from the first frame at the
+  frame rate of the experiment, and the stimulus stops at the first frame
+  past `stim_onset_s + stim_duration_s`. Those are only as exact as the
+  timing of the protocol, since nothing recorded it.
+- **Alignment.** Each acquisition is cut around its own stimulus onset.
+  Every acquisition keeps the same
   frames around its onset: from the first that all of them have past their
   first `photobleach_s` seconds, to the last that all of them have. So
   frame `i` is the same time from the onset in every acquisition. Nothing
-  allows for the time the odor takes to reach the nose.
+  allows for the time an odor takes to reach the nose.
 - **Times.** `times` is the frame number from the onset over
   `frame_rate`, the frame rate of the experiment (the mean, for a group of
   several), not a time stamp of each frame.
@@ -120,6 +128,41 @@ These are the choices a reader has to know about.
 - **What the database said.** Odor names, programs, and conditions are as
   the database had them when the file was saved. `Group.roi_traces` reads
   them from the database again, so later corrections show there.
+
+## Timing a stimulus without a sync file
+
+A project registers the two annotations once, then writes them on each
+experiment (a grab with no stimulus, as a sham, can take the same times):
+
+```python
+from odyn import Database
+
+db = Database(main_folder, project="spine-stim")
+
+keys = [
+    ("stim_onset_s", "Stimulus onset", "When the stimulus comes on, from the first frame"),
+    ("stim_duration_s", "Stimulus duration", "How long the stimulus lasts"),
+]
+
+for key, label, description in keys:
+    db.add_annotation_key(
+        applies_to="experiment",
+        key=key,
+        label=label,
+        value_type="real",
+        unit="s",
+        description=f"{description} (with no sync file to mark it)",
+    )
+
+for exp_id in db.experiments.index:
+    db.add_annotations(
+        target_type="experiment",
+        target_id=exp_id,
+        values={"stim_onset_s": 60.0, "stim_duration_s": 300.0},
+    )
+```
+
+A sync file, where there is one, takes precedence over the annotations.
 
 ## Versions
 

@@ -190,6 +190,16 @@ TRACE_CHUNK_FRAMES = 32
 # goes in docs/roi-traces.md too, which says how to read them from other code
 TRACES_VERSION = 3
 
+# The experiment annotations that time a stimulus with no sync file to mark
+# it: when it comes on, in seconds from the first frame, and how long it lasts
+# (see `Group._stimulus_frames`)
+STIMULUS_KEYS = ("stim_onset_s", "stim_duration_s")
+
+# How near the edge of a frame a time counts as on that edge, in frames, so
+# rounding does not move a time on an edge (60 s at 30 Hz) to the frame next
+# to it
+FRAME_EDGE = 1e-6
+
 
 def neuropil_masks(
     labels_image: np.ndarray,
@@ -4191,7 +4201,7 @@ class Group(CallRecorder):
         - the interval above is the largest such interval;
         - `frame_rate` is the mean frame rate across acquisitions.
 
-        Only uses acquisitions associated with an odor.
+        Only uses acquisitions with a stimulus onset (`_stimulus_frames`).
         """
 
         usable = self.acquisitions.loc[self._mcors(only_approved).index]
@@ -4204,28 +4214,29 @@ class Group(CallRecorder):
                 else f"{self!r} has no mcor files."
             )
 
-        # An acquisition has no odor onset until its sync file is processed. We
-        # drop them to avoid NaNs in the np.max and np.min below.
-        acquisitions = usable[usable["sync_odor_on_frame"].notna()]
+        # An acquisition has no onset until its sync file is processed or its
+        # experiment is annotated. We drop those to avoid NaNs in the np.max
+        # and np.min below.
+        stimulus = self._stimulus_frames(usable.index)
+        acquisitions = usable[stimulus["on"].notna().to_numpy()]
 
         if not len(acquisitions):
             raise RuntimeError(
-                "Found no mcor files with an odor onset. Process the sync file "
-                "in '<experiment>/sync/' first (`db.process_sync`)."
+                "Found no mcor files with a stimulus onset. Process the sync "
+                "file in '<experiment>/sync/' first (`db.process_sync`), or "
+                "annotate the experiments with `stim_onset_s` when the stimulus "
+                "comes at a fixed time."
             )
 
         elif len(acquisitions) < len(usable):
-            no_odor = len(usable) - len(acquisitions)
-            logger.warning(f"{no_odor} acquisitions don't have odor onsets!")
+            no_onset = len(usable) - len(acquisitions)
+            logger.warning(f"{no_onset} acquisitions don't have stimulus onsets!")
 
         experiments = self.experiments.loc[acquisitions["exp_id"]]
 
         frame_rates = experiments["frame_rate"].to_numpy()
         frame_counts = acquisitions["frame_count"].to_numpy()
-
-        # Measured on the DAQ, where the frame clock and the valve share one
-        # recording, so no arithmetic between two computers' clocks is needed.
-        onset_frames = acquisitions["sync_odor_on_frame"].to_numpy(dtype=float)
+        onset_frames = stimulus.loc[acquisitions.index, "on"].to_numpy(float)
 
         frame_rate = float(frame_rates.mean())
         photobleach_frame = round(photobleach_window_s * frame_rate)
@@ -4234,6 +4245,58 @@ class Group(CallRecorder):
         last = int(np.min(frame_counts - 1 - onset_frames))
 
         return first, last, frame_rate
+
+    def _stimulus_frames(self, acq_ids: Sequence[int]) -> pd.DataFrame:
+        """
+        When the stimulus of each acquisition of `acq_ids` comes on and goes
+        off, by `acq_id`: `on`, the frame during which it came on, and `off`,
+        the first frame after it went off (NaN where nothing says); and
+        `source`, the origin of both (`"sync"`, `"annotations"`, or `""`).
+
+        The sync file says, when there is one (`sync_odor_on_frame` and
+        `sync_odor_off_frame`, measured on the DAQ, where the frame clock and
+        the valve share one recording); otherwise the `STIMULUS_KEYS`
+        annotations of the experiment do, for recordings with the stimulus at
+        a fixed time and nothing to mark it, at the frame rate of the
+        experiment (frame `k` from `k / frame_rate` seconds on).
+        """
+        acquisitions = self.acquisitions.loc[list(acq_ids)]
+        on = acquisitions["sync_odor_on_frame"].to_numpy(float)
+        off = acquisitions["sync_odor_off_frame"].to_numpy(float)
+        source = np.where(np.isnan(on), "", "sync").astype(object)
+
+        exp_ids = acquisitions["exp_id"].to_numpy()
+        timed = self._stimulus_times().reindex(exp_ids)
+        rates = self.experiments["frame_rate"].reindex(exp_ids).to_numpy(float)
+        onset = timed["stim_onset_s"].to_numpy(float) * rates
+        end = onset + timed["stim_duration_s"].to_numpy(float) * rates
+
+        # Only where the sync file says nothing
+        use = np.isnan(on) & ~np.isnan(onset)
+        on[use] = np.floor(onset[use] + FRAME_EDGE)
+        off[use] = np.ceil(end[use] - FRAME_EDGE)
+        source[use] = "annotations"
+
+        return pd.DataFrame(
+            {"on": on, "off": off, "source": source}, index=acquisitions.index
+        )
+
+    def _stimulus_times(self) -> pd.DataFrame:
+        """
+        The `STIMULUS_KEYS` annotations of each experiment of the group, in
+        seconds, by `exp_id` (NaN where unset, and for keys the project does
+        not have).
+        """
+        try:
+            annotated = self.db.annotations_for("experiment")
+        except ValueError:  # nothing can be annotated on an experiment
+            annotated = pd.DataFrame()
+
+        times = annotated.reindex(
+            index=self.experiments.index, columns=list(STIMULUS_KEYS)
+        )
+
+        return times.apply(pd.to_numeric, errors="coerce").astype(float)
 
     def _common_movie(
         self,
@@ -4295,12 +4358,13 @@ class Group(CallRecorder):
             photobleach_window_s, only_approved
         )
 
-        onset_frame = self.acquisitions.loc[acq_id, "sync_odor_on_frame"]
+        onset_frame = self._stimulus_frames([acq_id]).loc[acq_id, "on"]
 
         if pd.isna(onset_frame):
             raise RuntimeError(
-                f"Acquisition {acq_id} has no odor onset, so it cannot be "
-                f"aligned. Process the sync file in '<experiment>/sync/' first."
+                f"Acquisition {acq_id} has no stimulus onset, so it cannot be "
+                f"aligned. Process the sync file in '<experiment>/sync/' first, "
+                f"or annotate its experiment with `stim_onset_s`."
             )
 
         onset_frame = int(onset_frame)
@@ -4308,15 +4372,18 @@ class Group(CallRecorder):
 
         return path, onset_frame + first, onset_frame + last + 1
 
-    def _wheel_speeds(self, acq_ids: list[int], first: int, last: int) -> np.ndarray:
+    def _wheel_speeds(
+        self, acq_ids: list[int], onsets: np.ndarray, first: int, last: int
+    ) -> np.ndarray:
         """
         The wheel speed (cm/s) during the frames of each acquisition that
-        `save_roi_traces` keeps (`first` to `last` from its odor onset), from
-        the sync file of its experiment: acquisition x frame, NaN where that
-        file or its encoder is missing.
+        `save_roi_traces` keeps (`first` to `last` from its stimulus onset,
+        the frame in `onsets`), from the sync file of its experiment:
+        acquisition x frame, NaN where that file or its encoder is missing.
         """
         speeds = np.full((len(acq_ids), last - first + 1), np.nan, np.float32)
         row = {acq_id: index for index, acq_id in enumerate(acq_ids)}
+        onset = {acq_id: int(frame) for acq_id, frame in zip(acq_ids, onsets)}
         blocks = self.acquisitions.loc[acq_ids]
 
         for stream_id, bursts in blocks.groupby("stream_id"):
@@ -4327,8 +4394,8 @@ class Group(CallRecorder):
                     int(burst.sync_start_sample),
                     int(burst.sync_frame_count),
                     float(burst.sync_frame_period_s),
-                    int(burst.sync_odor_on_frame) + first,
-                    int(burst.sync_odor_on_frame) + last + 1,
+                    onset[burst.Index] + first,
+                    onset[burst.Index] + last + 1,
                 )
                 for burst in bursts.itertuples()
             ]
@@ -4411,13 +4478,15 @@ class Group(CallRecorder):
         - the signal `F` with shape acquisition x frame x ROI;
         - `Fneu`, the same for the neuropil around each ROI (see
         `neuropil_masks`), which nothing subtracts yet;
-        - `times` with the frames time in seconds relative to odor onset;
+        - `times` with the frames time in seconds relative to the stimulus
+        onset (see `_stimulus_frames`);
         - `acq_ids` and `roi_labels`, saying what the other two axes are;
         - `odor_ids` and `odors`, the odor of each acquisition (its id and
         name; -1 and empty for none);
         - `wheel`, the wheel speed during each frame (cm/s), acquisition x
         frame, from the sync file of the experiment (NaN without one);
-        - `odor_off`, when each odor stopped, in seconds from its onset;
+        - `odor_off`, when each stimulus stopped, in seconds from its onset
+        (NaN when nothing says);
         - `program_ids` and `programs/` (the id, name, and start of each), the
         olfactometer program of each acquisition (-1 for none);
         - `conditions`, the condition each acquisition was recorded in (its
@@ -4497,14 +4566,17 @@ class Group(CallRecorder):
         usable = self.acquisitions.loc[self._mcors(only_approved).index]
         usable = usable.sort_values("acq_start")
 
-        # We need odor onsets to align frames so we leave out acquisitions
+        # We need stimulus onsets to align frames so we leave out acquisitions
         # that don't have those (same as '_common_frames').
-        chosen = list(usable[usable["sync_odor_on_frame"].notna()].index)
-        no_starts = list(usable[usable["sync_odor_on_frame"].isna()].index)
+        stimulus = self._stimulus_frames(usable.index)
+        timed = stimulus["on"].notna().to_numpy()
+        chosen = list(usable.index[timed])
+        no_starts = list(usable.index[~timed])
 
         if no_starts:
             logger.warning(
-                f"Acquisitions {no_starts} have no odor onsets. "
+                f"Acquisitions {no_starts} have no stimulus onsets (from a sync "
+                f"file, or the `stim_onset_s` annotation of their experiment). "
                 f"Leaving them out because they can't be aligned."
             )
 
@@ -4520,7 +4592,7 @@ class Group(CallRecorder):
 
         times = (np.arange(first, last + 1) / frame_rate).astype(float)
         logger.info(
-            f"Time span (relative to odor onset): "
+            f"Time span (relative to stimulus onset): "
             f"{times[0]:.2f} s --> {times[-1]:.2f} s"
         )
 
@@ -4539,10 +4611,11 @@ class Group(CallRecorder):
         around[:, :, np.array([not len(pixels) for pixels in neuropils])] = np.nan
 
         # From the sync file of each experiment, on the same frames
-        wheel = self._wheel_speeds(chosen, first, last)
-        onsets = usable.loc[chosen, "sync_odor_on_frame"].to_numpy(float)
-        offsets = usable.loc[chosen, "sync_odor_off_frame"].to_numpy(float)
+        onsets = stimulus.loc[chosen, "on"].to_numpy(float)
+        offsets = stimulus.loc[chosen, "off"].to_numpy(float)
         odor_off = (offsets - onsets) / frame_rate
+        wheel = self._wheel_speeds(chosen, onsets, first, last)
+        sources = stimulus.loc[chosen, "source"].value_counts()
 
         trials = self.acquisition_trials.reindex(chosen)
         odor_ids = trials["odor_id"]
@@ -4612,6 +4685,7 @@ class Group(CallRecorder):
             {
                 "frame_rate": frame_rate,
                 "acquisitions": len(chosen),
+                "onsets": {str(k): int(n) for k, n in sources.items()},
                 "neuropil": neuropil,
             }
         )

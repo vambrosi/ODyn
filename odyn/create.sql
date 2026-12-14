@@ -12,6 +12,10 @@
 --  but the last ones are *annotations*. This keeps the DB general enough to be
 --  used for all lab needs, while making DB SQLite checks useful/meaningful.
 --
+--  An annotation may steer processing only if processing still runs without
+--  it, and only to make a choice. The code reads those by name, and
+--  `Database.add_annotations` lists them.
+--
 --  SOURCE PREFIXES:
 --  - `acq_*` comes from ScanImage TIFFs;
 --  - `trial_*` from the olfactometer logs;

@@ -2,8 +2,10 @@
 `Group.save_roi_traces` and `Group.roi_traces`: the traces of ROIs and of
 the neuropil around them, on movies known pixel by pixel, the neuropil as
 the free pixels nearest each ROI (`neuropil_masks`), and the wheel speed of
-each frame from the sync file (`frame_means`); the file read without the
-database (`RoiTraces.read`), and the neuropil taken out (`corrected`).
+each frame from the sync file (`frame_means`); the stimulus onset from the
+sync file or, without one, from annotations (`_stimulus_frames`); the file
+read without the database (`RoiTraces.read`), and the neuropil taken out
+(`corrected`).
 """
 
 import json
@@ -97,6 +99,28 @@ def with_onsets(db, frame=2, programs=False):
             )
 
 
+def with_stimulus_annotations(db, onset_s, duration_s):
+    """
+    The annotations that time a stimulus with no sync file, registered, and
+    written on the one experiment.
+    """
+    for key in ("stim_onset_s", "stim_duration_s"):
+        db.add_annotation_key(
+            applies_to="experiment",
+            key=key,
+            label=key,
+            value_type="real",
+            unit="s",
+            description="A stimulus at a fixed time",
+        )
+
+    db.add_annotations(
+        target_type="experiment",
+        target_id=1,
+        values={"stim_onset_s": onset_s, "stim_duration_s": duration_s},
+    )
+
+
 def write_sync(path, samples, bursts=(), rate=1000):
     """
     A sync file laid out as the rig writes it, its wheel speed the time, and
@@ -150,9 +174,11 @@ def behaving(tmp_path):
     return make_group(tmp_path, programs=True)
 
 
-def make_group(tmp_path, programs=False):
+def make_group(tmp_path, programs=False, onsets=True):
     db, group = build(tmp_path)
-    with_onsets(db, programs=programs)  # before the group reads its tables
+
+    if onsets:
+        with_onsets(db, programs=programs)  # before the group reads its tables
 
     for acq_id in (1, 2, 3):
         tifffile.imwrite(write_mcor(tmp_path, acq_id), movie(acq_id))
@@ -250,6 +276,48 @@ def test_the_traces_keep_the_wheel_speed_and_the_odor_and_program_of_each(
         programs = read_table(handle["programs"])
         assert list(programs["program_name"]) == ["pre", "post"]
         assert list(handle["conditions"].asstr()[()]) == ["baseline", "", "ket/xyl"]
+
+
+def test_without_a_sync_file_the_annotations_time_the_stimulus(tmp_path):
+    group = make_group(tmp_path, onsets=False)
+
+    # Nothing says when: no acquisition can be aligned
+    stimulus = group._stimulus_frames([1, 2, 3])
+    assert stimulus["on"].isna().all() and list(stimulus["source"]) == [""] * 3
+
+    with pytest.raises(RuntimeError, match="stim_onset_s"):
+        group.save_roi_traces(photobleach_window_s=0.0)
+
+    # At 14 frames a second, on during frame 2 and off from frame 5 on, as
+    # the sync file of the other tests has it
+    with_stimulus_annotations(group.db, 2 / 14, 3 / 14)
+    group.save_roi_traces(photobleach_window_s=0.0)
+    traces = group.roi_traces()
+    np.testing.assert_array_equal(traces.times * 14.0, np.arange(-2, FRAMES - 2))
+    np.testing.assert_allclose(traces.F[:, :, 0], [100 + np.arange(FRAMES)] * 3)
+    np.testing.assert_allclose(traces.odor_off, [3 / 14] * 3)
+    assert np.isnan(traces.wheel).all()
+
+    call_id = group.latest_calls("save_roi_traces").index[0]
+    used = group.db.method_calls.loc[call_id, "parameters_used"]
+    assert used["onsets"] == {"annotations": 3}
+
+
+def test_a_stimulus_between_frame_edges_takes_every_frame_it_touches(tmp_path):
+    group = make_group(tmp_path, onsets=False)
+
+    # On at frame 2.8 and off at 6.3: during frame 2, and gone from frame 7
+    with_stimulus_annotations(group.db, 0.2, 0.25)
+    stimulus = group._stimulus_frames([1])
+    assert (stimulus.loc[1, "on"], stimulus.loc[1, "off"]) == (2, 7)
+    assert stimulus.loc[1, "source"] == "annotations"
+
+
+def test_the_sync_file_times_the_stimulus_over_the_annotations(group):
+    with_stimulus_annotations(group.db, 4 / 14, 1 / 14)
+    stimulus = group._stimulus_frames([1, 2, 3])
+    assert list(stimulus["on"]) == [2, 2, 2] and list(stimulus["off"]) == [5, 5, 5]
+    assert list(stimulus["source"]) == ["sync"] * 3
 
 
 def test_a_traces_file_reads_the_same_without_the_database(behaving):
