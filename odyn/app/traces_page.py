@@ -1627,6 +1627,14 @@ class TracesPage(QWidget):
         split.setChildrenCollapsible(False)
         split.setSizes([800, 420])
 
+        # A line between the parts, lit up under the mouse by
+        # `style.window_stylesheet` (the macOS style leaves the hover events
+        # of splitter handles off)
+        for splitter in (left, split):
+            splitter.setObjectName("traces")
+            splitter.setHandleWidth(5)
+            splitter.handle(1).setAttribute(Qt.WidgetAttribute.WA_Hover)
+
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self._controls())

@@ -22,15 +22,22 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QColor, QKeySequence, QMouseEvent, QWheelEvent
+    from PySide6.QtGui import (
+        QColor,
+        QKeySequence,
+        QMouseEvent,
+        QPalette,
+        QWheelEvent,
+    )
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QSplitter
 
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
 
 from odyn.app.canvas import CellCanvas  # noqa: E402
 from odyn.app.curation_window import TRACES_STEP, CurationWindow  # noqa: E402
+from odyn.app.style import window_colors, window_stylesheet  # noqa: E402
 from odyn.app.traces_page import (  # noqa: E402
     ABOVE,
     ALL_TRIALS,
@@ -607,6 +614,49 @@ def test_the_canvas_leaves_its_image_out_as_asked(app):
     assert canvas.grab().toImage().pixelColor(middle).red() == 200
     canvas.image_shown = False
     assert canvas.grab().toImage().pixelColor(middle).getRgb()[:3] == (0, 0, 0)
+
+
+def test_the_divisions_light_up_under_the_mouse(app):
+    """
+    The divisions between the map, the plots, and the heatmap are a line,
+    in the highlight color while the mouse is over it, as macOS can stop
+    showing the resize cursor once the window is maximized. The test runs
+    under the Windows style, which leaves the hover events of the handles
+    off as the macOS style does (Fusion turns them on).
+    """
+    default = app.style().name()
+    app.setStyle("Windows")
+
+    try:
+        page = TracesPage()
+        page.setStyleSheet(window_stylesheet())  # as the curation window
+        page.resize(1200, 800)
+        page.show()
+        assert QTest.qWaitForWindowExposed(page)
+        line = QColor(window_colors()["line"])
+        splitters = page.findChildren(QSplitter, "traces")
+        assert len(splitters) == 2
+
+        window = page.windowHandle()
+        # An earlier test can leave the left button down, and the moves would
+        # be taken for a drag
+        QTest.mouseRelease(window, Qt.MouseButton.LeftButton)
+        away = page.canvas.mapTo(page, page.canvas.rect().center())
+
+        for splitter in splitters:
+            handle = splitter.handle(1)
+            middle = handle.rect().center()
+            lit = splitter.palette().color(QPalette.ColorRole.Highlight)
+            assert handle.grab().toImage().pixelColor(middle) == line
+            QTest.mouseMove(window, handle.mapTo(page, middle))
+            assert handle.grab().toImage().pixelColor(middle) == lit
+            QTest.mouseMove(window, away)
+            assert handle.grab().toImage().pixelColor(middle) == line
+
+        page.close()
+
+    finally:
+        app.setStyle(default)
 
 
 def test_a_time_picked_on_the_plots_shows_on_the_map(app, tmp_path):

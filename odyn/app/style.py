@@ -303,12 +303,24 @@ QSplitter#middle[panelOpen="false"]::handle:vertical {{
         stop:0 {c['line']}, stop:0.2 {c['line']},
         stop:0.201 palette(window), stop:1 palette(window));
 }}
-QSplitter#tableAndForm::handle:horizontal {{
+QSplitter#tableAndForm::handle:horizontal,
+QSplitter#traces::handle:horizontal {{
     /* one line in the middle of a 5 px handle, so it is easy to grab */
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
         stop:0 palette(window), stop:0.4 palette(window),
         stop:0.41 {c['line']}, stop:0.6 {c['line']},
         stop:0.61 palette(window), stop:1 palette(window));
+}}
+QSplitter#traces::handle:vertical {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 palette(window), stop:0.4 palette(window),
+        stop:0.41 {c['line']}, stop:0.6 {c['line']},
+        stop:0.61 palette(window), stop:1 palette(window));
+}}
+QSplitter#traces::handle:hover, QSplitter#traces::handle:pressed {{
+    /* lit up under the mouse, as macOS can stop showing the resize cursor
+       once the window is maximized (QTBUG-105998) */
+    background: palette(highlight);
 }}
 QTabWidget::pane {{
     border: none;
