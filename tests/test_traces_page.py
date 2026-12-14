@@ -59,6 +59,7 @@ from odyn.app.traces_page import (  # noqa: E402
     held_span,
     kept_span,
     load,
+    NO_ODOR,
     odor_trials,
     part_signals,
     rounded_up,
@@ -205,9 +206,24 @@ def write_traces(folder, version=3, call_id=5, neuropils=None) -> str:
     return path
 
 
-def loaded(app, page: TracesPage, folder) -> TracesPage:
-    """`page` once the traces of `folder` are read and shown."""
-    page.load(write_traces(folder), folder, folder / "mean.tif")
+def without_odors(path):
+    """
+    The traces file at `path` with no odor on any trial, as for a stimulus
+    of another kind.
+    """
+    with h5py.File(path, "r+") as handle:
+        handle["odor_ids"][...] = -1
+        handle["odors"][...] = np.array([""] * 4, object)
+
+    return path
+
+
+def loaded(app, page: TracesPage, folder, path=None) -> TracesPage:
+    """
+    `page` once the traces of `folder` are read and shown (from `path`, or
+    as `write_traces` writes them).
+    """
+    page.load(path or write_traces(folder), folder, folder / "mean.tif")
     page.loader.wait()
     app.processEvents()  # what it read comes back through the event loop
     app.processEvents()
@@ -251,6 +267,40 @@ def test_the_trials_are_split_by_condition_or_else_by_program(tmp_path):
     older.programs = None
     [(name, everything)] = conditions(older)
     assert name == ALL_TRIALS and everything.all()
+
+
+def test_trials_with_no_odor_are_one_stimulus_after_the_odors(tmp_path):
+    traces = RoiTraces.read(write_traces(tmp_path))
+    traces.acquisitions.loc[4, ["odor_id", "odor"]] = [np.nan, None]
+    every = np.ones(4, bool)
+    assert [(name, list(trials)) for name, trials in odor_trials(traces, every)] == [
+        ("3 - eugenol", [0, 2]),
+        ("4 - Acetophenone", [1]),
+        (NO_ODOR, [3]),
+    ]
+
+    # With no odor at all, every trial of a condition is the stimulus
+    stimulus = RoiTraces.read(without_odors(write_traces(tmp_path)))
+    [(_, first), _] = conditions(stimulus)
+    assert [(name, list(trials)) for name, trials in odor_trials(stimulus, first)] == [
+        (NO_ODOR, [0, 1])
+    ]
+
+
+def test_the_page_names_the_stimulus_when_no_trial_has_an_odor(app, tmp_path):
+    path = without_odors(write_traces(tmp_path))
+    page = loaded(app, TracesPage(), tmp_path, path)
+    assert page.odor_name.text() == "Stimulus"
+    assert [page.odor.itemText(i) for i in range(page.odor.count())] == [NO_ODOR]
+    assert page.sort_odor.itemText(0) == "Current stimulus"
+    assert page.canvas.caption == "Stimulus window (0–2.0 s)"
+    assert page.line.text().startswith("2 trials, stimulus on for 2.0 s;")
+    assert page.heatmap.word == "stimulus"
+
+    # A file with odors keeps them
+    odors = loaded(app, TracesPage(), tmp_path)
+    assert odors.odor_name.text() == "Odor"
+    assert odors.sort_odor.itemText(0) == "Current odor"
 
 
 def test_each_part_is_measured_against_its_frames_before_the_odor(tmp_path):

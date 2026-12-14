@@ -42,6 +42,11 @@ shows that time on the map, and the window steps it a frame (arrows left
 and right), goes back to the odor window (Back to average), and steps the
 odor (arrows up and down). The wheel zooms the map and a drag pans it.
 
+Trials with no odor go together, after the odors, as one stimulus
+(`NO_ODOR`); in a file with no odor at all (a stimulus of another kind,
+timed by annotations, say), the page names the stimulus where it would name
+the odor.
+
 The ranges of the plots change only as asked: the wheel over a plot zooms
 its range around the pointer, a drag on the numbers at its left moves it,
 and a double-click on one of them types it; F fits the ranges to every
@@ -106,6 +111,10 @@ from .canvas import DRAG_PX, OUTLINE_PX, CellCanvas, gray8, levels16, outline
 # apart; with none noted, by program; with one program or none, all of them
 NO_CONDITION = "No condition"
 ALL_TRIALS = "All trials"
+
+# The trials with no odor, together after the odors: a stimulus of another
+# kind, timed by the sync file or by annotations (`Group._stimulus_frames`)
+NO_ODOR = "Stimulus"
 
 # The measures, each trial against its frames before the odor: by name, how,
 # from a signal and which of its frames are the baseline
@@ -228,23 +237,32 @@ def odor_label(odor_id: float, name: str) -> str:
     return f"{int(odor_id)} - {name}" if np.isfinite(odor_id) else name
 
 
+def stimulus_word(traces: RoiTraces) -> str:
+    """
+    What the page calls the stimulus of `traces`: "odor" when one of its
+    acquisitions has an odor, else "stimulus".
+    """
+    return "odor" if any(_column(traces.acquisitions, "odor")) else "stimulus"
+
+
 def odor_trials(traces: RoiTraces, among: np.ndarray) -> list[tuple[str, np.ndarray]]:
     """
     The odors of the acquisitions of `traces` in `among` (a mask), by id
     (`odor_label`), each with which acquisitions are its trials (indices);
-    acquisitions with no odor are left out.
+    the acquisitions with no odor together after them, as `NO_ODOR`.
     """
     acquisitions = traces.acquisitions
     ids = acquisitions["odor_id"].to_numpy(float, na_value=np.nan)
     names = [str(name) for name in _column(acquisitions, "odor")]
     labels = np.array(
-        [odor_label(i, name) if name else "" for i, name in zip(ids, names)]
+        [odor_label(i, name) if name else NO_ODOR for i, name in zip(ids, names)]
     )
     order = {
         label: (math.isnan(i), 0.0 if math.isnan(i) else i, name.casefold())
         for i, name, label in zip(ids, names, labels)
     }
-    shown = sorted({label for label in labels[among] if label}, key=order.get)
+    order[NO_ODOR] = (True, math.inf, "")
+    shown = sorted(set(labels[among]), key=order.get)
 
     return [(label, np.flatnonzero(among & (labels == label))) for label in shown]
 
@@ -764,6 +782,7 @@ class TraceHeatmap(QWidget):
         self.labels = np.zeros(0, int)
         self.strips: list[tuple[str, np.ndarray, str, tuple]] = []
         self.measure = ""
+        self.word = "odor"  # what the stimulus is called (`stimulus_word`)
         self.marks: dict[int, QColor] = {}
         self.moment: None | int = None
         self._image: None | QImage = None
@@ -1007,7 +1026,7 @@ class TraceHeatmap(QWidget):
 
         roi, frame = found
         mean = _number(self.window_means[roi])
-        lines = [f"ROI {self.labels[roi]}, odor window {mean}"]
+        lines = [f"ROI {self.labels[roi]}, {self.word} window {mean}"]
 
         if frame is not None:
             value = self.values[frame, roi]
@@ -1585,6 +1604,7 @@ class TracesPage(QWidget):
         self.conditions: list[tuple[str, np.ndarray]] = []
         self.odors: list[tuple[str, np.ndarray]] = []  # of the condition shown
         self.groups: list[np.ndarray] = []  # every odor in every condition
+        self.word = "odor"  # what the stimulus is called (`stimulus_word`)
         self.strips: list[tuple[str, np.ndarray, str, tuple]] = []
         self.selected: list[int] = []  # ROIs (columns of F), in order
         self.slots: dict[int, int] = {}  # the color of each, by ROI
@@ -1689,9 +1709,13 @@ class TracesPage(QWidget):
             ("Measure", self.measure),
             ("Neuropil", self.neuropil),
         ):
-            row.addWidget(QLabel(name))
+            label = QLabel(name)
+            row.addWidget(label)
             row.addWidget(control)
             row.addSpacing(12)
+
+            if control is self.odor:
+                self.odor_name = label
 
         row.insertWidget(row.count() - 1, self.neuropil_line)
         row.addStretch(1)
@@ -1747,6 +1771,8 @@ class TracesPage(QWidget):
         self._order, self._spans_for, self.typed_limit = None, None, None
         self.canvas.fit()
         self.show_image()
+        self.word = self.heatmap.word = stimulus_word(self.traces)
+        self.odor_name.setText(self.word.capitalize())
         self.conditions = conditions(self.traces)
         found = [odor_trials(self.traces, among) for _, among in self.conditions]
         self.groups = [trials for odors in found for _, trials in odors]
@@ -1770,7 +1796,10 @@ class TracesPage(QWidget):
         with QSignalBlocker(self.sort_odor):
             self.sort_odor.clear()
 
-            for name in (CURRENT_ODOR, OVERALL, *names):
+            current = f"Current {self.word}"
+            self.sort_odor.addItem(current, CURRENT_ODOR)
+
+            for name in (OVERALL, *names):
                 self.sort_odor.addItem(name, name)
 
         self._condition_changed()
@@ -2156,7 +2185,8 @@ class TracesPage(QWidget):
         if self.moment is None:
             values = shown["window_means"]
             start, end = shown["window"]
-            self.canvas.caption = f"Odor window ({start:g}–{end:.1f} s)"
+            window = f"{self.word.capitalize()} window"
+            self.canvas.caption = f"{window} ({start:g}–{end:.1f} s)"
         else:
             values = shown["means"][self.moment]
             time = f"{self.traces.times[self.moment]:.2f}".replace("-", "−")
@@ -2302,7 +2332,7 @@ class TracesPage(QWidget):
         who = str(about.get("user") or "someone")
         when = str(about.get("submitted_at") or "")[:16].replace("T", " at ")
         self.line.setText(
-            f"{count} {'trial' if count == 1 else 'trials'}, odor on for "
+            f"{count} {'trial' if count == 1 else 'trials'}, {self.word} on for "
             f"{shown['window'][1]:.1f} s; {len(self.pixels)} ROIs submitted by "
             f"{who}" + (f" on {when}" if when else "")
         )
