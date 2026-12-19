@@ -27,7 +27,8 @@ Each trial is measured against its own frames before the odor, as z-scores
   or as far as typed on the color bar.
 - **The plots**, of the selected ROIs over time: the cell, its neuropil,
   and the cell once a of its neuropil is taken out (corrected), each trial
-  lighter and their mean over them; and the wheel speed in those trials.
+  lighter and their mean over them; and the wheel speed in those trials,
+  when the file has it for any trial.
   The three plots of z-scores share one range, and the wheel speed has its
   own; each stays as ROIs, odors, and conditions change, so they compare.
   At first, the range of the z-scores holds all but the 10% of ROIs that
@@ -161,6 +162,10 @@ WHEEL_LEAST = (-2.0, 10.0)
 # percent of them furthest out each way, so a typical ROI fills about half
 # its plot (the strongest run off it); the fits leave none out
 START_PERCENT = 10.0
+
+# The least room between two marks of a time axis, in pixels, so their
+# numbers (each centered in 40 px) never touch
+TICK_PX = 48
 
 # A notch of the mouse wheel over a plot narrows its range this much
 ZOOM_STEP = 0.8
@@ -544,6 +549,28 @@ def grays(values: np.ndarray, low: float, high: float) -> np.ndarray:
     return colors
 
 
+def time_ticks(first: float, last: float, width: float) -> list[float]:
+    """
+    The times marked on an axis from `first` to `last` (seconds) over `width`
+    pixels: the multiples of the smallest step of 1, 2, or 5 times a power of
+    10 that keeps the marks `TICK_PX` apart.
+    """
+    span = last - first
+
+    if span <= 0 or width <= 0:
+        return []
+
+    least = span * TICK_PX / width
+    power = 10.0 ** math.floor(math.log10(least))
+    step = next(m * power for m in (1, 2, 5, 10) if m * power >= least)
+
+    # A little room each way, so 0.3 / 0.1 (2.9999...) still marks 0.3, and
+    # rounded so 3 x 0.1 is marked 0.3
+    marks = range(math.ceil(first / step - 1e-9), math.floor(last / step + 1e-9) + 1)
+
+    return [round(mark * step, 9) for mark in marks]
+
+
 def _number(value: float) -> str:
     """A value on an axis or a bar: whole from 1000, else 3 digits."""
     text = f"{value:.0f}" if abs(value) >= 1000 else f"{value:.3g}"
@@ -922,10 +949,7 @@ class TraceHeatmap(QWidget):
             painter.drawText(QPointF(0, 0), self._strip_name(name, unit, span))
             painter.restore()
 
-        for second in range(math.ceil(self.times[0]), math.floor(self.times[-1]) + 1):
-            if second % 2:
-                continue
-
+        for second in time_ticks(self.times[0], self.times[-1], heat.width()):
             x = self._x(heat, second)
             painter.drawLine(QPointF(x, heat.bottom()), QPointF(x, heat.bottom() + 3))
             box = QRectF(x - 20, heat.bottom() + 3, 40, self.AXIS_PX - 3)
@@ -1341,10 +1365,7 @@ class TracePlots(QWidget):
         last = areas[-1]
         painter.setPen(text)
 
-        for second in range(math.ceil(self.times[0]), math.floor(self.times[-1]) + 1):
-            if second % 2:
-                continue
-
+        for second in time_ticks(self.times[0], self.times[-1], last.width()):
             x = self._x(last, second)
             painter.drawLine(QPointF(x, last.bottom()), QPointF(x, last.bottom() + 3))
             box = QRectF(x - 20, last.bottom() + 3, 40, self.AXIS_PX - 3)
@@ -2245,7 +2266,8 @@ class TracesPage(QWidget):
     def _plot(self) -> None:
         """
         The plots of the selected ROIs (the cell, its neuropil, and the
-        corrected), and the wheel speed, in the trials shown.
+        corrected), and the wheel speed, in the trials shown; no plot of the
+        wheel speed when the file has none.
         """
         shown, traces = self.shown, self.traces
 
@@ -2266,15 +2288,20 @@ class TracesPage(QWidget):
             PlotRow(part, zero=True, span=self.spans["z"], group="z")
             for part in (CELL, NEUROPIL, CORRECTED)
         ]
-        rows.append(
-            PlotRow(
-                "Wheel (cm/s)",
-                zero=True,
-                note="No wheel speed",
-                span=self.spans["wheel"],
-                group="wheel",
+        wheel = traces.wheel
+        has_wheel = wheel is not None and bool(np.isfinite(wheel).any())
+
+        if has_wheel:
+            rows.append(
+                PlotRow(
+                    "Wheel (cm/s)",
+                    zero=True,
+                    note="No wheel speed",
+                    span=self.spans["wheel"],
+                    group="wheel",
+                )
             )
-        )
+
         legend: list[tuple[QPen, str]] = []
         parts = [self._part(part) for part in (CELL, NEUROPIL, CORRECTED)]
 
@@ -2311,13 +2338,12 @@ class TracesPage(QWidget):
             legend += [(_pen(colors[self.slots[r]], 2), names[r]) for r in names]
             legend.append((_pen(text, 1, TRIAL_ALPHA), "Trials"))
 
-        wheel = None if traces.wheel is None else traces.wheel[trials]
-
-        if wheel is not None and np.isfinite(wheel).any():
+        # In the trials shown, which may have none of it
+        if has_wheel and np.isfinite(wheel[trials]).any():
             faint = _pen(text, 1, TRIAL_ALPHA)
-            rows[3].lines += [Line(trial, faint, spread=True) for trial in wheel]
+            rows[3].lines += [Line(t, faint, spread=True) for t in wheel[trials]]
             rows[3].lines.append(
-                Line(np.nanmean(wheel, axis=0), _pen(text, 2), "Wheel")
+                Line(np.nanmean(wheel[trials], axis=0), _pen(text, 2), "Wheel")
             )
 
         self.plots.set_plots(

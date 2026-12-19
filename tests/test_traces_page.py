@@ -64,6 +64,8 @@ from odyn.app.traces_page import (  # noqa: E402
     part_signals,
     rounded_up,
     strips,
+    time_ticks,
+    TICK_PX,
 )
 from odyn.groups import RoiTraces  # noqa: E402
 from odyn.segmentation import Curated, Edits, write_table  # noqa: E402
@@ -287,6 +289,19 @@ def test_trials_with_no_odor_are_one_stimulus_after_the_odors(tmp_path):
     ]
 
 
+def test_the_wheel_speed_is_plotted_only_when_the_file_has_it(app, tmp_path):
+    path = write_traces(tmp_path)
+
+    with h5py.File(path, "r+") as handle:
+        handle["wheel"][...] = np.nan
+
+    page = loaded(app, TracesPage(), tmp_path, path)
+    page.pick(4)
+    page.refresh()
+    assert [row.label for row in page.plots.rows] == [CELL, NEUROPIL, CORRECTED]
+    assert len(page.plots.ranges) == 3
+
+
 def test_the_page_names_the_stimulus_when_no_trial_has_an_odor(app, tmp_path):
     path = without_odors(write_traces(tmp_path))
     page = loaded(app, TracesPage(), tmp_path, path)
@@ -333,6 +348,25 @@ def test_each_part_is_measured_against_its_frames_before_the_odor(tmp_path):
     assert span == pytest.approx((-1.2, 3.2))
     assert held_span(np.full(3, np.nan)) is None
     assert held_span(np.zeros(2), least=(-2, 10)) == pytest.approx((-2.6, 10.6))
+
+
+def test_the_time_axis_marks_as_many_times_as_fit():
+    # A trial of 10 s, wide: every half second; narrow: every 5
+    assert time_ticks(-2, 7.5, 1000) == [x / 2 for x in range(-4, 16)]
+    assert time_ticks(-2, 7.5, 200) == [0, 5]
+
+    # A grab of 7.5 minutes: every 50 s, at most
+    assert time_ticks(-59, 390, 800) == list(range(-50, 351, 50))
+
+    # Steps under a second are marked as typed, and nothing fits no room
+    assert time_ticks(0, 0.3, 3 * TICK_PX) == [0.0, 0.1, 0.2, 0.3]
+    assert time_ticks(0, 0, 100) == [] and time_ticks(0, 10, 0) == []
+
+    # Never closer than TICK_PX, whatever the span and width
+    for span in (0.7, 9.5, 23, 449, 3600):
+        for width in (150, 400, 1333):
+            marks = time_ticks(-span / 5, span, width)
+            assert np.diff(marks).min(initial=np.inf) * width / (1.2 * span) >= TICK_PX
 
 
 def test_the_colors_run_from_gray_at_0_to_each_end_at_the_limit():
