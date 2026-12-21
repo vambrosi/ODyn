@@ -90,8 +90,12 @@ def camera_window(app, tmp_path):
 
 
 class OrderCamera(SimulatedCamera):
-    """A simulated camera noting whether the file was open as it stopped."""
+    """
+    A simulated camera noting whether the file was open as it stopped, and
+    taken to save its frames (it saves none, so they cannot become videos).
+    """
 
+    saves_frames = True
     recorder = None
     file_open_at_stop = None
 
@@ -710,9 +714,54 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
     record = window.sessions.current.recordings("e1")[0]
     local = Path(record["local"])
     assert record["camera"]["raw"] == str(local.with_name(f"{local.stem}_camera"))
-    assert Path(record["camera"]["raw"]).is_dir()
     assert record["camera"]["frames"] == camera.frames_saved > 0
     assert record["copied"] and recorder.with_camera.isEnabled()
+
+    # The frames become videos in the background; with none saved, they
+    # cannot, which is said, and the raw folder stays for Submit to retry
+    wait_until(lambda: not window.context.converting)
+    assert "Could not finish the camera videos" in recorder.status.text()
+    assert Path(record["camera"]["raw"]).is_dir()
+    assert "converted" not in window.sessions.current.recordings("e1")[0]["camera"]
+
+
+def test_the_camera_videos_go_to_the_share_in_the_background(window, tmp_path):
+    pytest.importorskip("ndtiff")
+    pytest.importorskip("imageio_ffmpeg")
+    from test_camera_video import recorded
+
+    _, record = recorded(tmp_path, acquisitions=2)
+    window.sessions.reload_drafts()
+    draft = window.sessions.current
+    recorder: RecorderPane = window.recorder
+    window.context.converting.add(record["local"])
+    recorder.finisher.finish(draft, "e1", record, window.context.main_folder)
+
+    wait_until(lambda: not window.context.converting)
+    camera = draft.recordings("e1")[0]["camera"]
+    assert camera["raw_deleted"] and len(camera["videos"]) == 2
+    share = tmp_path / "data" / "20261218" / "m442" / "e1" / "camera"
+    assert sorted(p.name for p in share.iterdir()) == sorted(
+        [*camera["videos"], camera["table"]]
+    )
+    assert not Path(record["camera"]["raw"]).exists()
+
+
+def test_a_simulated_camera_has_no_frames_to_make_videos_of(app, tmp_path):
+    generator = open_window(tmp_path, SimulatedCamera(rate=200.0))
+    window = next(generator)
+
+    try:
+        recorder = recorder_on_e1(window, tmp_path)
+        recorder.start()
+        wait_until(lambda: recorder.recording is not None)
+        recorder.stop()
+        wait_until(lambda: not recorder.active and not recorder.copier.running)
+        assert "camera" not in window.sessions.current.recordings("e1")[0]
+        assert not window.context.converting
+
+    finally:
+        next(generator, None)
 
 
 def test_a_camera_that_does_not_start_asks_to_record_without_it(

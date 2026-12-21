@@ -1073,7 +1073,7 @@ class Sessions(QObject):
             return
 
         self.reported.emit(running(draft.label, "submitting"))
-        busy = {self.context.recording_now} - {None}
+        busy = {self.context.recording_now, *self.context.converting} - {None}
 
         self.context.run(
             lambda db: submit(

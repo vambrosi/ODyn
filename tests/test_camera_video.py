@@ -1,10 +1,15 @@
 """
 `odyn.camera_video`: the camera frames of a recording, saved as NDTiff,
 split into one video per burst of the frame clock by the strobes of the
-sync file, and refused when the two cannot be matched.
+sync file, and refused when the two cannot be matched. And how a recording
+with the camera goes to the share (`recordings.finish_camera`, through
+`sync_pending`): the videos copied beside the sync file, the raw frames
+deleted after, and the camera files of a replaced recording hidden.
 """
 
 import json
+
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -13,6 +18,8 @@ import pytest
 from generate_sync import generate_sync
 
 from odyn.camera_video import CameraVideoError, convert, table_name, video_name
+from odyn.drafts.draft import Draft
+from odyn.drafts.recordings import camera_pending, pending, sync_pending
 
 pytest.importorskip("ndtiff")
 pytest.importorskip("imageio_ffmpeg")
@@ -140,3 +147,86 @@ def test_a_camera_set_to_8_bits_keeps_its_levels(tmp_path):
     levels, _ = video_levels(tmp_path / "camera" / table["bursts"][0]["video"])
     assert table["bit_depth"] == 8
     np.testing.assert_allclose(levels, np.arange(20), atol=2)
+
+
+def recorded(tmp_path, stem="m442_e1_2026-12-18_14-02-11", **options):
+    """
+    A draft with experiment e1 recorded with the camera: the sync file and
+    its raw frames on this computer, nothing on the share yet.
+    """
+    local = tmp_path / "local" / "20261218" / "m442" / "e1" / f"{stem}.h5"
+    truth = generate_sync(local, locked_camera=True, frames=20, **options)
+    raw = local.with_name(f"{stem}_camera")
+    write_raw(raw, len(truth["camera"]))
+    draft = Draft.start(tmp_path / "drafts", mouse_id=442, date="2026-12-18")
+    draft.set_part("e1")
+    record = {
+        "file": local.name,
+        "local": str(local),
+        "share": f"20261218/m442/e1/sync/{local.name}",
+        "camera": {"raw": str(raw), "frames": len(truth["camera"])},
+    }
+    draft.add_recording("e1", record)
+
+    return draft, record
+
+
+def test_submit_puts_the_camera_videos_on_the_share_then_deletes_the_raw(
+    tmp_path,
+):
+    draft, record = recorded(tmp_path, acquisitions=2)
+    main = tmp_path / "share"
+    assert list(camera_pending(draft)) == ["e1"]
+
+    # Left alone while the recorder works on it
+    assert sync_pending(main, draft, busy={record["local"]}) == {}
+    assert not main.exists()
+
+    assert sync_pending(main, draft) == {}
+    camera = draft.recordings("e1")[0]["camera"]
+    stem = Path(record["local"]).stem
+    videos = [video_name(stem, 0), video_name(stem, 1)]
+    assert camera["videos"] == videos and camera["table"] == table_name(stem)
+    assert camera["ok"] and camera["problems"] == []
+    assert camera["converted"] and camera["copied"] and camera["raw_deleted"]
+
+    folder = main / "20261218" / "m442" / "e1"
+    assert sorted(p.name for p in (folder / "camera").iterdir()) == sorted(
+        [*videos, table_name(stem)]
+    )
+    assert (folder / "sync" / record["file"]).is_file()
+    assert not Path(record["camera"]["raw"]).exists()
+    assert (Path(record["local"]).parent / "camera" / videos[0]).is_file()
+    assert camera_pending(draft) == {} and pending(draft) == {}
+
+
+def test_camera_frames_that_cannot_be_placed_are_kept_and_reported(tmp_path):
+    draft, record = recorded(tmp_path, acquisitions=2)
+    raw = Path(record["camera"]["raw"])
+    write_raw(raw, 3)  # a second dataset beside the first: which one is it?
+
+    main = tmp_path / "share"
+    failed = sync_pending(main, draft)
+    assert "camera videos of" in failed["e1"]
+    assert "More than one camera recording" in failed["e1"]
+
+    # The sync file went anyway; the raw frames stay, for another try
+    assert draft.recordings("e1")[0]["copied"]
+    assert raw.is_dir() and list(camera_pending(draft)) == ["e1"]
+
+
+def test_a_replaced_recording_hides_its_camera_videos(tmp_path):
+    draft, record = recorded(tmp_path, acquisitions=1)
+    main = tmp_path / "share"
+    sync_pending(main, draft)
+    camera = main / "20261218" / "m442" / "e1" / "camera"
+    first = sorted(p.name for p in camera.iterdir())
+
+    _, again = recorded(tmp_path / "again", stem="m442_e1_2026-12-18_14-30-00")
+    draft.add_recording("e1", again)  # the first is replaced
+    assert sync_pending(main, draft) == {}
+
+    names = sorted(p.name for p in camera.iterdir())
+    assert all(f".replaced-{name}" in names for name in first)
+    assert draft.recordings("e1")[0]["camera"]["hidden"]
+    assert video_name("m442_e1_2026-12-18_14-30-00", 0) in names

@@ -84,9 +84,12 @@ class Camera(Protocol):
     """
     A camera a recording can arm and stop. `arm` and `stop` block, so call
     them off the GUI thread; `frames_saved` can be read from any thread.
+    `saves_frames` says whether frames end up in the folder given to `arm`
+    (there is nothing to make videos of otherwise).
     """
 
     label: str
+    saves_frames: bool
 
     def arm(self, folder: Path, name: str) -> CameraSettings:
         """Wait for triggers, saving frames in `folder` under `name`."""
@@ -119,6 +122,7 @@ class MicroManagerCamera:
     """
 
     label = "Micro-Manager camera"
+    saves_frames = True
 
     def __init__(self, show: bool = True):
         self.show = show
@@ -262,6 +266,7 @@ class SimulatedCamera:
     """
 
     label = "simulated camera"
+    saves_frames = False
 
     def __init__(self, rate: float = 19.0):
         self.rate = rate

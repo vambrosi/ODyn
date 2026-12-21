@@ -479,6 +479,30 @@ def test_submit_copies_a_recording_kept_on_this_computer(share, tmp_path):
     assert ingest(db, queued).written.processed == ["e1"]
 
 
+def test_submit_waits_for_camera_videos_being_written(share, tmp_path):
+    db, draft = share
+    local = tmp_path / "20260101/m1/e1/sync/m1_e1.h5"
+    draft.add_recording(
+        "e1",
+        {
+            "file": "m1_e1.h5",
+            "local": str(local),
+            "share": "20260101/m1/e1/sync/m1_e1.h5",
+            "copied": "2026-01-01 11:00:00",
+            "camera": {"raw": str(tmp_path / "m1_e1_camera"), "frames": 168},
+        },
+    )
+
+    messages = [str(p) for p in check(db, draft)]
+    assert any("camera videos of m1_e1.h5 are not on the server" in m for m in messages)
+
+    early = submit(db, draft, busy={str(local)})
+    assert early.queued is None
+    assert "e1: camera videos still being written (wait for them)" in [
+        str(p) for p in early.problems
+    ]
+
+
 def test_a_recorded_session_keeps_its_mouse_and_date(tmp_path):
     draft = Draft.start(tmp_path, mouse_id=442, date="2026-09-29")
     draft.set_part("e1").identify(mouse_id=443)  # not recorded yet: fine

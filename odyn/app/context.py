@@ -63,8 +63,10 @@ class Context(QObject):
         self.focus: None | str = None
         self.last_report: None | tuple[str, str] = None
 
-        # The local file a recording is being written into, if one is
+        # The local file a recording is being written into, if one is, and
+        # those whose camera videos are being written
         self.recording_now: None | str = None
+        self.converting: set[str] = set()
 
         # Jobs given to the database thread and not back yet (the busy cursor)
         self.pending = 0

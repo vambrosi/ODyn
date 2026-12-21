@@ -665,6 +665,18 @@ class MainWindow(QMainWindow):
 
             self.recorder.close_down()
 
+        if self.context.converting:
+            answer = QMessageBox.question(
+                self,
+                "Camera",
+                "Camera videos are being written. Close anyway?\n"
+                "(Submitting later will finish them.)",
+            )
+
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         if self.recorder.copier.running:
             answer = QMessageBox.question(
                 self,

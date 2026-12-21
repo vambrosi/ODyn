@@ -47,7 +47,7 @@ from ..utils import INFO_FOLDER, acquisition_number, logger, number_spans
 from .draft import EXP_TYPES, KINDS, PART_SETTINGS, STACK_SETTINGS, Draft
 from .fields import annotation_fields, form_fields, missing_required
 from .olfactometer import OlfactometerFolders, copy_for_loop, loop_window
-from .recordings import pending, sync_pending
+from .recordings import camera_pending, pending, sync_pending
 
 RAW_FOLDER = "raw"
 EVENTS_PATTERN = "*Events.csv"
@@ -227,6 +227,7 @@ def check(
 
     folder = Path(db.main_folder) / draft.folder
     local_only = pending(draft)
+    camera_left = camera_pending(draft)
 
     if not draft.parts:
         problems.append(
@@ -281,6 +282,16 @@ def check(
                     where,
                     f"sync file {local_only[name]['file']} was not copied to the "
                     "server (submit copies it)",
+                    blocking=False,
+                )
+            )
+
+        if name in camera_left:
+            problems.append(
+                Problem(
+                    where,
+                    f"camera videos of {camera_left[name]['file']} are not on the "
+                    "server yet (submit converts and copies them)",
                     blocking=False,
                 )
             )
@@ -678,15 +689,22 @@ def submit(
     queue as `db.user`'s (`submissions.enqueue`) and move it aside. The
     cluster ingests it once the recordings are on the share.
 
-    The copies are the sync recordings that are only on this computer (any in
-    `busy` are still being written, and are left) and, given `olfactometer`,
-    each loop's olfactometer files (see `copy_olfactometer`). A copy that
-    fails blocks, as a blocking problem of `check` does, unless `force`.
+    The copies are the sync recordings that are only on this computer, with
+    their camera videos (converted first, see `finish_camera`), and, given
+    `olfactometer`, each loop's olfactometer files (see `copy_olfactometer`).
+    Recordings in `busy` (still being written, or their camera videos) are
+    left, and block. A copy that fails blocks, as a blocking problem of
+    `check` does, unless `force`.
     """
     from .submissions import enqueue  # it imports this module
 
     recording = [
         name for name, record in pending(draft).items() if record["local"] in busy
+    ]
+    converting = [
+        name
+        for name, record in camera_pending(draft).items()
+        if record["local"] in busy and name not in recording
     ]
     not_copied = sync_pending(Path(db.main_folder), draft, busy)
     olfactometer_failed = (
@@ -695,7 +713,11 @@ def submit(
     found = [
         *(Problem(name, "still recording (stop it first)") for name in recording),
         *(
-            Problem(name, f"could not copy the sync file to the server: {why}")
+            Problem(name, "camera videos still being written (wait for them)")
+            for name in converting
+        ),
+        *(
+            Problem(name, f"could not put the recording on the server: {why}")
             for name, why in not_copied.items()
         ),
         *(

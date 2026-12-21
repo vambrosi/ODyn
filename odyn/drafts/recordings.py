@@ -8,14 +8,18 @@ never stops a recording, then copies it to where `submit` looks for it:
     <main folder>/20261001/m442/e1/sync/m442_e1_2026-10-01_13-02-11.h5
 
 With the pupil camera, its raw frames go beside the file, in a folder
-named for it (`camera_folder`):
+named for it (`camera_folder`), and become one video per burst of the frame
+clock and a table (`camera_video`), in `camera/` here and on the share:
 
-    ~/.odyn/sync/20261001/m442/e1/m442_e1_2026-10-01_13-02-11_camera/
+    ~/.odyn/sync/20261001/m442/e1/m442_e1_2026-10-01_13-02-11_camera/  (raw)
+    ~/.odyn/sync/20261001/m442/e1/camera/m442_e1_2026-10-01_13-02-11_burst000.mp4
+    <main folder>/20261001/m442/e1/camera/m442_e1_2026-10-01_13-02-11_burst000.mp4
 
 The local folders mirror the share's, and the file keeps its final name, so
 either copy says what it is without the draft. The draft keeps the link (one
-entry per recording, see `Draft.add_recording`), and the local copy is never
-deleted here.
+entry per recording, see `Draft.add_recording`). Local copies are never
+deleted here, but for the raw camera frames: they go once their videos are on
+the share (`finish_camera`), being as large as the rest of a session.
 
 A copy is written under a hidden name (`.<name>.<random>.partial`) and
 renamed once its size matches, so a half-copied file never looks like a
@@ -32,9 +36,9 @@ from __future__ import annotations
 import os
 import shutil
 
-from collections.abc import Container
+from collections.abc import Callable, Container
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..database import SYNC_FOLDER
@@ -42,6 +46,7 @@ from ..shared import atomic_write
 from .draft import Draft
 
 LOCAL_FOLDER = "sync"  # beside the drafts folder: ~/.odyn/sync
+CAMERA_FOLDER = "camera"  # the camera videos, beside `sync/` on the share
 
 # Folders each kind of part gets, so ScanImage and the pipeline find their
 # place. Z-stacks have no sync recording.
@@ -61,6 +66,73 @@ def camera_folder(local: Path) -> Path:
     local = Path(local)
 
     return local.with_name(f"{local.stem}_camera")
+
+
+def camera_share(record: dict[str, Any]) -> str:
+    """Where the camera videos of a recording go (from the main folder)."""
+    return str(PurePosixPath(record["share"]).parent.parent / CAMERA_FOLDER)
+
+
+def camera_local(record: dict[str, Any]) -> Path:
+    """Where the camera videos of a recording are written on this computer."""
+    return Path(record["local"]).parent / CAMERA_FOLDER
+
+
+def finish_camera(
+    main_folder: Path,
+    record: dict[str, Any],
+    note: Callable[[dict[str, Any]], Any],
+) -> None:
+    """
+    Do what is left for the camera of `record` (its `camera` entry, see
+    `Draft.add_recording`), calling `note` with the entry as each step ends:
+    1. convert the raw frames into videos and a table (`camera_video`), in
+    `camera_local`; adds `converted`, `videos`, `table`, `ok`, `problems`;
+    2. copy those to `camera_share` (as `copy_to_share`); adds `copied`;
+    3. delete the raw frames, now that the videos are on the share; adds
+    `raw_deleted`.
+
+    Raises where it stopped (`OSError`, or `CameraVideoError` when the
+    frames cannot be placed, which leaves the raw frames as they are).
+    """
+    from ..camera_video import convert, table_name
+
+    camera = dict(record["camera"])
+    local = Path(record["local"])
+
+    if not camera.get("converted"):
+        table = convert(local, Path(camera["raw"]), camera_local(record))
+        bursts = table["bursts"]
+        camera.update(
+            converted=_now(),
+            videos=[row["video"] for row in bursts if row["video"]],
+            table=table_name(local.stem),
+            ok=table["ok"],
+            problems=[
+                f"burst {row['sync_block']}: {row['problem']}"
+                for row in bursts
+                if "problem" in row
+            ],
+        )
+        note(camera)
+
+    if not camera.get("copied"):
+        target = Path(main_folder) / camera_share(record)
+
+        for name in [*camera["videos"], camera["table"]]:
+            copy_to_share(camera_local(record) / name, target / name)
+
+        camera["copied"] = _now()
+        note(camera)
+
+    if not camera.get("raw_deleted"):
+        raw = Path(camera["raw"])
+
+        if raw.exists():
+            shutil.rmtree(raw)
+
+        camera["raw_deleted"] = _now()
+        note(camera)
 
 
 def share_path(folder: str, part: str, name: str) -> str:
@@ -112,11 +184,14 @@ def sync_pending(
 ) -> dict[str, str]:
     """
     Bring the share in line with the draft's recordings: copy each
-    part's latest one if it is not there yet, and hide the replaced
-    ones that were copied. Files in `busy` (still being written) are left.
+    part's latest one if it is not there yet, with its camera videos
+    (`finish_camera`), and hide the replaced ones that were copied. Files
+    in `busy` (still being written, or their camera videos) are left.
 
     Returns what could not be done, as `{part: why}`.
     """
+    from ..camera_video import CameraVideoError
+
     failed: dict[str, str] = {}
 
     for entry in draft.parts:
@@ -124,6 +199,10 @@ def sync_pending(
 
         for record in entry.get("recordings", []):
             target = Path(main_folder) / record["share"]
+            camera = record.get("camera")
+
+            def note(fields, file=record["file"]):
+                draft.update_recording(name, file, camera=fields)
 
             try:
                 if record.get("replaced"):
@@ -131,14 +210,51 @@ def sync_pending(
                         hide_on_share(target)
                         draft.update_recording(name, record["file"], hidden=True)
 
-                elif not record.get("copied") and record["local"] not in busy:
-                    copy_to_share(Path(record["local"]), target)
-                    draft.update_recording(name, record["file"], copied=_now())
+                    if camera and camera.get("copied") and not camera.get("hidden"):
+                        _hide_camera(main_folder, record)
+                        note({**camera, "hidden": True})
+
+                elif record["local"] not in busy:
+                    if not record.get("copied"):
+                        copy_to_share(Path(record["local"]), target)
+                        draft.update_recording(name, record["file"], copied=_now())
+
+                    if camera and not camera.get("raw_deleted"):
+                        try:
+                            finish_camera(main_folder, record, note)
+                        except (OSError, CameraVideoError) as error:
+                            failed[name] = f"camera videos of {record['file']}: {error}"
 
             except OSError as error:
                 failed[name] = f"{record['file']}: {error}"
 
     return failed
+
+
+def _hide_camera(main_folder: Path, record: dict[str, Any]) -> None:
+    """The camera files of a replaced recording, out of sight on the share."""
+    camera = record["camera"]
+    target = Path(main_folder) / camera_share(record)
+
+    for name in [*camera.get("videos", []), camera["table"]]:
+        hide_on_share(target / name)
+
+
+def camera_pending(draft: Draft) -> dict[str, dict[str, Any]]:
+    """
+    Each experiment's recording in use whose camera videos are not all done
+    (converted, on the share, the raw frames deleted).
+    """
+    found = {}
+
+    for entry in draft.parts:
+        latest = Draft.latest(entry)
+        camera = None if latest is None else latest.get("camera")
+
+        if camera and not camera.get("raw_deleted"):
+            found[str(entry["name"])] = latest
+
+    return found
 
 
 def pending(draft: Draft) -> dict[str, dict[str, Any]]:

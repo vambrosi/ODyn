@@ -18,7 +18,10 @@ on a thread of its own, and starts the file only once the camera waits for
 its triggers; a camera that cannot start asks whether to record without it.
 Stop ends the camera first, and the file once the camera is done, so the
 strobes of its last frames are in the file. The camera settings go into the
-file, and its raw frames beside it (`recordings.camera_folder`).
+file, and its raw frames beside it (`recordings.camera_folder`). Once the
+file is closed, the frames become videos, which go to the share, and then
+the raw frames are deleted (`recordings.finish_camera`, in the background);
+what is left when the app closes, Submit finishes.
 
 "Test" runs the source and shows the traces without writing anything: it is
 what the rig runs to check the wiring. It leaves the camera alone.
@@ -70,6 +73,7 @@ from .recorder import (
 from ..drafts.recordings import (
     camera_folder,
     copy_to_share,
+    finish_camera,
     hide_on_share,
     local_path,
     make_part_folders,
@@ -195,6 +199,38 @@ class CameraRunner(QObject):
     def _run(self, run, name: str) -> None:
         self._thread = threading.Thread(target=run, name=name, daemon=True)
         self._thread.start()
+
+
+class CameraFinisher(QObject):
+    """
+    Turns the camera frames of a finished recording into videos and copies
+    them to the share, on a thread of its own (`recordings.finish_camera`).
+    `noted(draft path, part, file, camera entry)` comes back on the GUI
+    thread as each step ends, and `done(draft path, part, file, local,
+    error)` at the end, `error` empty when it worked.
+    """
+
+    noted = Signal(str, str, str, object)
+    done = Signal(str, str, str, str, str)
+
+    def finish(self, draft: Draft, part: str, record: dict, main_folder: Path):
+        file, local = str(record["file"]), str(record["local"])
+
+        def note(camera: dict) -> None:
+            self.noted.emit(str(draft.path), part, file, dict(camera))
+
+        def run():
+            try:
+                finish_camera(Path(main_folder), record, note)
+                error = ""
+            except Exception as failure:
+                logger.exception(f"The camera videos of {file} are not done")
+                error = str(failure) or type(failure).__name__
+
+            self.done.emit(str(draft.path), part, file, local, error)
+
+        name = f"camera videos of {file}"
+        threading.Thread(target=run, name=name, daemon=True).start()
 
 
 @dataclass
@@ -330,6 +366,9 @@ class RecorderPane(QWidget):
 
         self.copier = Copier(self)
         self.copier.done.connect(self._copied)
+        self.finisher = CameraFinisher(self)
+        self.finisher.noted.connect(self._camera_noted)
+        self.finisher.done.connect(self._camera_done)
         self._writing: None | tuple[Draft, str, dict] = None  # draft, exp, record
 
         context.selection_changed.connect(self.follow)
@@ -565,7 +604,7 @@ class RecorderPane(QWidget):
             "started": plan.started.isoformat(sep=" ", timespec="seconds"),
         }
 
-        if camera is not None:
+        if camera is not None and self.camera_runner.camera.saves_frames:
             record["camera"] = {"raw": str(camera_folder(local))}
 
         self._camera_on = camera is not None
@@ -668,9 +707,9 @@ class RecorderPane(QWidget):
         """The camera is done and put back; note it, then close the file."""
         self._camera_on = self._camera_stopping = False
 
-        if self._writing is not None:
+        if self._writing is not None and "camera" in self._writing[2]:
             draft, name, record = self._writing
-            record["camera"] = {**record.get("camera", {}), "frames": frames}
+            record["camera"] = {**record["camera"], "frames": frames}
             draft = self.context.live_draft(draft.path) or draft
             draft.update_recording(name, record["file"], camera=record["camera"])
 
@@ -718,6 +757,10 @@ class RecorderPane(QWidget):
             )
             self.copier.copy(draft, name, record, self.context.main_folder)
 
+            if record.get("camera"):
+                self.context.converting.add(record["local"])
+                self.finisher.finish(draft, name, record, self.context.main_folder)
+
     def _copied(self, draft_path: str, name: str, file: str, error: str) -> None:
         """A copy to the share ended: note it in the draft, or say it did not."""
         self.copier.running.discard(file)
@@ -746,6 +789,36 @@ class RecorderPane(QWidget):
             self._hide(draft, name, record)  # re-recorded while it copied
 
         self.context.status.emit(f"Copied {file} to the server")
+
+    def _camera_noted(self, draft_path: str, name: str, file: str, camera) -> None:
+        """A step of the camera videos ended: note it in the draft."""
+        draft = self.context.live_draft(Path(draft_path))
+
+        if draft is not None:
+            draft.update_recording(name, file, camera=camera)
+
+        if camera.get("copied"):
+            self.context.status.emit(
+                f"Copied the camera videos of {file} to the server"
+            )
+        elif camera.get("problems"):
+            self.context.status.emit(
+                f"Camera videos of {file}: {'; '.join(camera['problems'])}"
+            )
+
+    def _camera_done(
+        self, draft_path: str, name: str, file: str, local: str, error: str
+    ) -> None:
+        """The camera videos are done, or stopped at a step Submit retries."""
+        self.context.converting.discard(local)
+
+        if error:
+            message = (
+                f"Could not finish the camera videos of {file} ({error})\n"
+                f"'Submit' will try again."
+            )
+            self.status.setText(message)
+            self.context.status.emit(message)
 
     def _hide(self, draft: Draft, name: str, record: dict) -> None:
         """A replaced recording's copy, out of `process_sync`'s sight (or at Submit)."""
