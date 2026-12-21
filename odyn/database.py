@@ -128,6 +128,7 @@ OLFACTOMETER_FOLDER = "olfactometer"
 
 # Where the sync H5 of an experiment lives, inside its folder
 SYNC_FOLDER = "sync"
+CAMERA_FOLDER = "camera"  # the pupil videos, beside `sync/`
 
 # TODO: Make program types part of the database
 PROGRAM_TYPES = [
@@ -178,6 +179,9 @@ class SyncFlag(IntFlag):
     NO_TRIALS = 1 << 11  # the experiment has no trials to match the odor bursts to
     UNMATCHED_BURSTS = 1 << 12  # frame bursts with no TIFF at their time
     NO_ACQ_TRIALS = 1 << 13  # trials with no acquisition (no TIFF, no burst)
+    # A camera on the frame clock took more or fewer frames than a burst has
+    CAMERA_FRAMES = 1 << 14
+    NO_VIDEOS = 1 << 15  # a camera on the frame clock, and no videos on the share
 
 
 class TrialPhase(IntEnum):
@@ -2288,6 +2292,19 @@ class Database(CallRecorder):
         without a start time is paired by order, when the counts agree.
         Running it again replaces what the earlier run wrote, so a sync file
         copied late or a corrected one is not a problem.
+
+        A recording with the pupil camera on the frame clock (its sync file
+        has `camera_trigger`) has one video per burst in `<experiment>/camera/`,
+        listed in a table (see `camera_video`). Each video becomes a
+        `pupil_video` stream of the experiment, its burst in `attributes`, so
+        `sync_blocks` gives its acquisition:
+        ```sql
+        SELECT v.file_path, s.acq_id FROM streams AS v
+        JOIN sync_blocks AS s
+          ON s.stream_id = json_extract(v.attributes, '$.sync_stream_id')
+         AND s.sync_block = json_extract(v.attributes, '$.sync_block')
+        WHERE v.stream_type = 'pupil_video';
+        ```
         """
         with self._locked() as con:
             experiment = con.execute(
@@ -2322,6 +2339,7 @@ class Database(CallRecorder):
         self._check_sync(decoded, loop)
 
         blocks = decoded.blocks
+        videos = self._camera_videos(decoded, path)
         acquired = self._pair_acquisitions(decoded, acquisitions, max_skew_s)
         presented = self._pair_trials(decoded, trials, loop, max_skew_s)
 
@@ -2369,7 +2387,8 @@ class Database(CallRecorder):
         with self._writing() as cur:
             # Replaced as a whole: the rows of one file are one call
             cur.execute(
-                "DELETE FROM streams WHERE exp_id = ? AND stream_type = 'sync';",
+                "DELETE FROM streams WHERE exp_id = ? "
+                "AND stream_type IN ('sync', 'pupil_video');",
                 [int(exp_id)],
             )
             cur.execute(
@@ -2391,6 +2410,20 @@ class Database(CallRecorder):
                 ],
             )
 
+            for video in videos:
+                _db_insert(
+                    cur,
+                    "streams",
+                    {
+                        **video,
+                        "exp_id": int(exp_id),
+                        "attributes": json.dumps(
+                            {**video["attributes"], "sync_stream_id": stream_id}
+                        ),
+                        "method_call_id": self.current_call_id,
+                    },
+                )
+
             cur.executemany(
                 "UPDATE trials SET acq_id = ? WHERE trial_id = ?;",
                 [
@@ -2409,6 +2442,7 @@ class Database(CallRecorder):
                 ],
                 "unimaged_trials": unimaged if trials else [],
                 "clock_offset_ms": None if not finite else max(finite),
+                "videos": len(videos),
             }
         )
 
@@ -2538,6 +2572,64 @@ class Database(CallRecorder):
             )
 
         return {trial: odor[k] for trial, k in pairs.items()}
+
+    def _camera_videos(self, decoded: DecodedSync, path: Path) -> list[dict]:
+        """
+        The `pupil_video` streams of a sync file, as rows without their
+        experiment, call or sync stream (in `attributes`, as `sync_stream_id`).
+        None without a camera on the frame clock. Flags the bursts whose camera
+        took more or fewer frames, and videos missing on the share.
+        """
+        from .camera_video import table_name
+        from .shared import read_json
+
+        if "camera_trigger" not in decoded.header.attributes.get("file", {}):
+            return []
+
+        bursts = decoded.blocks + decoded.fragments
+        odd = sorted(b.sync_block for b in bursts if b.camera_frames != b.frame_count)
+
+        if odd:
+            self.add_flag(SyncFlag.CAMERA_FRAMES)
+            logger.warning(
+                f"The camera took more or fewer frames than bursts {odd} have."
+            )
+
+        folder = path.parent.parent / CAMERA_FOLDER
+        table_path = folder / table_name(path.stem)
+
+        if not table_path.is_file():
+            self.add_flag(SyncFlag.NO_VIDEOS)
+            logger.warning(f"No camera videos of {path.name}: no '{table_path}'")
+            return []
+
+        rows = [row for row in read_json(table_path)["bursts"] if row["video"]]
+        missing = [
+            row["video"] for row in rows if not (folder / row["video"]).is_file()
+        ]
+
+        if missing:
+            self.add_flag(SyncFlag.NO_VIDEOS)
+            logger.warning(f"Camera videos missing in '{folder}': {missing}")
+
+        return [
+            {
+                "stream_type": "pupil_video",
+                "file_path": (folder / row["video"])
+                .relative_to(self.main_folder)
+                .as_posix(),
+                "rate_hz": row["fps"],
+                "n_samples": row["video_frames"],
+                "attributes": {
+                    "sync_block": row["sync_block"],
+                    "frames_2p": row["frames_2p"],
+                    "camera_frames": row["camera_frames"],
+                    "table": table_path.name,
+                },
+            }
+            for row in rows
+            if row["video"] not in missing
+        ]
 
     def _check_frame_counts(
         self, blocks: list, acquisitions: list, acquired: dict[int, int]

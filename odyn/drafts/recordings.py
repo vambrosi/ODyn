@@ -41,12 +41,11 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..database import SYNC_FOLDER
+from ..database import CAMERA_FOLDER, SYNC_FOLDER
 from ..shared import atomic_write
 from .draft import Draft
 
 LOCAL_FOLDER = "sync"  # beside the drafts folder: ~/.odyn/sync
-CAMERA_FOLDER = "camera"  # the camera videos, beside `sync/` on the share
 
 # Folders each kind of part gets, so ScanImage and the pipeline find their
 # place. Z-stacks have no sync recording.

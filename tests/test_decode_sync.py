@@ -1,10 +1,12 @@
 """
 Sync files: the pure decode in `odyn.sync`, then `Database.process_sync`
-matching bursts to acquisitions and trials.
+matching bursts to acquisitions and trials, and storing the pupil videos of
+a camera on the frame clock.
 """
 
 from datetime import datetime, timedelta
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -295,9 +297,7 @@ def test_what_cannot_be_paired_is_refused_before_writing(tmp_path):
 
     # A TIFF with no burst at its time
     db = build(tmp_path, truth, late_acquisitions=1)
-    with pytest.raises(
-        RuntimeError, match="Acquisitions 5 of 5 have no corresponding"
-    ):
+    with pytest.raises(RuntimeError, match="Acquisitions 5 of 5 have no corresponding"):
         db.process_sync(exp_id=1)
     assert len(db.streams) == 0
     assert (
@@ -436,3 +436,78 @@ def test_an_odor_pulse_during_a_grab_is_flagged(tmp_path):
     flag = db.latest_calls("process_sync").iloc[0]["call_flag"]
     assert flag & SyncFlag.ODOR_PULSES
     assert not flag & SyncFlag.NO_TRIALS
+
+
+# --------------------------------------------------------------------------- #
+# Pupil videos
+# --------------------------------------------------------------------------- #
+
+VIDEO_QUERY = """
+    SELECT v.file_path, v.rate_hz, v.n_samples, s.sync_block, s.acq_id
+    FROM streams AS v
+    JOIN sync_blocks AS s
+      ON s.stream_id = json_extract(v.attributes, '$.sync_stream_id')
+     AND s.sync_block = json_extract(v.attributes, '$.sync_block')
+    WHERE v.stream_type = 'pupil_video'
+    ORDER BY s.sync_block;
+"""
+
+
+def with_camera(tmp_path, videos=True, **options):
+    """
+    A loop recorded with the camera on the frame clock, and its videos on
+    the share as the recorder puts them there (unless not `videos`).
+    """
+    pytest.importorskip("ndtiff")
+    pytest.importorskip("imageio_ffmpeg")
+    from test_camera_video import write_raw
+
+    from odyn.camera_video import convert
+
+    sync = tmp_path / "20260101/m001/e1/sync/m001_e1.h5"
+    truth = generate_sync(sync, acquisitions=3, locked_camera=True, **options)
+
+    with h5py.File(sync, "r+") as f:
+        f.attrs["camera_trigger"] = "FrameStart/Line1/RisingEdge"
+        f.attrs["camera_bit_depth"] = 12
+
+    if videos:
+        raw = tmp_path / "raw"
+        write_raw(raw, len(truth["camera"]))
+        convert(sync, raw, tmp_path / "20260101/m001/e1/camera")
+
+    return build(tmp_path, truth)
+
+
+def test_each_video_is_stored_with_the_acquisition_of_its_burst(tmp_path):
+    db = with_camera(tmp_path)
+    db.process_sync(exp_id=1)
+
+    videos = db.from_query(VIDEO_QUERY)
+    assert list(videos["file_path"]) == [
+        f"20260101/m001/e1/camera/m001_e1_burst00{n}.mp4" for n in range(3)
+    ]
+    assert list(videos["acq_id"]) == [1, 2, 3]
+    assert (videos["n_samples"] == FRAMES).all()
+    assert videos["rate_hz"].round().eq(FRAME_RATE).all()
+
+    call = db.latest_calls("process_sync").iloc[0]
+    assert call["call_flag"] == 0 and call["output_videos"] == 3
+
+    # Processed again, the videos are replaced, not added
+    db.process_sync(exp_id=1)
+    assert len(db.from_query(VIDEO_QUERY)) == 3
+
+
+def test_a_camera_that_missed_frames_or_videos_not_copied_are_flagged(tmp_path):
+    db = with_camera(tmp_path, camera_misses=((1, 10),))
+    db.process_sync(exp_id=1)
+    flag = db.latest_calls("process_sync").iloc[0]["call_flag"]
+    assert flag & SyncFlag.CAMERA_FRAMES and not flag & SyncFlag.NO_VIDEOS
+    assert len(db.from_query(VIDEO_QUERY)) == 3  # stored all the same
+
+    db = with_camera(tmp_path / "no videos", videos=False)
+    db.process_sync(exp_id=1)
+    flag = db.latest_calls("process_sync").iloc[0]["call_flag"]
+    assert flag & SyncFlag.NO_VIDEOS and not flag & SyncFlag.CAMERA_FRAMES
+    assert db.from_query(VIDEO_QUERY).empty

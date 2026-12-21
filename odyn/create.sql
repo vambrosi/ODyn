@@ -235,6 +235,10 @@ CREATE TABLE IF NOT EXISTS zstacks
 -- A stream belongs to an experiment.
 --
 -- NOTES:
+-- - A `pupil_video` is one burst of a camera on the frame clock, written by
+-- `process_sync` with its sync file: `attributes` has `sync_stream_id` and
+-- `sync_block` (so `sync_blocks` gives its acquisition) and the frame counts;
+-- `rate_hz` is its frame rate and `n_samples` its frames.
 -- - `stop_time` NULL means the recording was interrupted. The rig writer
 -- streams samples and only writes stop_time, n_samples and filter_changes when
 -- the it is stopped, so a crash leaves a readable file missing those.
