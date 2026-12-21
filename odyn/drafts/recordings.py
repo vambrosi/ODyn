@@ -7,6 +7,11 @@ never stops a recording, then copies it to where `submit` looks for it:
     ~/.odyn/sync/20261001/m442/e1/m442_e1_2026-10-01_13-02-11.h5     (local)
     <main folder>/20261001/m442/e1/sync/m442_e1_2026-10-01_13-02-11.h5
 
+With the pupil camera, its raw frames go beside the file, in a folder
+named for it (`camera_folder`):
+
+    ~/.odyn/sync/20261001/m442/e1/m442_e1_2026-10-01_13-02-11_camera/
+
 The local folders mirror the share's, and the file keeps its final name, so
 either copy says what it is without the draft. The draft keeps the link (one
 entry per recording, see `Draft.add_recording`), and the local copy is never
@@ -49,6 +54,13 @@ PART_FOLDERS = {
 def local_path(root: Path, folder: str, part: str, name: str) -> Path:
     """Where a recording is written on this computer."""
     return Path(root) / folder / part / name
+
+
+def camera_folder(local: Path) -> Path:
+    """Where the camera saves its raw frames for the recording at `local`."""
+    local = Path(local)
+
+    return local.with_name(f"{local.stem}_camera")
 
 
 def share_path(folder: str, part: str, name: str) -> str:

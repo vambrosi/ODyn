@@ -13,8 +13,15 @@ The draft notes every recording (`Draft.add_recording`) and from then on the
 session's mouse and date are fixed, since the file is named for them.
 Recording an experiment again asks first, and replaces the earlier file.
 
+With "Record camera" checked, Start first arms the pupil camera (`camera`)
+on a thread of its own, and starts the file only once the camera waits for
+its triggers; a camera that cannot start asks whether to record without it.
+Stop ends the camera first, and the file once the camera is done, so the
+strobes of its last frames are in the file. The camera settings go into the
+file, and its raw frames beside it (`recordings.camera_folder`).
+
 "Test" runs the source and shows the traces without writing anything: it is
-what the rig runs to check the wiring.
+what the rig runs to check the wiring. It leaves the camera alone.
 
 The source is the DAQ board. Without one (no `nidaqmx`, no driver, the board
 unplugged) nothing starts. The app records from a stand-in only when started
@@ -27,6 +34,7 @@ from __future__ import annotations
 import threading
 
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -34,6 +42,7 @@ import numpy as np
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -47,6 +56,7 @@ from PySide6.QtWidgets import (
 from ..utils import logger
 from .context import Context
 from ..drafts.draft import Draft
+from .camera import Camera, CameraSettings
 from .recorder import (
     RATE,
     RESP_HP_DEFAULT,
@@ -58,6 +68,7 @@ from .recorder import (
     sync_file_name,
 )
 from ..drafts.recordings import (
+    camera_folder,
     copy_to_share,
     hide_on_share,
     local_path,
@@ -135,6 +146,70 @@ class Copier(QObject):
         threading.Thread(target=run, name=f"copy {file}", daemon=True).start()
 
 
+class CameraRunner(QObject):
+    """
+    Arms and stops the camera on a thread of its own, since Micro-Manager
+    can take seconds to answer. `armed(settings, error)` and
+    `stopped(frames, error)` come back on the GUI thread, `error` empty when
+    it worked.
+    """
+
+    armed = Signal(object, str)
+    stopped = Signal(int, str)
+
+    def __init__(self, camera: Camera, parent=None):
+        super().__init__(parent)
+        self.camera = camera
+        self._thread: None | threading.Thread = None
+
+    def arm(self, folder: Path, name: str) -> None:
+        def run():
+            try:
+                settings, error = self.camera.arm(folder, name), ""
+            except Exception as failure:
+                logger.exception("The camera did not start")
+                settings, error = None, str(failure) or type(failure).__name__
+
+            self.armed.emit(settings, error)
+
+        self._run(run, "arm camera")
+
+    def stop(self) -> None:
+        def run():
+            try:
+                error = ""
+                self.camera.stop()
+            except Exception as failure:
+                logger.exception("The camera did not stop cleanly")
+                error = str(failure) or type(failure).__name__
+
+            self.stopped.emit(self.camera.frames_saved, error)
+
+        self._run(run, "stop camera")
+
+    def wait(self) -> None:
+        """Let an arm or a stop that runs finish (as the window closes)."""
+        if self._thread is not None:
+            self._thread.join()
+
+    def _run(self, run, name: str) -> None:
+        self._thread = threading.Thread(target=run, name=name, daemon=True)
+        self._thread.start()
+
+
+@dataclass
+class Plan:
+    """A recording about to start, while the camera arms."""
+
+    draft: Draft
+    name: str
+    earlier: None | dict
+    started: datetime
+    local: Path
+    share: str
+    mouse: str
+
+
 class TraceBuffer:
     """The last `WINDOW_S` seconds of each trace, thinned for drawing."""
 
@@ -166,11 +241,27 @@ class TraceBuffer:
 class RecorderPane(QWidget):
     """The widget: draft-aware naming, filter controls, live plot."""
 
-    def __init__(self, context: Context, source: None | Source = None, parent=None):
+    def __init__(
+        self,
+        context: Context,
+        source: None | Source = None,
+        camera: None | Camera = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.context = context
         self.source: None | Source = source
         self.recording: None | Recording = None
+        self.camera_runner: None | CameraRunner = None
+        self._arming: None | Plan = None  # waiting for the camera to start
+        self._camera_on = False  # the camera records with the file
+        self._camera_stopping = False
+        self._final_read = True  # what `stop` was asked, while the camera stops
+
+        if camera is not None:
+            self.camera_runner = CameraRunner(camera, self)
+            self.camera_runner.armed.connect(self._armed)
+            self.camera_runner.stopped.connect(self._camera_stopped)
         self.buffer = TraceBuffer()
 
         layout = QVBoxLayout(self)
@@ -194,10 +285,19 @@ class RecorderPane(QWidget):
         self.stop_button = QPushButton("Stop")
         self.stop_button.clicked.connect(self.stop)
         self.stop_button.setEnabled(False)
+        self.with_camera = QCheckBox("Record camera")
+        self.with_camera.setChecked(camera is not None)
+        self.with_camera.setEnabled(camera is not None)
+        self.with_camera.setToolTip(
+            f"Pupil camera triggered by the frame clock ({camera.label})"
+            if camera is not None
+            else "No camera (needs Micro-Manager and pycromanager)"
+        )
         self.status = QLabel("idle")
         controls.addWidget(self.start_button)
         controls.addWidget(self.test_button)
         controls.addWidget(self.stop_button)
+        controls.addWidget(self.with_camera)
         controls.addWidget(self.status, stretch=1)
 
         controls.addWidget(QLabel("Resp HP (Hz)"))
@@ -301,9 +401,14 @@ class RecorderPane(QWidget):
 
         return name if draft is not None and draft.part(name or "") else None
 
+    @property
+    def active(self) -> bool:
+        """Recording, or the camera arming or stopping for a recording."""
+        return self.recording is not None or self._arming is not None
+
     def follow(self) -> None:
         """Show the selected session and part (frozen while recording)."""
-        if self.recording is not None:
+        if self.active:
             return  # the names are frozen while a file is being written
 
         draft = self.draft
@@ -348,7 +453,7 @@ class RecorderPane(QWidget):
         self._begin(None, TEST_MOUSE, self.picked or "test")
 
     def start(self) -> None:
-        if self.recording is not None:
+        if self.active:
             return
 
         name = self.picked
@@ -401,34 +506,80 @@ class RecorderPane(QWidget):
         except OSError as error:
             logger.warning(f"Could not create the experiment folders (yet): {error}")
 
-        started_ok = self._begin(
-            local,
-            mouse,
-            name,
-            {
-                "writer_started": started.isoformat(),
-                "session_folder": draft.folder,
-                "experiment_folder": name,
-            },
-        )
+        plan = Plan(draft, name, earlier, started, local, share, mouse)
 
-        if not started_ok:
+        if self.camera_runner is None or not self.with_camera.isChecked():
+            self._start_file(plan, None)
             return
+
+        self._arming = plan
+        self._set_buttons(running=True)
+        self.stop_button.setEnabled(False)
+        self.status.setText("starting camera")
+        self.camera_runner.arm(camera_folder(local), local.stem)
+
+    def _armed(self, settings: None | CameraSettings, error: str) -> None:
+        """The camera waits for triggers (`settings`), or could not start."""
+        plan, self._arming = self._arming, None
+
+        if plan is None:
+            return  # the window closed meanwhile
+
+        self._set_buttons(running=False)
+        self.status.setText("idle")
+
+        if settings is None:
+            if self.context.confirm(
+                "Recorder",
+                f"The camera did not start:\n\n{error}\n\n"
+                "Record without the camera?",
+                "Record without camera",
+            ):
+                self._start_file(plan, None)
+
+            return
+
+        # The file did not start, so the camera goes back to Micro-Manager
+        if not self._start_file(plan, settings):
+            self.camera_runner.stop()
+
+    def _start_file(self, plan: Plan, camera: None | CameraSettings) -> bool:
+        """Start the file planned, the camera armed or not; whether it did."""
+        draft, name, local = plan.draft, plan.name, plan.local
+        attributes = {
+            "writer_started": plan.started.isoformat(),
+            "session_folder": draft.folder,
+            "experiment_folder": name,
+        }
+
+        if camera is not None:
+            attributes.update(camera.attributes())
+
+        if not self._begin(local, plan.mouse, name, attributes):
+            return False
 
         record = {
             "file": local.name,
             "local": str(local),
-            "share": share,
-            "started": started.isoformat(sep=" ", timespec="seconds"),
+            "share": plan.share,
+            "started": plan.started.isoformat(sep=" ", timespec="seconds"),
         }
+
+        if camera is not None:
+            record["camera"] = {"raw": str(camera_folder(local))}
+
+        self._camera_on = camera is not None
+        self.with_camera.setEnabled(False)
         draft.add_recording(name, record)
         self._writing = (draft, name, record)
         self.context.recording_now = str(local)
 
-        if earlier is not None and earlier.get("copied"):
-            self._hide(draft, name, earlier)
+        if plan.earlier is not None and plan.earlier.get("copied"):
+            self._hide(draft, name, plan.earlier)
 
         self.context.announce_draft()
+
+        return True
 
     def _begin(
         self,
@@ -476,9 +627,7 @@ class RecorderPane(QWidget):
         self.target.setText(
             "(this is a test, nothing is saved)" if path is None else str(path)
         )
-        self.start_button.setEnabled(False)
-        self.test_button.setEnabled(False)
-        self.stop_button.setEnabled(True)
+        self._set_buttons(running=True)
         self.tick_timer.start()
         self.redraw_timer.start()
         label = getattr(self.source, "label", None)
@@ -493,10 +642,46 @@ class RecorderPane(QWidget):
         """
         Stop and close the file. `final_read` first takes what the source
         still holds. A read that failed (which stops the recording) skips it.
+
+        With the camera, the camera stops first (in the background, the file
+        still recording its strobes meanwhile), then the file.
         """
         if self.recording is None:
             return
 
+        if not final_read:
+            self.tick_timer.stop()  # a failed source has nothing more to read
+
+        if self._camera_on:
+            if not self._camera_stopping:
+                self._camera_stopping = True
+                self._final_read = final_read
+                self.stop_button.setEnabled(False)
+                self.status.setText("stopping camera")
+                self.camera_runner.stop()
+
+            return
+
+        self._stop_file(final_read)
+
+    def _camera_stopped(self, frames: int, error: str) -> None:
+        """The camera is done and put back; note it, then close the file."""
+        self._camera_on = self._camera_stopping = False
+
+        if self._writing is not None:
+            draft, name, record = self._writing
+            record["camera"] = {**record.get("camera", {}), "frames": frames}
+            draft = self.context.live_draft(draft.path) or draft
+            draft.update_recording(name, record["file"], camera=record["camera"])
+
+        if error:
+            self.context.report("Recorder", f"Trouble stopping the camera:\n\n{error}")
+
+        if self.recording is not None:
+            self._stop_file(self._final_read)
+
+    def _stop_file(self, final_read: bool) -> None:
+        """Stop the source and close the file, then copy it to the share."""
         self.tick_timer.stop()
         self.redraw_timer.stop()
 
@@ -515,9 +700,7 @@ class RecorderPane(QWidget):
             self.context.report("Recorder", f"Trouble closing the file:\n\n{error}")
 
         self.status.setText(f"stopped after {recording.duration_s:.1f} s")
-        self.start_button.setEnabled(True)
-        self.test_button.setEnabled(True)
-        self.stop_button.setEnabled(False)
+        self._set_buttons(running=False)
         self.follow()  # the selection may have moved meanwhile
 
         if self._writing is not None:
@@ -590,7 +773,15 @@ class RecorderPane(QWidget):
 
         if chunk is not None:
             self.buffer.add(chunk)
-            self.status.setText(f"recording {self.recording.duration_s:.1f} s")
+
+        # While the camera stops, the status says so
+        if chunk is not None and not self._camera_stopping:
+            text = f"recording {self.recording.duration_s:.1f} s"
+
+            if self._camera_on:
+                text += f", camera {self.camera_runner.camera.frames_saved} frames"
+
+            self.status.setText(text)
 
         # A replay that reached the end of its file (not when `stop` is the
         # caller: it stops the timer first)
@@ -603,6 +794,34 @@ class RecorderPane(QWidget):
         if self.recording is not None:
             self.recording.apply_filter(self.hp.value(), self.lp.value())
 
+    def _set_buttons(self, *, running: bool) -> None:
+        self.start_button.setEnabled(not running)
+        self.test_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+        self.with_camera.setEnabled(not running and self.camera_runner is not None)
+
     def close_down(self) -> None:
-        """Stop a recording that is still running when the window closes."""
-        self.stop()
+        """
+        Stop a recording that is still running when the window closes. The
+        camera stops here, on this thread, since no signal comes back once
+        the window is gone.
+        """
+        runner = self.camera_runner
+
+        if runner is not None:
+            runner.wait()  # an arm or a stop that runs
+
+            if self._arming is not None or self._camera_on:
+                self._arming, error = None, ""
+
+                try:
+                    runner.camera.stop()
+                except Exception as failure:
+                    logger.warning(f"Trouble stopping the camera: {failure}")
+                    error = str(failure) or type(failure).__name__
+
+                if self._camera_on:
+                    self._camera_stopped(runner.camera.frames_saved, error)
+
+        if self.recording is not None:
+            self._stop_file(True)

@@ -28,6 +28,7 @@ except ImportError as error:  # a missing shared library is not a missing module
 from odyn import Database  # noqa: E402
 from generate_data import a_tested_experiment  # noqa: E402
 from odyn.drafts.draft import Draft  # noqa: E402
+from odyn.app.camera import CameraError, SimulatedCamera  # noqa: E402
 from odyn.app.models import FrameModel  # noqa: E402
 from odyn.app.pane_recorder import RecorderPane, recording_path  # noqa: E402
 from odyn.app.pane_session import ExperimentForm, ZStacksForm  # noqa: E402
@@ -79,6 +80,34 @@ def settle(context) -> None:
 
 @pytest.fixture
 def window(app, tmp_path):
+    yield from open_window(tmp_path)
+
+
+@pytest.fixture
+def camera_window(app, tmp_path):
+    """The window, its recorder with a simulated camera (`recorder_camera`)."""
+    yield from open_window(tmp_path, OrderCamera(rate=200.0))
+
+
+class OrderCamera(SimulatedCamera):
+    """A simulated camera noting whether the file was open as it stopped."""
+
+    recorder = None
+    file_open_at_stop = None
+
+    def stop(self) -> int:
+        self.file_open_at_stop = self.recorder.recording is not None
+        return super().stop()
+
+
+class NoCamera(SimulatedCamera):
+    """A camera that never starts (Micro-Manager closed, say)."""
+
+    def arm(self, folder, name):
+        raise CameraError("No Micro-Manager on port 4827")
+
+
+def open_window(tmp_path, camera=None):
     Database(tmp_path / "data", can_create=True, user="tester")  # make the file
     worker = DatabaseWorker(tmp_path / "data", None, user="tester")
     opened = []
@@ -89,8 +118,15 @@ def window(app, tmp_path):
     assert opened == [True], opened
 
     window = MainWindow(
-        worker, drafts=tmp_path / "drafts", recorder_source=SimulatedSource()
+        worker,
+        drafts=tmp_path / "drafts",
+        recorder_source=SimulatedSource(),
+        recorder_camera=camera,
     )
+
+    if camera is not None:
+        camera.recorder = window.recorder
+
     window.show()
     settle(window.context)
 
@@ -630,6 +666,89 @@ def test_recorder_records_into_the_session_folder(window, tmp_path):
         (id(shown), "e1"),
         (id(shown), "e2"),
     ]
+
+
+def recorder_on_e1(window, tmp_path) -> RecorderPane:
+    """The recorder, with experiment e1 of a session selected."""
+    Draft.start(tmp_path / "drafts", user="tester").identify(
+        mouse_id=7, date="2026-09-22"
+    )
+    window.sessions.reload_drafts()
+    draft = window.sessions.current
+    draft.set_part("e1")
+    window.context.announce_draft()
+    window.open_part(draft, "e1")
+
+    return window.recorder
+
+
+def test_the_camera_records_with_the_file(camera_window, tmp_path):
+    window = camera_window
+    recorder = recorder_on_e1(window, tmp_path)
+    assert recorder.with_camera.isEnabled() and recorder.with_camera.isChecked()
+
+    # The file starts once the camera is armed, its settings in it, and the
+    # camera frames counted as it records
+    recorder.start()
+    wait_until(lambda: recorder.recording is not None)
+    assert not recorder.with_camera.isEnabled()
+    wait_until(lambda: recorder.recording.total > 100)
+    wait_until(lambda: ", camera " in recorder.status.text())
+
+    with h5py.File(recorder.recording.path) as h5:
+        assert list(h5.attrs["camera_roi"]) == [0, 0, 400, 300]
+        assert h5.attrs["camera_trigger"] == "FrameStart/Line1/RisingEdge"
+
+    # Stop ends the camera while the file still records, then the file
+    recorder.stop()
+    assert recorder.status.text() == "stopping camera"
+    wait_until(lambda: not recorder.active and not recorder.copier.running)
+    camera = recorder.camera_runner.camera
+    assert camera.file_open_at_stop
+
+    # The draft notes where the raw frames are, and how many
+    record = window.sessions.current.recordings("e1")[0]
+    local = Path(record["local"])
+    assert record["camera"]["raw"] == str(local.with_name(f"{local.stem}_camera"))
+    assert Path(record["camera"]["raw"]).is_dir()
+    assert record["camera"]["frames"] == camera.frames_saved > 0
+    assert record["copied"] and recorder.with_camera.isEnabled()
+
+
+def test_a_camera_that_does_not_start_asks_to_record_without_it(
+    app, tmp_path, monkeypatch
+):
+    generator = open_window(tmp_path, NoCamera())
+    window = next(generator)
+    asked = []
+
+    try:
+        recorder = recorder_on_e1(window, tmp_path)
+        monkeypatch.setattr(
+            window.context, "confirm", lambda *args: asked.append(args) or False
+        )
+        recorder.start()
+        wait_until(lambda: bool(asked))
+        assert "No Micro-Manager" in asked[0][1]
+        assert recorder.recording is None and recorder.start_button.isEnabled()
+        assert window.sessions.current.recordings("e1") == []
+
+        # Without the camera, then: a plain recording
+        monkeypatch.setattr(window.context, "confirm", lambda *args: True)
+        recorder.start()
+        wait_until(lambda: recorder.recording is not None)
+        assert "camera" not in window.sessions.current.recordings("e1")[0]
+        recorder.stop()
+        assert recorder.recording is None
+        wait_until(lambda: not recorder.copier.running)
+
+    finally:
+        next(generator, None)
+
+
+def test_without_a_camera_the_box_is_off(window):
+    assert not window.recorder.with_camera.isEnabled()
+    assert not window.recorder.with_camera.isChecked()
 
 
 def test_a_replay_records_its_file_and_stops_at_its_end(window, tmp_path, monkeypatch):

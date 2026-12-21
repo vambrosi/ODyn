@@ -8,11 +8,14 @@ that brought anything new (see `update`); `--no-update` skips it.
 For trying the app without the rig, the recorder can take a stand-in for the
 DAQ: `--simulate` (invented signals) or `--replay FILE [--speed X]` (a sync
 file recorded on the rig, played back X times faster than it was recorded).
+Both record a simulated pupil camera too; otherwise the camera is the one of
+Micro-Manager, when `pycromanager` is installed.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import sys
 
 from pathlib import Path
@@ -93,6 +96,19 @@ def main(argv: None | list[str] = None) -> int:
         except (OSError, KeyError, ValueError) as error:
             parser.error(f"cannot replay {args.replay}: {error}")
 
+    if source is not None:
+        from .camera import SimulatedCamera
+
+        camera = SimulatedCamera()
+
+    elif importlib.util.find_spec("pycromanager") is not None:
+        from .camera import MicroManagerCamera
+
+        camera = MicroManagerCamera()
+
+    else:
+        camera = None
+
     from .window import open_window
 
     app, worker, _ = open_window(
@@ -101,6 +117,7 @@ def main(argv: None | list[str] = None) -> int:
         user=args.user,
         can_create=args.create,
         recorder_source=source,
+        recorder_camera=camera,
     )
     code = app.exec()
     worker.stop()

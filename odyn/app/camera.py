@@ -231,6 +231,11 @@ class MicroManagerCamera:
             attempt(acquisition.abort)
             attempt(acquisition.await_completion)
 
+            # A viewer left open keeps the raw files open, and Windows does
+            # not delete open files
+            if self.show:
+                attempt(lambda: _close_viewer(acquisition))
+
         if core is not None:
             if self._before:
                 attempt(lambda: _stop_stream(core))
@@ -323,6 +328,13 @@ def _roi(core) -> tuple[int, int, int, int]:
     except (AttributeError, TypeError):
         sides = (rect.get_x, rect.get_y, rect.get_width, rect.get_height)
         return tuple(int(side()) for side in sides)
+
+
+def _close_viewer(acquisition) -> None:
+    viewer = acquisition.get_viewer()
+
+    if viewer is not None:
+        viewer.close()
 
 
 def _keep_roi(core, roi: tuple[int, int, int, int]) -> None:

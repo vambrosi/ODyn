@@ -132,6 +132,7 @@ class MainWindow(QMainWindow):
         worker: DatabaseWorker,
         drafts: None | Path = None,
         recorder_source=None,
+        recorder_camera=None,
     ):
         super().__init__()
         style.apply()
@@ -178,7 +179,9 @@ class MainWindow(QMainWindow):
         self.panels = PanelsPane(self.context)
         self.tables = TablesPane(self.context)
         self.qc = QcPane(self.context)
-        self.recorder = RecorderPane(self.context, source=recorder_source)
+        self.recorder = RecorderPane(
+            self.context, source=recorder_source, camera=recorder_camera
+        )
         self.sessions = Sessions(self.context)
         self.context.live_draft = lambda path: next(
             (d for d in self.sessions.drafts if d.path == Path(path)), None
@@ -649,7 +652,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        if self.recorder.recording is not None:
+        if self.recorder.active:
             answer = QMessageBox.question(
                 self,
                 "Recording",
@@ -703,6 +706,7 @@ def open_window(
     can_create: bool = False,
     drafts: None | Path = None,
     recorder_source=None,
+    recorder_camera=None,
 ) -> tuple[QApplication, DatabaseWorker, "list[MainWindow]"]:
     """
     Start the worker and, once the database is open, show the window.
@@ -717,7 +721,12 @@ def open_window(
     windows: list[MainWindow] = []
 
     def opened():
-        window = MainWindow(worker, drafts=drafts, recorder_source=recorder_source)
+        window = MainWindow(
+            worker,
+            drafts=drafts,
+            recorder_source=recorder_source,
+            recorder_camera=recorder_camera,
+        )
         windows.append(window)
         window.show()
 

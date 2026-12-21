@@ -121,6 +121,14 @@ class Live:
         self.rig.live = self.rig.streaming = on
 
 
+class Viewer:
+    def __init__(self, rig):
+        self.rig = rig
+
+    def close(self):
+        self.rig.log.append(("viewer closed",))
+
+
 class Studio:
     def __init__(self, rig):
         self.rig = rig
@@ -154,6 +162,10 @@ class Acquisition:
     def abort(self):
         self.rig.log.append(("abort",))
         self.rig.streaming = False
+
+    def get_viewer(self):
+        if self.settings["show_display"]:
+            return Viewer(self.rig)
 
     def await_completion(self):
         self.ended = True
@@ -205,6 +217,15 @@ def test_a_recording_triggers_the_camera_and_puts_it_back(rig, tmp_path):
         ("live", True),
     ]
     assert rig.properties == BEFORE
+
+
+def test_the_viewer_closes_with_the_recording(rig, tmp_path):
+    camera = MicroManagerCamera(show=True)
+    camera.arm(tmp_path, "run")
+    assert rig.acquisitions[0].settings["show_display"]
+    del rig.log[:]
+    camera.stop()
+    assert rig.log[:2] == [("abort",), ("viewer closed",)]
 
 
 def test_live_view_stays_off_when_it_was_off(rig, tmp_path):
