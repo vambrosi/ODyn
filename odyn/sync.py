@@ -92,6 +92,7 @@ class SyncBlock:
     odor_on_sample: None | int = None
     odor_off_sample: None | int = None
     camera_frames: None | int = None  # camera strobes inside the burst
+    camera_first: None | int = None  # the first of them, counted in the file
 
 
 @dataclass
@@ -101,6 +102,7 @@ class DecodedSync:
     header: SyncHeader
     blocks: list[SyncBlock]
     fragments: list[SyncBlock] = field(default_factory=list)
+    camera_strobes: int = 0  # in the whole file, bursts or not
 
     def time_at(self, sample: int) -> None | datetime:
         """Wall clock of a sample, on the olfactometer computer's clock."""
@@ -332,7 +334,7 @@ def decode(path: str | Path) -> DecodedSync:
     bursts = split_bursts(frames, rate)
 
     if not bursts:
-        return DecodedSync(header, [])
+        return DecodedSync(header, [], camera_strobes=int(camera.size))
 
     # The usual burst is the acquisition length; one acquisition per burst is
     # the norm, so the mode is the right reference even when a few are short.
@@ -351,7 +353,7 @@ def decode(path: str | Path) -> DecodedSync:
         else:
             blocks.append(block)
 
-    return DecodedSync(header, blocks, fragments)
+    return DecodedSync(header, blocks, fragments, int(camera.size))
 
 
 def _decode_burst(
@@ -374,6 +376,7 @@ def _decode_burst(
         frame_period_s=period,
         odor_pulses=0,
         camera_frames=int(np.count_nonzero((camera >= start) & (camera < end))),
+        camera_first=int(np.searchsorted(camera, start)),
     )
 
     inside = (

@@ -13,7 +13,10 @@ channels. `truth` says where everything is, in samples.
 Options model what goes wrong on the rig: `fragments` adds short bursts,
 `trailing_bursts` adds pulse-free bursts after the last acquisition (a
 z-stack), `interrupted` leaves out what the writer only writes at Stop, and
-`camera_until` stops the camera early.
+`camera_until` stops the camera early. `locked_camera` triggers the camera
+on the frame clock (a strobe right after each frame onset, none between
+bursts), and `camera_misses` lists the frames it misses then, as `(burst,
+frame)`.
 """
 
 from __future__ import annotations
@@ -54,6 +57,8 @@ def generate_sync(
     camera_until: None | float = None,
     missing_pulse_in: tuple[int, ...] = (),
     every_s: float = EVERY_S,
+    locked_camera: bool = False,
+    camera_misses: tuple[tuple[int, int], ...] = (),
 ) -> dict:
     """Write the file and return where each burst and pulse landed, in samples."""
     path = Path(path)
@@ -112,8 +117,20 @@ def generate_sync(
     camera_period = int(RATE_HZ / CAMERA_HZ)
     camera_end = n if camera_until is None else int(camera_until * RATE_HZ)
 
-    for onset in range(camera_period, camera_end, camera_period):
-        camera[onset : onset + camera_period // 2] = HIGH_V
+    if locked_camera:
+        strobes = [
+            onset + 1
+            for index, record in enumerate(bursts)
+            for frame, onset in enumerate(record["onsets"])
+            if (index, frame) not in camera_misses
+        ]
+        width = max(1, period // 2)
+    else:
+        strobes = list(range(camera_period, camera_end, camera_period))
+        width = camera_period // 2
+
+    for onset in strobes:
+        camera[onset : onset + width] = HIGH_V
 
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -149,4 +166,5 @@ def generate_sync(
         "n_samples": n,
         "period": period,
         "bursts": bursts,
+        "camera": strobes,
     }
