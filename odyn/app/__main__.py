@@ -8,8 +8,9 @@ that brought anything new (see `update`); `--no-update` skips it.
 For trying the app without the rig, the recorder can take a stand-in for the
 DAQ: `--simulate` (invented signals) or `--replay FILE [--speed X]` (a sync
 file recorded on the rig, played back X times faster than it was recorded).
-Both record a simulated pupil camera too; otherwise the camera is the one of
-Micro-Manager, when `pycromanager` is installed.
+Both record a simulated pupil camera too; otherwise the camera is the one
+`settings.json` in `~/.odyn` names (`app.camera`), when `pymmcore-plus` is
+installed.
 """
 
 from __future__ import annotations
@@ -19,6 +20,29 @@ import importlib.util
 import sys
 
 from pathlib import Path
+
+
+def _rig_camera():
+    """The camera `settings.json` names, if any and pymmcore-plus is here."""
+    if importlib.util.find_spec("pymmcore_plus") is None:
+        return None
+
+    from .camera import CONFIG_KEY, EXPOSURE_KEY, FOLDER_KEY
+    from .camera import MicroManagerCamera, camera_settings
+
+    settings = camera_settings()
+
+    if CONFIG_KEY not in settings:
+        return None
+
+    folder = settings.get(FOLDER_KEY)
+    camera = MicroManagerCamera(
+        Path(settings[CONFIG_KEY]).expanduser(),
+        None if folder is None else Path(folder).expanduser(),
+    )
+    camera.exposure_ms = settings.get(EXPOSURE_KEY)
+
+    return camera
 
 
 def main(argv: None | list[str] = None) -> int:
@@ -101,13 +125,8 @@ def main(argv: None | list[str] = None) -> int:
 
         camera = SimulatedCamera()
 
-    elif importlib.util.find_spec("pycromanager") is not None:
-        from .camera import MicroManagerCamera
-
-        camera = MicroManagerCamera()
-
     else:
-        camera = None
+        camera = _rig_camera()
 
     from .window import open_window
 

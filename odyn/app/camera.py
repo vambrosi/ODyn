@@ -3,24 +3,28 @@ The pupil camera, triggered by the 2P frame clock. It takes one frame for
 each frame ScanImage takes, so frame `k` of an acquisition on video is frame
 `k` of its TIFF.
 
-Micro-Manager keeps the camera for setting it up (Live view, the ROI drawn
-there, the exposure), and a recording borrows it from Start to Stop. `arm`
-stops Live view, switches the camera to its trigger input (`TRIGGER`), and
-starts a continuous sequence, which takes a frame at each trigger until it
-is stopped, however long the gaps between acquisitions. A thread of its own
-takes each frame out of the Micro-Manager buffer as it comes and appends it
-to the raw file, `<folder>/<name>.tif`. `stop` waits for the last frames,
-ends the sequence, and puts the camera back as it was, Live view included.
-ODyn reads the ROI and the exposure and never changes them.
+ODyn runs the camera itself, through the core of Micro-Manager loaded in
+this process (pymmcore-plus) with the configuration of the rig
+(`settings.json` in `~/.odyn`, see `camera_settings`). Micro-Manager itself
+must be closed meanwhile: only one program can have the camera.
 
-Micro-Manager has to run on the same computer, with Tools > Options > "Run
-pycro-manager server on port 4827" checked (ODyn talks to it through
-Pycro-Manager).
+Two ways of running it:
+- Live (`start_live`): the camera runs free, for setting it up, and
+  `live_frame` is the newest frame. Nothing is saved.
+- Recording (`arm` and `stop`): the camera waits for the frame clock, with
+  the ROI and the exposure asked (`roi`, `exposure_ms`), in a continuous
+  sequence, which takes a frame at each trigger until it is stopped, however
+  long the gaps between acquisitions. A thread of its own takes each frame
+  out of the buffer as it comes and appends it to the raw file
+  (`raw_file`). `stop` waits for the last frames, ends the sequence, and
+  puts the camera back to free run on the whole sensor.
 
-No Qt in here: every call to Micro-Manager can block, so the recorder tab
-runs `arm` and `stop` on a thread of its own, and shows `latest_frame`.
-`SimulatedCamera` stands in for it in tests and when the app runs without
-the rig.
+Of the trigger, only TriggerMode changes (Off for Live, On to record): the
+rest is checked (`TRIGGER`), not set, so the camera keeps its own settings.
+
+No Qt in here: `arm` and `stop` block, so the recorder tab runs them on a
+thread of its own. `SimulatedCamera` stands in for the camera in tests and
+when the app runs without the rig.
 """
 
 from __future__ import annotations
@@ -34,38 +38,46 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from ..shared import read_json, write_json
 from ..utils import logger
 
-# The camera properties a triggered recording sets, in this order, as the
-# Device Property Browser of Micro-Manager names them (Allied Vision Mako
-# through the AlliedVisionCamera adapter). `Timed` exposes for the time set in
-# Micro-Manager from each rising edge; the frame clock is high for the whole
-# frame, so an exposure as long as the pulse would miss the next trigger.
+# How the camera must be set to follow the frame clock, as Micro-Manager
+# names its properties (Allied Vision Mako through the AlliedVisionCamera
+# adapter). `Timed` exposes for the exposure asked from each rising edge; the
+# frame clock is high for the whole frame, so an exposure as long as the
+# pulse would miss the next trigger.
 TRIGGER = (
     ("TriggerSelector", "FrameStart"),
     ("TriggerSource", "Line1"),
     ("TriggerActivation", "RisingEdge"),
     ("ExposureMode", "Timed"),
-    ("TriggerMode", "On"),  # last, once the rest is in place
 )
+TRIGGER_MODE = "TriggerMode"  # On to record, Off for Live
 
 # `stop` ends the sequence once no frame came for this long, so frames still
 # on their way are saved, and gives up waiting after the second
 STOP_QUIET_S = 1.0
 STOP_WAIT_S = 10.0
 
-# How long `arm` waits for the sequence to run, and for Live view to stop
-# streaming before the properties can change
-ARM_WAIT_S = 10.0
-STREAM_STOP_S = 10.0
+# How long a sequence may take to start or to stop
+SEQUENCE_WAIT_S = 10.0
 
 # How long the frame reader sleeps when the buffer is empty (a frame comes
 # every 30-60 ms while ScanImage acquires)
 POLL_S = 0.005
 
+# The keys of `settings.json` (in `~/.odyn`) about the camera: the
+# configuration file of Micro-Manager for the rig, the Micro-Manager folder
+# with the camera adapter (found by pymmcore-plus when left out), and the
+# exposure last used
+SETTINGS_FILE = Path.home() / ".odyn" / "settings.json"
+CONFIG_KEY = "camera_config"
+FOLDER_KEY = "micromanager_folder"
+EXPOSURE_KEY = "camera_exposure_ms"
+
 
 class CameraError(RuntimeError):
-    """The camera could not be armed, stopped, or put back as it was."""
+    """The camera could not be opened, armed, stopped, or put back."""
 
 
 @dataclass(frozen=True)
@@ -121,31 +133,55 @@ def raw_file(folder: Path, name: str) -> Path:
     return Path(folder) / f"{name}.tif"
 
 
+def camera_settings(path: Path = SETTINGS_FILE) -> dict[str, Any]:
+    """The camera keys of `settings.json`, those set (none without a file)."""
+    loaded = read_json(path) if Path(path).is_file() else {}
+    loaded = loaded if isinstance(loaded, dict) else {}
+
+    return {
+        key: loaded[key]
+        for key in (CONFIG_KEY, FOLDER_KEY, EXPOSURE_KEY)
+        if loaded.get(key) not in (None, "")
+    }
+
+
+def save_exposure(exposure_ms: float, path: Path = SETTINGS_FILE) -> None:
+    """Keep the exposure for next time, with the rest of `settings.json`."""
+    loaded = read_json(path) if Path(path).is_file() else {}
+    loaded = loaded if isinstance(loaded, dict) else {}
+    write_json(path, {**loaded, EXPOSURE_KEY: float(exposure_ms)})
+
+
 class MicroManagerCamera:
     """
-    The camera of the Micro-Manager running on this computer, through
-    Pycro-Manager.
+    The camera of the rig, through the Micro-Manager core (pymmcore-plus).
 
     ```python
-    camera = MicroManagerCamera()
-    folder = Path.home() / ".odyn/sync/20261218/m442/e1/m442_e1_..._camera"
+    camera = MicroManagerCamera(Path("C:/rig/Mako319B.cfg"))
+    camera.start_live()
+    frame = camera.live_frame()       # the newest, again and again
+    camera.roi, camera.exposure_ms = (600, 400, 400, 300), 10.0
     settings = camera.arm(folder, "m442_e1_2026-12-18_14-02-11")
-    ...                       # ScanImage runs; camera.frames_saved counts
+    ...                               # ScanImage runs; frames_saved counts
     frames = camera.stop()
+    camera.close()
     ```
 
-    `arm` refuses (and changes nothing) when the camera lacks a property of
-    `TRIGGER`, and puts everything back when anything after that fails.
+    The configuration is loaded at the first call that needs the camera
+    (`open`). `roi` is `None` for the whole sensor; `exposure_ms` `None`
+    keeps the exposure the camera has.
     """
 
     label = "Micro-Manager camera"
     saves_frames = True
 
-    def __init__(self):
+    def __init__(self, config: Path, micromanager: None | Path = None):
+        self.config = Path(config)
+        self.micromanager = micromanager
+        self.roi: None | tuple[int, int, int, int] = None
+        self.exposure_ms: None | float = None
+        self._core: Any = None
         self._device = ""
-        self._before: list[tuple[str, str]] = []  # the properties to put back
-        self._roi: None | tuple[int, int, int, int] = None
-        self._live = False  # Live view was on
         self._saved = 0
         self._latest: None | np.ndarray = None
         self._reader: None | threading.Thread = None
@@ -160,38 +196,115 @@ class MicroManagerCamera:
     def latest_frame(self) -> None | np.ndarray:
         return self._latest
 
-    def arm(self, folder: Path, name: str) -> CameraSettings:
-        core, studio = _connect()
-        self._device = device = core.get_camera_device()
-        self._saved, self._latest, self._failure = 0, None, None
-        self._ending.clear()
-        _check_properties(core, device)
+    @property
+    def recording(self) -> bool:
+        return self._reader is not None
 
-        self._live = _live_on(studio)
-        _set_live(studio, False)
+    # ------------------------------------------------------------------- #
+    # The camera
+    # ------------------------------------------------------------------- #
+
+    def open(self) -> None:
+        """
+        Load the configuration, unless done already, and check that the
+        camera can follow the frame clock (`TRIGGER`).
+        """
+        if self._core is not None:
+            return
+
+        from pymmcore_plus import CMMCorePlus
+
+        folder = None if self.micromanager is None else str(self.micromanager)
+        core = CMMCorePlus(mm_path=folder)
 
         try:
-            _wait_stream_stopped(core)
-            self._roi = roi = _roi(core)
-            self._before = [(p, core.get_property(device, p)) for p, _ in TRIGGER]
-            _apply(core, device, TRIGGER)
+            core.loadSystemConfiguration(str(self.config))
+        except Exception as error:
+            raise CameraError(
+                f"Could not open the camera with '{self.config}' (is "
+                f"Micro-Manager open? only one program can have it): {error}"
+            ) from error
 
-            # Some cameras reset the ROI when their trigger changes
-            _keep_roi(core, roi)
+        try:
+            _check_trigger(core, core.getCameraDevice())
+        except CameraError:
+            core.unloadAllDevices()
+            raise
 
-            if _roi(core) != roi:
-                raise CameraError(f"The camera would not keep the ROI {roi}")
+        self._core, self._device = core, core.getCameraDevice()
 
+    def close(self) -> None:
+        """Let the camera go (stopping Live), for another program to use."""
+        if self._core is None:
+            return
+
+        if self.recording:
+            self.stop()
+
+        self.stop_live()
+        self._core.unloadAllDevices()
+        self._core = None
+
+    # ------------------------------------------------------------------- #
+    # Live
+    # ------------------------------------------------------------------- #
+
+    def start_live(self) -> None:
+        """Run the camera free on the whole sensor, at the exposure asked."""
+        self.open()
+        core = self._core
+
+        if self.recording or core.isSequenceRunning():
+            return
+
+        self._set_up(trigger="Off", roi=None)
+        core.startContinuousSequenceAcquisition(0)
+
+    def stop_live(self) -> None:
+        if self._core is not None and not self.recording:
+            _stop_sequence(self._core)
+
+    @property
+    def live(self) -> bool:
+        core = self._core
+
+        return core is not None and not self.recording and core.isSequenceRunning()
+
+    def live_frame(self) -> None | np.ndarray:
+        """The newest frame of Live (none before the first)."""
+        core = self._core
+
+        if core is None or core.getRemainingImageCount() == 0:
+            return self._latest
+
+        self._latest = core.getLastImage()
+
+        return self._latest
+
+    # ------------------------------------------------------------------- #
+    # Recording
+    # ------------------------------------------------------------------- #
+
+    def arm(self, folder: Path, name: str) -> CameraSettings:
+        self.open()
+        core = self._core
+        self._saved, self._latest, self._failure = 0, None, None
+        self._ending.clear()
+
+        try:
+            _stop_sequence(core)
+            self._set_up(trigger="On", roi=self.roi)
+            x, y, width, height = (int(v) for v in core.getROI())
             settings = CameraSettings(
-                device=str(device),
-                roi=roi,
-                exposure_ms=float(core.get_exposure()),
-                bit_depth=int(core.get_image_bit_depth()),
+                device=str(self._device),
+                roi=(x, y, width, height),
+                exposure_ms=float(core.getExposure()),
+                bit_depth=int(core.getImageBitDepth()),
             )
             Path(folder).mkdir(parents=True, exist_ok=True)
-            core.initialize_circular_buffer()
-            core.start_continuous_sequence_acquisition(0)
-            _wait_until(core.is_sequence_running, ARM_WAIT_S, "did not start")
+            core.initializeCircularBuffer()
+            core.startContinuousSequenceAcquisition(0)
+            _wait_until(core.isSequenceRunning, "did not start")
 
             self._reader = threading.Thread(
                 target=self._read,
@@ -202,7 +315,7 @@ class MicroManagerCamera:
             self._reader.start()
 
         except Exception:
-            self._end_and_restore()
+            self._end()
             raise
 
         return settings
@@ -213,24 +326,37 @@ class MicroManagerCamera:
                 _wait_quiet(lambda: self._saved)
 
         finally:
-            self._end_and_restore()
+            self._end()
 
         return self._saved
 
+    def _set_up(self, *, trigger: str, roi) -> None:
+        """Set the trigger mode, the ROI (whole sensor for `None`), exposure."""
+        core = self._core
+        core.setProperty(self._device, TRIGGER_MODE, trigger)
+
+        if roi is None:
+            core.clearROI()
+        else:
+            core.setROI(*roi)
+
+        if self.exposure_ms is not None:
+            core.setExposure(float(self.exposure_ms))
+
     def _read(self, path: Path) -> None:
         """
-        Take every frame out of the Micro-Manager buffer and append it to
-        `path`, until the sequence stops and the buffer is empty.
+        Take every frame out of the buffer and append it to `path`, until the
+        sequence stops and the buffer is empty.
         """
         import tifffile
 
-        core, _ = _connect()  # each thread its own connection
+        core = self._core
 
         try:
             with tifffile.TiffWriter(path, bigtiff=True) as tiff:
                 while True:
-                    if core.get_remaining_image_count() > 0:
-                        frame = _frame(core.pop_next_tagged_image())
+                    if core.getRemainingImageCount() > 0:
+                        frame = core.popNextImage()
                         tiff.write(frame, contiguous=False)
                         self._latest = frame
                         self._saved += 1
@@ -245,14 +371,14 @@ class MicroManagerCamera:
             logger.exception("The camera frames stopped being saved")
             self._failure = error
 
-    def _end_and_restore(self) -> None:
+    def _end(self) -> None:
         """
         End the sequence and save the frames left in the buffer, then put
-        back the properties, the ROI and Live view. Every step is tried; the
-        first failure is raised at the end, a failure of the frame reader
-        among them.
+        the camera back to free run on the whole sensor. Every step is
+        tried; the first failure is raised at the end, a failure of the
+        frame reader among them.
         """
-        core, studio = _connect()
+        core = self._core
         failures: list[Exception] = []
 
         def attempt(step) -> None:
@@ -261,7 +387,7 @@ class MicroManagerCamera:
             except Exception as error:
                 failures.append(error)
 
-        attempt(lambda: _stop_stream(core))
+        attempt(lambda: _stop_sequence(core))
 
         if self._reader is not None:
             self._ending.set()
@@ -271,19 +397,10 @@ class MicroManagerCamera:
             if self._failure is not None:
                 failures.append(self._failure)
 
-            if core.is_buffer_overflowed():
+            if core.isBufferOverflowed():
                 failures.append(CameraError("Frames were lost (buffer full)"))
 
-        if self._before:
-            attempt(lambda: _apply(core, self._device, self._before))
-
-        if self._roi is not None:
-            attempt(lambda: _keep_roi(core, self._roi))
-
-        if self._live:
-            attempt(lambda: _set_live(studio, True))
-
-        self._before, self._roi = [], None
+        attempt(lambda: self._set_up(trigger="Off", roi=None))
 
         if failures:
             raise CameraError(
@@ -337,115 +454,51 @@ class SimulatedCamera:
         return self._stopped_at
 
 
-# --------------------------------------------------------------------------- #
-# Micro-Manager, through Pycro-Manager (which turns its Java method names
-# into Python ones, getCameraDevice into get_camera_device)
-# --------------------------------------------------------------------------- #
-
-
-def _connect():
+def _check_trigger(core, device: str) -> None:
     """
-    Micro-Manager (its core, and its app for Live view), for the calling
-    thread: a connection is only used on the thread that made it.
+    Refuse a camera not set to follow the frame clock (`TRIGGER`), or that
+    cannot switch its trigger, saying what to change.
     """
-    from pycromanager import Core, Studio
+    names = set(core.getDevicePropertyNames(device))
+    missing = [name for name, _ in TRIGGER if name not in names]
 
-    return Core(), Studio()
-
-
-def _frame(tagged) -> np.ndarray:
-    """A frame of the buffer, as rows x columns of unsigned integers."""
-    pixels = np.asarray(tagged.pix)
-
-    # Java has no unsigned types, so 8 and 16-bit pixels can arrive signed
-    if pixels.dtype.kind == "i":
-        pixels = pixels.view(f"u{pixels.dtype.itemsize}")
-
-    return pixels.reshape(int(tagged.tags["Height"]), int(tagged.tags["Width"]))
-
-
-def _check_properties(core, device: str) -> None:
-    """
-    Refuse a camera without one of the `TRIGGER` properties, naming the ones
-    it has.
-    """
-    missing = [name for name, _ in TRIGGER if not core.has_property(device, name)]
+    if TRIGGER_MODE not in names:
+        missing.append(TRIGGER_MODE)
 
     if missing:
-        names = core.get_device_property_names(device)
-        found = [names.get(i) for i in range(names.size())]
         raise CameraError(
             f"Camera '{device}' has no property {', '.join(missing)} "
-            f"(it has {', '.join(found)})"
+            f"(it has {', '.join(sorted(names))})"
+        )
+
+    wrong = [
+        f"{name} is {core.getProperty(device, name)}, not {value}"
+        for name, value in TRIGGER
+        if core.getProperty(device, name) != value
+    ]
+
+    if wrong:
+        raise CameraError(
+            f"Camera '{device}' is not set for the frame clock: "
+            f"{'; '.join(wrong)} (set it in Micro-Manager or Vimba X)"
         )
 
 
-def _apply(core, device: str, settings) -> None:
-    for name, value in settings:
-        core.set_property(device, name, value)
-
-    core.update_system_state_cache()
-
-
-def _roi(core) -> tuple[int, int, int, int]:
-    """The ROI drawn in Micro-Manager, as `(x, y, width, height)`."""
-    rect = core.get_roi()
-
-    try:
-        return tuple(int(getattr(rect, side)) for side in ("x", "y", "width", "height"))
-    except (AttributeError, TypeError):
-        sides = (rect.get_x, rect.get_y, rect.get_width, rect.get_height)
-        return tuple(int(side()) for side in sides)
-
-
-def _keep_roi(core, roi: tuple[int, int, int, int]) -> None:
-    if _roi(core) != roi:
-        core.set_roi(*roi)
-
-
-def _live_on(studio) -> bool:
-    live = studio.live()
-
-    try:
-        return bool(live.get_is_live_mode_on())
-    except AttributeError:
-        return bool(live.is_live_mode_on())
-
-
-def _set_live(studio, on: bool) -> None:
-    live = studio.live()
-
-    # setLiveModeOn in newer Micro-Manager 2.0 builds, setLiveMode in older
-    try:
-        live.set_live_mode_on(on)
-    except AttributeError:
-        live.set_live_mode(on)
-
-
-def _wait_until(condition, wait_s: float, what: str) -> None:
+def _wait_until(condition, what: str) -> None:
     waited = 0.0
 
     while not condition():
-        if waited > wait_s:
-            raise CameraError(f"The camera {what} in {wait_s:g} s")
+        if waited > SEQUENCE_WAIT_S:
+            raise CameraError(f"The camera {what} in {SEQUENCE_WAIT_S:g} s")
 
         time.sleep(0.05)
         waited += 0.05
 
 
-def _wait_stream_stopped(core) -> None:
-    """Wait for Live view to stop streaming (the trigger changes only then)."""
-    _wait_until(
-        lambda: not core.is_sequence_running(),
-        STREAM_STOP_S,
-        "did not stop streaming (Live view on?)",
-    )
-
-
-def _stop_stream(core) -> None:
-    if core.is_sequence_running():
-        core.stop_sequence_acquisition()
-        _wait_stream_stopped(core)
+def _stop_sequence(core) -> None:
+    if core.isSequenceRunning():
+        core.stopSequenceAcquisition()
+        _wait_until(lambda: not core.isSequenceRunning(), "did not stop")
 
 
 def _wait_quiet(count) -> None:

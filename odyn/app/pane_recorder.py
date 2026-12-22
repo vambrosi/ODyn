@@ -354,7 +354,7 @@ class RecorderPane(QWidget):
         self.with_camera.setToolTip(
             f"Pupil camera triggered by the frame clock ({camera.label})"
             if camera is not None
-            else "No camera (needs Micro-Manager and pycromanager)"
+            else "No camera (camera_config in settings.json, and pymmcore-plus)"
         )
         self.status = QLabel("idle")
         controls.addWidget(self.start_button)
