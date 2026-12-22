@@ -699,6 +699,10 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
     wait_until(lambda: recorder.recording.total > 100)
     wait_until(lambda: ", camera " in recorder.status.text())
 
+    # The last frame shows, as its video will have it
+    wait_until(lambda: recorder.preview_line.text().startswith("brightest"))
+    assert not recorder.preview.pixmap().isNull()
+
     with h5py.File(recorder.recording.path) as h5:
         assert list(h5.attrs["camera_roi"]) == [0, 0, 400, 300]
         assert h5.attrs["camera_trigger"] == "FrameStart/Line1/RisingEdge"
@@ -726,7 +730,6 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
 
 
 def test_the_camera_videos_go_to_the_share_in_the_background(window, tmp_path):
-    pytest.importorskip("ndtiff")
     pytest.importorskip("imageio_ffmpeg")
     from test_camera_video import recorded
 

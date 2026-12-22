@@ -18,10 +18,15 @@ on a thread of its own, and starts the file only once the camera waits for
 its triggers; a camera that cannot start asks whether to record without it.
 Stop ends the camera first, and the file once the camera is done, so the
 strobes of its last frames are in the file. The camera settings go into the
-file, and its raw frames beside it (`recordings.camera_folder`). Once the
-file is closed, the frames become videos, which go to the share, and then
-the raw frames are deleted (`recordings.finish_camera`, in the background);
-what is left when the app closes, Submit finishes.
+file, and its raw frames beside it (`recordings.camera_folder`).
+
+The last frame shows beside the file details as its video will have it. No
+contrast is stretched for show, so a frame too dark to see here is too dark
+in the video too.
+
+Once the file is closed, the frames become videos, which go to the share,
+and then the raw frames are deleted (`recordings.finish_camera`, in the
+background); what is left when the app closes, Submit finishes.
 
 "Test" runs the source and shows the traces without writing anything: it is
 what the rig runs to check the wiring. It leaves the camera alone.
@@ -43,7 +48,8 @@ from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -59,6 +65,7 @@ from PySide6.QtWidgets import (
 from ..utils import logger
 from .context import Context
 from ..drafts.draft import Draft
+from ..camera_video import to_8bit
 from .camera import Camera, CameraSettings
 from .recorder import (
     RATE,
@@ -86,6 +93,9 @@ WINDOW_S = 10.0
 POINTS_PER_TRACE = 1500
 
 TEST_MOUSE = "test"
+
+# The camera frame shown while recording (width, height)
+PREVIEW_PX = (240, 180)
 
 # The file label, wide enough for a session path on one line
 TARGET_WIDTH_PX = 640
@@ -311,7 +321,24 @@ class RecorderPane(QWidget):
         where_form.addRow("Session", self.session_label)
         where_form.addRow("Folder", self.part)
         where_form.addRow("File", self.target)
-        layout.addWidget(where)
+        top = QHBoxLayout()
+        top.addWidget(where, stretch=1)
+        layout.addLayout(top)
+
+        # The last camera frame, while the camera records
+        self.preview = QLabel("no camera image")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setFixedSize(*PREVIEW_PX)
+        self.preview.setStyleSheet("background: black; color: gray")
+        self.preview_line = QLabel("")
+        self._camera_bits = 8
+
+        if camera is not None:
+            seen = QGroupBox("Camera")
+            seen_layout = QVBoxLayout(seen)
+            seen_layout.addWidget(self.preview)
+            seen_layout.addWidget(self.preview_line)
+            top.addWidget(seen)
 
         controls = QHBoxLayout()
         self.start_button = QPushButton("Start recording")
@@ -406,6 +433,8 @@ class RecorderPane(QWidget):
         layout.addWidget(self.canvas, stretch=1)
 
     def _redraw(self) -> None:
+        self._show_frame()
+
         if self.canvas is None or not self.buffer.chunks:
             return
 
@@ -423,6 +452,30 @@ class RecorderPane(QWidget):
                 axis.set_ylim(lo - pad, hi + pad)
 
         self.canvas.draw_idle()
+
+    def _show_frame(self) -> None:
+        """The last camera frame, as its video will have it, and how bright."""
+        if self.camera_runner is None or not self._camera_on:
+            return
+
+        frame = self.camera_runner.camera.latest_frame
+
+        if frame is None:
+            return
+
+        image = np.ascontiguousarray(to_8bit(frame, self._camera_bits))
+        height, width = image.shape[:2]
+        shown = QImage(
+            image.data, width, height, width, QImage.Format.Format_Grayscale8
+        ).copy()  # the array goes, the image stays
+        self.preview.setPixmap(
+            QPixmap.fromImage(shown).scaled(
+                self.preview.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        self.preview_line.setText(f"brightest {int(image.max())} of 255")
 
     # ----------------------------------------------------------------- #
     # Naming
@@ -566,6 +619,9 @@ class RecorderPane(QWidget):
 
         self._set_buttons(running=False)
         self.status.setText("idle")
+
+        if settings is not None:
+            self._camera_bits = settings.bit_depth
 
         if settings is None:
             if self.context.confirm(

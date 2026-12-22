@@ -458,7 +458,6 @@ def with_camera(tmp_path, videos=True, **options):
     A loop recorded with the camera on the frame clock, and its videos on
     the share as the recorder puts them there (unless not `videos`).
     """
-    pytest.importorskip("ndtiff")
     pytest.importorskip("imageio_ffmpeg")
     from test_camera_video import write_raw
 

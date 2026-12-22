@@ -1,13 +1,20 @@
 """
 `odyn.app.camera`: arming the camera of Micro-Manager for a triggered
-recording and putting it back as it was, against a stand-in for
-Pycro-Manager (the calls it makes, in order); and the simulated camera.
+recording, saving each frame it takes, and putting it back as it was,
+against a stand-in for Pycro-Manager (the calls it makes, in order); and the
+simulated camera.
 """
 
 import sys
+import threading
+import time
 import types
 
+from collections import deque
+
+import numpy as np
 import pytest
+import tifffile
 
 from odyn.app import camera as camera_module
 from odyn.app.camera import (
@@ -16,12 +23,13 @@ from odyn.app.camera import (
     CameraSettings,
     MicroManagerCamera,
     SimulatedCamera,
+    raw_file,
 )
 
-ROI = (120, 80, 400, 300)
+ROI = (120, 80, 6, 4)
 BEFORE = {
     "TriggerSelector": "FrameStart",
-    "TriggerSource": "Freerun",
+    "TriggerSource": "Line1",
     "TriggerActivation": "RisingEdge",
     "ExposureMode": "Timed",
     "TriggerMode": "Off",
@@ -46,8 +54,19 @@ class Names:
         return self.names[i]
 
 
+class Tagged:
+    """A frame of the buffer: its pixels in a row, signed as Java has them."""
+
+    def __init__(self, image):
+        self.pix = image.ravel().view(np.int8)
+        self.tags = {"Height": image.shape[0], "Width": image.shape[1]}
+
+
 class Rig:
-    """The camera and Micro-Manager: properties, ROI, Live view, a log."""
+    """
+    The camera and Micro-Manager: properties, ROI, Live view, the frames
+    in the buffer, and a log of what was asked.
+    """
 
     def __init__(self, properties=None, roi_moves=False, starts=True):
         self.properties = dict(BEFORE if properties is None else properties)
@@ -55,9 +74,19 @@ class Rig:
         self.live = True
         self.streaming = True  # Live view streams
         self.roi_moves = roi_moves  # turning the trigger on resets the ROI
-        self.starts = starts  # the acquisition reaches the camera hook
+        self.starts = starts  # a sequence asked for runs
+        self.buffer = deque()
+        self.lock = threading.Lock()
         self.log = []
-        self.acquisitions = []
+
+    def trigger(self, count):
+        """`count` frames come, frame `i` all `i`."""
+        for _ in range(count):
+            with self.lock:
+                taken = sum(1 for entry in self.log if entry == ("frame",))
+                self.log.append(("frame",))
+                image = np.full(ROI[:1:-1], taken % 256, np.uint8)
+                self.buffer.append(Tagged(image))
 
 
 class Core:
@@ -100,13 +129,32 @@ class Core:
         return 10.5
 
     def get_image_bit_depth(self):
-        return 12
+        return 8
 
     def is_sequence_running(self):
         return self.rig.streaming
 
+    def initialize_circular_buffer(self):
+        self.rig.buffer.clear()
+
+    def start_continuous_sequence_acquisition(self, interval_ms):
+        self.rig.log.append(("sequence", interval_ms))
+        self.rig.streaming = self.rig.starts
+
     def stop_sequence_acquisition(self):
+        self.rig.log.append(("stop",))
         self.rig.streaming = False
+
+    def get_remaining_image_count(self):
+        with self.rig.lock:
+            return len(self.rig.buffer)
+
+    def pop_next_tagged_image(self):
+        with self.rig.lock:
+            return self.rig.buffer.popleft()
+
+    def is_buffer_overflowed(self):
+        return False
 
 
 class Live:
@@ -121,54 +169,12 @@ class Live:
         self.rig.live = self.rig.streaming = on
 
 
-class Viewer:
-    def __init__(self, rig):
-        self.rig = rig
-
-    def close(self):
-        self.rig.log.append(("viewer closed",))
-
-
 class Studio:
     def __init__(self, rig):
         self.rig = rig
 
     def live(self):
         return Live(self.rig)
-
-
-class Acquisition:
-    def __init__(self, rig, **settings):
-        self.rig = rig
-        self.settings = settings
-        self.events = None
-        self.ended = False
-        rig.acquisitions.append(self)
-
-    def acquire(self, events):
-        self.events = events
-        self.rig.streaming = True
-
-        if self.rig.starts:
-            self.settings["post_camera_hook_fn"]({"axes": {"time": 0}})
-
-    def mark_finished(self):
-        pass
-
-    def frame(self, count=1):
-        for _ in range(count):
-            self.settings["image_saved_fn"]({"time": 0}, None)
-
-    def abort(self):
-        self.rig.log.append(("abort",))
-        self.rig.streaming = False
-
-    def get_viewer(self):
-        if self.settings["show_display"]:
-            return Viewer(self.rig)
-
-    def await_completion(self):
-        self.ended = True
 
 
 @pytest.fixture
@@ -178,8 +184,6 @@ def rig(monkeypatch):
     module = types.ModuleType("pycromanager")
     module.Core = lambda: Core(rig)
     module.Studio = lambda: Studio(rig)
-    module.Acquisition = lambda **settings: Acquisition(rig, **settings)
-    module.multi_d_acquisition_events = lambda **events: events
     monkeypatch.setitem(sys.modules, "pycromanager", module)
     monkeypatch.setattr(camera_module, "STOP_QUIET_S", 0.05)
     monkeypatch.setattr(camera_module, "ARM_WAIT_S", 0.1)
@@ -188,49 +192,58 @@ def rig(monkeypatch):
     return rig
 
 
-def test_a_recording_triggers_the_camera_and_puts_it_back(rig, tmp_path):
-    camera = MicroManagerCamera(show=False)
-    settings = camera.arm(tmp_path / "e1", "m442_e1_camera")
+def settled(camera, count):
+    """Wait for the camera to have saved `count` frames."""
+    deadline = time.monotonic() + 5
 
-    # Live view off first, then the trigger in order; the ROI and exposure
-    # as set in Micro-Manager, kept
+    while camera.frames_saved < count:
+        assert time.monotonic() < deadline, camera.frames_saved
+        time.sleep(0.01)
+
+
+def test_a_recording_saves_every_frame_and_puts_the_camera_back(rig, tmp_path):
+    camera = MicroManagerCamera()
+    settings = camera.arm(tmp_path / "raw", "m442_e1")
+
+    # Live view off first, then the trigger in order, then a sequence that
+    # runs until stopped; the ROI and exposure as set in Micro-Manager, kept
     assert rig.log[0] == ("live", False)
-    assert rig.log[1:] == [("set", name, value) for name, value in TRIGGER]
-    assert settings == CameraSettings("Mako", ROI, 10.5, 12)
+    assert rig.log[1:-1] == [("set", name, value) for name, value in TRIGGER]
+    assert rig.log[-1] == ("sequence", 0)
+    assert settings == CameraSettings("Mako", ROI, 10.5, 8)
     assert settings.attributes()["camera_trigger"] == "FrameStart/Line1/RisingEdge"
 
-    # One open-ended acquisition into the folder asked, frames counted
-    [acquisition] = rig.acquisitions
-    assert acquisition.settings["directory"] == str(tmp_path / "e1")
-    assert acquisition.settings["name"] == "m442_e1_camera"
-    assert acquisition.events["num_time_points"] == camera_module.MAX_FRAMES
-    acquisition.frame(3)
-    assert camera.frames_saved == 3
+    # Frames as they come, however long apart, the latest one at hand
+    rig.trigger(3)
+    settled(camera, 3)
+    time.sleep(0.2)  # a gap between acquisitions
+    rig.trigger(2)
+    settled(camera, 5)
+    assert camera.latest_frame.shape == (4, 6) and camera.latest_frame[0, 0] == 4
 
-    # Stop ends it, then the properties go back as they were, and Live view
-    del rig.log[:]
-    assert camera.stop() == 3
-    assert acquisition.ended
-    assert rig.log == [
-        ("abort",),
+    # Stop ends the sequence, saves what is left in the buffer, then puts
+    # the properties back as they were, and Live view
+    rig.trigger(2)  # still in the buffer
+    del rig.log[: rig.log.index(("frame",))]
+    assert camera.stop() == 7
+    assert [entry for entry in rig.log if entry != ("frame",)] == [
+        ("stop",),
         *[("set", name, BEFORE[name]) for name, _ in TRIGGER],
         ("live", True),
     ]
     assert rig.properties == BEFORE
 
+    # One page per frame, in order, unsigned
+    with tifffile.TiffFile(raw_file(tmp_path / "raw", "m442_e1")) as tiff:
+        saved = np.array([page.asarray() for page in tiff.pages])
 
-def test_the_viewer_closes_with_the_recording(rig, tmp_path):
-    camera = MicroManagerCamera(show=True)
-    camera.arm(tmp_path, "run")
-    assert rig.acquisitions[0].settings["show_display"]
-    del rig.log[:]
-    camera.stop()
-    assert rig.log[:2] == [("abort",), ("viewer closed",)]
+    assert saved.shape == (7, 4, 6) and saved.dtype == np.uint8
+    assert list(saved[:, 0, 0]) == list(range(7))
 
 
 def test_live_view_stays_off_when_it_was_off(rig, tmp_path):
     rig.live = rig.streaming = False
-    camera = MicroManagerCamera(show=False)
+    camera = MicroManagerCamera()
     camera.arm(tmp_path, "run")
     camera.stop()
     assert ("live", True) not in rig.log
@@ -240,7 +253,7 @@ def test_a_camera_without_the_trigger_properties_is_left_alone(rig, tmp_path):
     del rig.properties["TriggerSource"]
 
     with pytest.raises(CameraError, match="no property TriggerSource"):
-        MicroManagerCamera(show=False).arm(tmp_path, "run")
+        MicroManagerCamera().arm(tmp_path, "run")
 
     assert rig.log == [] and rig.live
 
@@ -249,26 +262,28 @@ def test_a_camera_that_loses_its_roi_or_never_starts_is_put_back(rig, tmp_path):
     rig.roi_moves = True
 
     with pytest.raises(CameraError, match="would not keep the ROI"):
-        MicroManagerCamera(show=False).arm(tmp_path, "run")
+        MicroManagerCamera().arm(tmp_path, "run")
 
-    assert rig.properties == BEFORE and rig.live and not rig.acquisitions
+    assert rig.properties == BEFORE and rig.live
+    assert not any(entry[0] == "sequence" for entry in rig.log)
 
     rig.roi_moves, rig.roi, rig.starts = False, ROI, False
 
     with pytest.raises(CameraError, match="did not start"):
-        MicroManagerCamera(show=False).arm(tmp_path, "run")
+        MicroManagerCamera().arm(tmp_path, "run")
 
-    assert rig.acquisitions[0].ended
     assert rig.properties == BEFORE and rig.live
 
 
 def test_the_simulated_camera_counts_frames_from_arm_to_stop(tmp_path):
     camera = SimulatedCamera(rate=1000.0)
+    assert camera.latest_frame is None
     assert camera.arm(tmp_path / "raw", "run").device == "simulated"
     assert (tmp_path / "raw").is_dir()
 
     while camera.frames_saved < 5:
         pass
 
+    assert camera.latest_frame.dtype == np.uint8
     frames = camera.stop()
     assert frames >= 5 and camera.frames_saved == frames

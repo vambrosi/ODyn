@@ -26,7 +26,7 @@ dependencies = [
 # the entry app (`python -m odyn.app`)
 gui = ["PySide6"]
 # the olfactometer PC: the DAQ board, and the pupil camera of Micro-Manager
-rig = ["nidaqmx", "pycromanager", "ndtiff", "imageio-ffmpeg"]
+rig = ["nidaqmx", "pycromanager", "imageio-ffmpeg"]
 test = ["pytest", "scikit-image"]
 
 [tool.setuptools]

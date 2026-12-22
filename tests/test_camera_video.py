@@ -1,5 +1,5 @@
 """
-`odyn.camera_video`: the camera frames of a recording, saved as NDTiff,
+`odyn.camera_video`: the camera frames of a recording, saved as TIFF pages,
 split into one video per burst of the frame clock by the strobes of the
 sync file, and refused when the two cannot be matched. And how a recording
 with the camera goes to the share (`recordings.finish_camera`, through
@@ -17,32 +17,30 @@ import pytest
 
 from generate_sync import generate_sync
 
+from odyn.app.camera import raw_file
 from odyn.camera_video import CameraVideoError, convert, table_name, video_name
 from odyn.drafts.draft import Draft
 from odyn.drafts.recordings import camera_pending, pending, sync_pending
 
-pytest.importorskip("ndtiff")
 pytest.importorskip("imageio_ffmpeg")
 
 HEIGHT, WIDTH = 31, 41  # odd, so the videos lose a row and a column
 
 
-def write_raw(folder, count, bits=12):
+def write_raw(folder, count, bits=12, name="run"):
     """
-    `count` frames saved as Pycro-Manager saves them (an NDTiff dataset in
-    `folder/run_1`), frame `i` all `i % 200` once reduced to 8 bits. Always
-    16-bit images, the only kind the Python writer of NDTiff takes.
+    `count` frames saved as the camera saves them (`app.camera.raw_file`, a
+    TIFF page each), frame `i` all `i % 200` once reduced to 8 bits.
     """
-    from ndtiff import NDTiffDataset
+    import tifffile
 
-    dataset = NDTiffDataset(str(folder), name="run", writable=True)
-    dataset.initialize({"Prefix": "run"})
+    folder.mkdir(parents=True, exist_ok=True)
+    dtype = np.uint8 if bits == 8 else np.uint16
 
-    for i in range(count):
-        image = np.full((HEIGHT, WIDTH), (i % 200) << (bits - 8), np.uint16)
-        dataset.put_image({"time": i}, image, {"ElapsedTime-ms": i})
-
-    dataset.finish()
+    with tifffile.TiffWriter(raw_file(folder, name), bigtiff=True) as tiff:
+        for i in range(count):
+            image = np.full((HEIGHT, WIDTH), (i % 200) << (bits - 8), dtype)
+            tiff.write(image, contiguous=False)
 
 
 def recording(tmp_path, frames_saved=None, bits=12, **options):
@@ -203,7 +201,7 @@ def test_submit_puts_the_camera_videos_on_the_share_then_deletes_the_raw(
 def test_camera_frames_that_cannot_be_placed_are_kept_and_reported(tmp_path):
     draft, record = recorded(tmp_path, acquisitions=2)
     raw = Path(record["camera"]["raw"])
-    write_raw(raw, 3)  # a second dataset beside the first: which one is it?
+    write_raw(raw, 3, name="other")  # a second file: which one is it?
 
     main = tmp_path / "share"
     failed = sync_pending(main, draft)

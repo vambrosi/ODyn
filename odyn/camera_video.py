@@ -5,7 +5,8 @@ run), so frame `k` of a video is frame `k` of its burst, and a table (JSON)
 of what went where.
 
 The camera is triggered by the frame clock and saves its frames in the order
-it takes them (`app.camera`), and the sync file has one strobe for each
+it takes them (`app.camera`, a TIFF page each), and the sync file has one
+strobe for each
 (`cameraFrameSync`). So the frames saved are the strobes, in order, and the
 strobes of a burst (`sync.decode`) say which frames are its own. When the
 frames saved and the strobes differ in number, no frame can be placed, and
@@ -18,19 +19,20 @@ The files, for the sync file `m442_e1_2026-12-18_14-02-11.h5`:
     m442_e1_2026-12-18_14-02-11_camera.json
 
 The videos are H.264 (`yuv420p`, `CRF`, `PRESET`) and 8 bit. Images of more
-bits lose their lowest ones, a fixed shift, so brightness compares across
-frames and videos. An odd width or height loses its last column or row,
-since H.264 needs even ones. Each video plays at the frame rate of its burst.
+bits lose their lowest ones (`to_8bit`), a fixed shift, so brightness
+compares across frames and videos. An odd width or height loses its last
+column or row, since H.264 needs even ones. Each video plays at the frame
+rate of its burst.
 
 ```python
-table = convert(sync_path, camera_folder(sync_path), sync_path.parent / "camera")
+raw = camera_folder(sync_path)
+table = convert(sync_path, raw, sync_path.parent / "camera")
 ```
 """
 
 from __future__ import annotations
 
 import contextlib
-import io
 
 from datetime import datetime
 from pathlib import Path
@@ -51,11 +53,17 @@ PRESET = "veryfast"
 # and its type has more than 8: the Mako has 12
 DEFAULT_BIT_DEPTH = 12
 
-INDEX_FILE = "NDTiff.index"  # what marks the folder of an NDTiff dataset
-
 
 class CameraVideoError(RuntimeError):
     """The camera frames cannot be placed in the bursts of the sync file."""
+
+
+def to_8bit(image: np.ndarray, bits: int) -> np.ndarray:
+    """An image of `bits` bits as the videos have it (8 bits, lowest lost)."""
+    if image.dtype == np.uint8:
+        return image
+
+    return (image >> max(bits - 8, 0)).clip(0, 255).astype(np.uint8)
 
 
 def video_name(stem: str, sync_block: int) -> str:
@@ -174,7 +182,6 @@ def _write_video(path: Path, frames, indices, fps: float, bits: int) -> int:
 
     height, width = frames[indices[0]].shape[:2]
     height, width = height - height % 2, width - width % 2
-    shift = max(bits - 8, 0)
 
     # Written under a hidden name and renamed once whole, so a video cut
     # short (the app closed, say) never looks finished
@@ -193,11 +200,7 @@ def _write_video(path: Path, frames, indices, fps: float, bits: int) -> int:
         writer.send(None)
 
         for index in indices:
-            image = np.asarray(frames[index])[:height, :width]
-
-            if image.dtype != np.uint8:
-                image = (image >> shift).clip(0, 255).astype(np.uint8)
-
+            image = to_8bit(np.asarray(frames[index]), bits)[:height, :width]
             writer.send(np.ascontiguousarray(image).tobytes())
 
         writer.close()
@@ -206,38 +209,29 @@ def _write_video(path: Path, frames, indices, fps: float, bits: int) -> int:
     return int(count)
 
 
-class _NDTiffFrames:
-    """The frames of an NDTiff dataset, in the order they were saved."""
+class _TiffFrames:
+    """The frames of a raw file, a page each, in the order they were taken."""
 
-    def __init__(self, folder: Path):
-        from ndtiff import Dataset
+    def __init__(self, path: Path):
+        import tifffile
 
-        # The reader prints its progress
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.dataset = Dataset(str(folder))
-
-        coordinates = self.dataset.get_image_coordinates_list()
-        self.times = sorted(int(c.get("time", 0)) for c in coordinates)
+        self.tiff = tifffile.TiffFile(path)
+        self.pages = self.tiff.pages
 
     def __len__(self) -> int:
-        return len(self.times)
+        return len(self.pages)
 
     def __getitem__(self, index: int) -> np.ndarray:
-        return np.asarray(self.dataset.read_image(time=self.times[index]))
+        return self.pages[index].asarray()
 
     def close(self) -> None:
-        self.dataset.close()
+        self.tiff.close()
 
 
 @contextlib.contextmanager
 def _frames(raw: Path):
-    """
-    The frames in `raw`: the NDTiff dataset in it (Pycro-Manager puts it in
-    a folder of its own, `<name>_1`), or none when there is none.
-    """
-    raw = Path(raw)
-    found = [raw] if (raw / INDEX_FILE).is_file() else []
-    found += sorted(p.parent for p in raw.glob(f"*/{INDEX_FILE}"))
+    """The frames of the raw file in `raw` (`app.camera.raw_file`), or none."""
+    found = sorted(p for p in Path(raw).glob("*.tif") if not p.name.startswith("."))
 
     if len(found) > 1:
         raise CameraVideoError(f"More than one camera recording in '{raw}'")
@@ -246,7 +240,7 @@ def _frames(raw: Path):
         yield []
         return
 
-    frames = _NDTiffFrames(found[0])
+    frames = _TiffFrames(found[0])
 
     try:
         yield frames
