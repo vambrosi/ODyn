@@ -689,6 +689,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
 
+        self.recorder.close_camera()
         self.qc.close_down()
         logger.removeHandler(self.log_handler)
         self.worker.stop()

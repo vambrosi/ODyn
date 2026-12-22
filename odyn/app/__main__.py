@@ -27,7 +27,7 @@ def _rig_camera():
     if importlib.util.find_spec("pymmcore_plus") is None:
         return None
 
-    from .camera import CONFIG_KEY, EXPOSURE_KEY, FOLDER_KEY
+    from .camera import CONFIG_KEY, EXPOSURE_KEY, FOLDER_KEY, SETTINGS_FILE
     from .camera import MicroManagerCamera, camera_settings
 
     settings = camera_settings()
@@ -39,6 +39,7 @@ def _rig_camera():
     camera = MicroManagerCamera(
         Path(settings[CONFIG_KEY]).expanduser(),
         None if folder is None else Path(folder).expanduser(),
+        SETTINGS_FILE,
     )
     camera.exposure_ms = settings.get(EXPOSURE_KEY)
 

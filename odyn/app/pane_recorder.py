@@ -13,16 +13,15 @@ The draft notes every recording (`Draft.add_recording`) and from then on the
 session's mouse and date are fixed, since the file is named for them.
 Recording an experiment again asks first, and replaces the earlier file.
 
-With "Record camera" checked, Start first arms the pupil camera (`camera`)
-on a thread of its own, and starts the file only once the camera waits for
-its triggers; a camera that cannot start asks whether to record without it.
-Stop ends the camera first, and the file once the camera is done, so the
-strobes of its last frames are in the file. The camera settings go into the
-file, and its raw frames beside it (`recordings.camera_folder`).
-
-The last frame shows beside the file details as its video will have it. No
-contrast is stretched for show, so a frame too dark to see here is too dark
-in the video too.
+"Open camera" opens the camera window (`camera_window`), Live for setting
+the pupil camera up. With the window open, Start first arms the camera
+(`camera`) on a thread of its own, and starts the file only once the camera
+waits for its triggers; a camera that cannot start asks whether to record
+without it. The window then shows the frames being recorded. Stop ends the
+camera first, and the file once the camera is done, so the strobes of its
+last frames are in the file. The camera settings go into the file, and its
+raw frames beside it (`recordings.camera_folder`). The camera can also stop
+on its own during a recording, from the window, and the file goes on.
 
 Once the file is closed, the frames become videos, which go to the share,
 and then the raw frames are deleted (`recordings.finish_camera`, in the
@@ -48,10 +47,8 @@ from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -65,8 +62,8 @@ from PySide6.QtWidgets import (
 from ..utils import logger
 from .context import Context
 from ..drafts.draft import Draft
-from ..camera_video import to_8bit
 from .camera import Camera, CameraSettings
+from .camera_window import CameraWindow
 from .recorder import (
     RATE,
     RESP_HP_DEFAULT,
@@ -93,9 +90,6 @@ WINDOW_S = 10.0
 POINTS_PER_TRACE = 1500
 
 TEST_MOUSE = "test"
-
-# The camera frame shown while recording (width, height)
-PREVIEW_PX = (240, 180)
 
 # The file label, wide enough for a session path on one line
 TARGET_WIDTH_PX = 640
@@ -302,6 +296,7 @@ class RecorderPane(QWidget):
         self._arming: None | Plan = None  # waiting for the camera to start
         self._camera_on = False  # the camera records with the file
         self._camera_stopping = False
+        self._camera_only = False  # stopping the camera, not the file
         self._final_read = True  # what `stop` was asked, while the camera stops
 
         if camera is not None:
@@ -321,24 +316,7 @@ class RecorderPane(QWidget):
         where_form.addRow("Session", self.session_label)
         where_form.addRow("Folder", self.part)
         where_form.addRow("File", self.target)
-        top = QHBoxLayout()
-        top.addWidget(where, stretch=1)
-        layout.addLayout(top)
-
-        # The last camera frame, while the camera records
-        self.preview = QLabel("no camera image")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setFixedSize(*PREVIEW_PX)
-        self.preview.setStyleSheet("background: black; color: gray")
-        self.preview_line = QLabel("")
-        self._camera_bits = 8
-
-        if camera is not None:
-            seen = QGroupBox("Camera")
-            seen_layout = QVBoxLayout(seen)
-            seen_layout.addWidget(self.preview)
-            seen_layout.addWidget(self.preview_line)
-            top.addWidget(seen)
+        layout.addWidget(where)
 
         controls = QHBoxLayout()
         self.start_button = QPushButton("Start recording")
@@ -348,11 +326,12 @@ class RecorderPane(QWidget):
         self.stop_button = QPushButton("Stop")
         self.stop_button.clicked.connect(self.stop)
         self.stop_button.setEnabled(False)
-        self.with_camera = QCheckBox("Record camera")
-        self.with_camera.setChecked(camera is not None)
-        self.with_camera.setEnabled(camera is not None)
-        self.with_camera.setToolTip(
-            f"Pupil camera triggered by the frame clock ({camera.label})"
+        self.camera_window: None | CameraWindow = None
+        self.open_camera = QPushButton("Open camera")
+        self.open_camera.clicked.connect(self.show_camera)
+        self.open_camera.setEnabled(camera is not None)
+        self.open_camera.setToolTip(
+            f"Set the pupil camera up, and record it ({camera.label})"
             if camera is not None
             else "No camera (camera_config in settings.json, and pymmcore-plus)"
         )
@@ -360,7 +339,7 @@ class RecorderPane(QWidget):
         controls.addWidget(self.start_button)
         controls.addWidget(self.test_button)
         controls.addWidget(self.stop_button)
-        controls.addWidget(self.with_camera)
+        controls.addWidget(self.open_camera)
         controls.addWidget(self.status, stretch=1)
 
         controls.addWidget(QLabel("Resp HP (Hz)"))
@@ -433,8 +412,6 @@ class RecorderPane(QWidget):
         layout.addWidget(self.canvas, stretch=1)
 
     def _redraw(self) -> None:
-        self._show_frame()
-
         if self.canvas is None or not self.buffer.chunks:
             return
 
@@ -452,30 +429,6 @@ class RecorderPane(QWidget):
                 axis.set_ylim(lo - pad, hi + pad)
 
         self.canvas.draw_idle()
-
-    def _show_frame(self) -> None:
-        """The last camera frame, as its video will have it, and how bright."""
-        if self.camera_runner is None or not self._camera_on:
-            return
-
-        frame = self.camera_runner.camera.latest_frame
-
-        if frame is None:
-            return
-
-        image = np.ascontiguousarray(to_8bit(frame, self._camera_bits))
-        height, width = image.shape[:2]
-        shown = QImage(
-            image.data, width, height, width, QImage.Format.Format_Grayscale8
-        ).copy()  # the array goes, the image stays
-        self.preview.setPixmap(
-            QPixmap.fromImage(shown).scaled(
-                self.preview.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
-        self.preview_line.setText(f"brightest {int(image.max())} of 255")
 
     # ----------------------------------------------------------------- #
     # Naming
@@ -600,7 +553,7 @@ class RecorderPane(QWidget):
 
         plan = Plan(draft, name, earlier, started, local, share, mouse)
 
-        if self.camera_runner is None or not self.with_camera.isChecked():
+        if not self.camera_shown:
             self._start_file(plan, None)
             return
 
@@ -608,7 +561,43 @@ class RecorderPane(QWidget):
         self._set_buttons(running=True)
         self.stop_button.setEnabled(False)
         self.status.setText("starting camera")
+        self.camera_window.set_recording(True)
         self.camera_runner.arm(camera_folder(local), local.stem)
+
+    @property
+    def camera_shown(self) -> bool:
+        """Whether the camera window is open: Start then records the camera."""
+        window = self.camera_window
+
+        return window is not None and window.isVisible()
+
+    def show_camera(self) -> None:
+        """Open the camera window (opening the camera), or bring it up."""
+        if self.camera_runner is None:
+            return
+
+        if self.camera_window is None:
+            window = CameraWindow(self.camera_runner.camera, self)
+            window.closed.connect(self._camera_window_closed)
+            window.stop_camera.connect(self._stop_camera_only)
+            self.camera_window = window
+
+            if not self._camera_on:
+                window.start()
+            else:
+                window.ready = True
+                window.set_recording(True)
+
+        self.camera_window.show()
+        self.camera_window.raise_()
+        self.camera_window.activateWindow()
+
+    def _camera_window_closed(self) -> None:
+        """The window closed and let the camera go."""
+        window, self.camera_window = self.camera_window, None
+
+        if window is not None:
+            window.deleteLater()
 
     def _armed(self, settings: None | CameraSettings, error: str) -> None:
         """The camera waits for triggers (`settings`), or could not start."""
@@ -620,8 +609,8 @@ class RecorderPane(QWidget):
         self._set_buttons(running=False)
         self.status.setText("idle")
 
-        if settings is not None:
-            self._camera_bits = settings.bit_depth
+        if settings is None and self.camera_window is not None:
+            self.camera_window.set_recording(False)
 
         if settings is None:
             if self.context.confirm(
@@ -664,7 +653,6 @@ class RecorderPane(QWidget):
             record["camera"] = {"raw": str(camera_folder(local))}
 
         self._camera_on = camera is not None
-        self.with_camera.setEnabled(False)
         draft.add_recording(name, record)
         self._writing = (draft, name, record)
         self.context.recording_now = str(local)
@@ -759,9 +747,28 @@ class RecorderPane(QWidget):
 
         self._stop_file(final_read)
 
+    def _stop_camera_only(self) -> None:
+        """Stop the camera (asked from its window); the file goes on."""
+        if self._camera_on and not self._camera_stopping:
+            self._camera_stopping = self._camera_only = True
+            self.camera_runner.stop()
+
     def _camera_stopped(self, frames: int, error: str) -> None:
-        """The camera is done and put back; note it, then close the file."""
-        self._camera_on = self._camera_stopping = False
+        """
+        The camera is done and put back; note it, then close the file
+        (unless only the camera was asked to stop). Its window shows Live
+        again, paused, or, closed meanwhile, the camera is let go.
+        """
+        only = self._camera_only
+        self._camera_on = self._camera_stopping = self._camera_only = False
+        window = self.camera_window
+
+        if window is not None and window.isVisible():
+            window.set_recording(False)
+        elif window is not None:
+            window.recording = False
+            window.shut_down()
+            self._camera_window_closed()
 
         if self._writing is not None and "camera" in self._writing[2]:
             draft, name, record = self._writing
@@ -772,7 +779,9 @@ class RecorderPane(QWidget):
         if error:
             self.context.report("Recorder", f"Trouble stopping the camera:\n\n{error}")
 
-        if self.recording is not None:
+        if only:
+            self.context.status.emit("The camera stopped; the recording goes on")
+        elif self.recording is not None:
             self._stop_file(self._final_read)
 
     def _stop_file(self, final_read: bool) -> None:
@@ -927,7 +936,6 @@ class RecorderPane(QWidget):
         self.start_button.setEnabled(not running)
         self.test_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
-        self.with_camera.setEnabled(not running and self.camera_runner is not None)
 
     def close_down(self) -> None:
         """
@@ -954,3 +962,13 @@ class RecorderPane(QWidget):
 
         if self.recording is not None:
             self._stop_file(True)
+
+    def close_camera(self) -> None:
+        """Close the camera window and let the camera go (the app closes)."""
+        window, self.camera_window = self.camera_window, None
+
+        if window is not None:
+            window.recording = False
+            window.shut_down()
+            window.hide()
+            window.deleteLater()

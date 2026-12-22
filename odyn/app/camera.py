@@ -102,14 +102,43 @@ class CameraSettings:
 
 class Camera(Protocol):
     """
-    A camera a recording can arm and stop. `arm` and `stop` block, so call
-    them off the GUI thread; `frames_saved` and `latest_frame` can be read
-    from any thread. `saves_frames` says whether frames end up in the folder
-    given to `arm` (there is nothing to make videos of otherwise).
+    A camera to set up in Live and record with. `open`, `close`, `arm` and
+    `stop` can block, so call them off the GUI thread; the rest answer at
+    once, and `frames_saved` and `latest_frame` can be read from any thread.
+    `saves_frames` says whether frames end up in the folder given to `arm`
+    (there is nothing to make videos of otherwise). `roi` (`None`, the
+    whole sensor) and `exposure_ms` are what the next recording uses.
     """
 
     label: str
     saves_frames: bool
+    roi: None | tuple[int, int, int, int]
+    exposure_ms: None | float
+
+    def open(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def start_live(self) -> None: ...
+
+    def stop_live(self) -> None: ...
+
+    @property
+    def live(self) -> bool: ...
+
+    def live_frame(self) -> None | np.ndarray:
+        """The newest frame of Live, if any yet."""
+        ...
+
+    @property
+    def recording(self) -> bool: ...
+
+    @property
+    def bit_depth(self) -> int: ...
+
+    def set_exposure(self, exposure_ms: float) -> None:
+        """Use `exposure_ms` from now on (in Live too), and next time."""
+        ...
 
     def arm(self, folder: Path, name: str) -> CameraSettings:
         """Wait for triggers, saving frames in `folder` under `name`."""
@@ -169,15 +198,22 @@ class MicroManagerCamera:
 
     The configuration is loaded at the first call that needs the camera
     (`open`). `roi` is `None` for the whole sensor; `exposure_ms` `None`
-    keeps the exposure the camera has.
+    keeps the exposure the camera has. With `settings`, `set_exposure`
+    keeps the exposure there for next time (see `camera_settings`).
     """
 
     label = "Micro-Manager camera"
     saves_frames = True
 
-    def __init__(self, config: Path, micromanager: None | Path = None):
+    def __init__(
+        self,
+        config: Path,
+        micromanager: None | Path = None,
+        settings: None | Path = None,
+    ):
         self.config = Path(config)
         self.micromanager = micromanager
+        self.settings = settings
         self.roi: None | tuple[int, int, int, int] = None
         self.exposure_ms: None | float = None
         self._core: Any = None
@@ -185,7 +221,7 @@ class MicroManagerCamera:
         self._saved = 0
         self._latest: None | np.ndarray = None
         self._reader: None | threading.Thread = None
-        self._ending = threading.Event()  # stopped, so empty the buffer and end
+        self._ending = threading.Event()  # set: empty the buffer, then end
         self._failure: None | Exception = None  # what stopped the reader
 
     @property
@@ -199,6 +235,10 @@ class MicroManagerCamera:
     @property
     def recording(self) -> bool:
         return self._reader is not None
+
+    @property
+    def bit_depth(self) -> int:
+        return 8 if self._core is None else int(self._core.getImageBitDepth())
 
     # ------------------------------------------------------------------- #
     # The camera
@@ -263,6 +303,17 @@ class MicroManagerCamera:
     def stop_live(self) -> None:
         if self._core is not None and not self.recording:
             _stop_sequence(self._core)
+
+    def set_exposure(self, exposure_ms: float) -> None:
+        self.exposure_ms = float(exposure_ms)
+
+        if self.settings is not None:
+            save_exposure(self.exposure_ms, self.settings)
+
+        # The camera takes a new exposure only while it is not streaming
+        if self.live:
+            self.stop_live()
+            self.start_live()
 
     @property
     def live(self) -> bool:
@@ -331,7 +382,7 @@ class MicroManagerCamera:
         return self._saved
 
     def _set_up(self, *, trigger: str, roi) -> None:
-        """Set the trigger mode, the ROI (whole sensor for `None`), exposure."""
+        """Set the trigger mode, ROI (`None`, whole sensor) and exposure."""
         core = self._core
         core.setProperty(self._device, TRIGGER_MODE, trigger)
 
@@ -410,18 +461,57 @@ class MicroManagerCamera:
 
 class SimulatedCamera:
     """
-    A stand-in for the camera that counts frames at `rate` from `arm` to
-    `stop`, with a moving gradient as the latest one, and saves none. For
-    the tests and the app run without the rig.
+    A stand-in for the camera: a gradient that moves with the frames, in
+    Live and while recording (`rate` frames a second), on a 400 x 300 sensor.
+    It saves none. For the tests and the app run without the rig.
     """
 
     label = "simulated camera"
     saves_frames = False
+    bit_depth = 8
+    SENSOR = (400, 300)  # width, height
 
     def __init__(self, rate: float = 19.0):
         self.rate = rate
-        self._started: None | float = None
+        self.roi: None | tuple[int, int, int, int] = None
+        self.exposure_ms: None | float = 10.0
+        self.opened = False
+        self._started: None | float = None  # recording since
+        self._live_since: None | float = None
         self._stopped_at = 0
+
+    def open(self) -> None:
+        self.opened = True
+
+    def close(self) -> None:
+        self.stop_live()
+        self.opened = False
+
+    def start_live(self) -> None:
+        self.open()
+
+        if self._started is None:
+            self._live_since = time.monotonic()
+
+    def stop_live(self) -> None:
+        self._live_since = None
+
+    @property
+    def live(self) -> bool:
+        return self._live_since is not None
+
+    def set_exposure(self, exposure_ms: float) -> None:
+        self.exposure_ms = float(exposure_ms)
+
+    def live_frame(self) -> None | np.ndarray:
+        if self._live_since is None:
+            return None
+
+        return self._gradient(self.SENSOR, time.monotonic() - self._live_since)
+
+    @property
+    def recording(self) -> bool:
+        return self._started is not None
 
     @property
     def frames_saved(self) -> int:
@@ -435,23 +525,29 @@ class SimulatedCamera:
         if self._started is None or not self.frames_saved:
             return None
 
-        columns = np.arange(400) + self.frames_saved * 4
+        size = self.SENSOR if self.roi is None else self.roi[2:]
 
-        return np.tile((columns % 256).astype(np.uint8), (300, 1))
+        return self._gradient(size, self.frames_saved / self.rate)
 
     def arm(self, folder: Path, name: str) -> CameraSettings:
+        self.stop_live()
         Path(folder).mkdir(parents=True, exist_ok=True)
         self._started = time.monotonic()
+        roi = self.roi or (0, 0, *self.SENSOR)
 
-        return CameraSettings(
-            device="simulated", roi=(0, 0, 400, 300), exposure_ms=10.0, bit_depth=8
-        )
+        return CameraSettings("simulated", roi, self.exposure_ms or 10.0, 8)
 
     def stop(self) -> int:
         self._stopped_at = self.frames_saved
         self._started = None
 
         return self._stopped_at
+
+    def _gradient(self, size, seconds: float) -> np.ndarray:
+        width, height = size
+        columns = np.arange(width) + int(seconds * self.rate) * 4
+
+        return np.tile((columns % 256).astype(np.uint8), (height, 1))
 
 
 def _check_trigger(core, device: str) -> None:

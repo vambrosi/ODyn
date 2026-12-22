@@ -29,6 +29,7 @@ from odyn import Database  # noqa: E402
 from generate_data import a_tested_experiment  # noqa: E402
 from odyn.drafts.draft import Draft  # noqa: E402
 from odyn.app.camera import CameraError, SimulatedCamera  # noqa: E402
+from odyn.app.camera_window import KEEP, STOP, CameraWindow  # noqa: E402
 from odyn.app.models import FrameModel  # noqa: E402
 from odyn.app.pane_recorder import RecorderPane, recording_path  # noqa: E402
 from odyn.app.pane_session import ExperimentForm, ZStacksForm  # noqa: E402
@@ -686,40 +687,57 @@ def recorder_on_e1(window, tmp_path) -> RecorderPane:
     return window.recorder
 
 
+def camera_open(recorder) -> CameraWindow:
+    """The camera window of `recorder`, open, the camera in Live."""
+    recorder.show_camera()
+    window = recorder.camera_window
+    wait_until(lambda: window.ready and recorder.camera_runner.camera.live)
+
+    return window
+
+
 def test_the_camera_records_with_the_file(camera_window, tmp_path):
     window = camera_window
     recorder = recorder_on_e1(window, tmp_path)
-    assert recorder.with_camera.isEnabled() and recorder.with_camera.isChecked()
+    assert recorder.open_camera.isEnabled() and not recorder.camera_shown
+
+    # Open, the camera runs Live and shows it, the exposure can change
+    shown = camera_open(recorder)
+    camera = recorder.camera_runner.camera
+    wait_until(lambda: shown.line.text().startswith("Live, brightest"))
+    assert shown.play.text() == "Pause" and shown.exposure.isEnabled()
+    shown.exposure.setValue(7.5)
+    assert camera.exposure_ms == 7.5 and camera.live
 
     # The file starts once the camera is armed, its settings in it, and the
-    # camera frames counted as it records
+    # window shows the frames being recorded, its controls fixed
     recorder.start()
     wait_until(lambda: recorder.recording is not None)
-    assert not recorder.with_camera.isEnabled()
+    assert not camera.live and not shown.play.isEnabled()
+    assert not shown.exposure.isEnabled()
     wait_until(lambda: recorder.recording.total > 100)
     wait_until(lambda: ", camera " in recorder.status.text())
-
-    # The last frame shows, as its video will have it
-    wait_until(lambda: recorder.preview_line.text().startswith("brightest"))
-    assert not recorder.preview.pixmap().isNull()
+    wait_until(lambda: shown.line.text().startswith("recording, "))
 
     with h5py.File(recorder.recording.path) as h5:
         assert list(h5.attrs["camera_roi"]) == [0, 0, 400, 300]
+        assert h5.attrs["camera_exposure_ms"] == 7.5
         assert h5.attrs["camera_trigger"] == "FrameStart/Line1/RisingEdge"
 
-    # Stop ends the camera while the file still records, then the file
+    # Stop ends the camera while the file still records, then the file; the
+    # window is back, Live paused
     recorder.stop()
     assert recorder.status.text() == "stopping camera"
     wait_until(lambda: not recorder.active and not recorder.copier.running)
-    camera = recorder.camera_runner.camera
     assert camera.file_open_at_stop
+    assert shown.play.isEnabled() and shown.play.text() == "Play"
 
     # The draft notes where the raw frames are, and how many
     record = window.sessions.current.recordings("e1")[0]
     local = Path(record["local"])
     assert record["camera"]["raw"] == str(local.with_name(f"{local.stem}_camera"))
     assert record["camera"]["frames"] == camera.frames_saved > 0
-    assert record["copied"] and recorder.with_camera.isEnabled()
+    assert record["copied"]
 
     # The frames become videos in the background; with none saved, they
     # cannot, which is said, and the raw folder stays for Submit to retry
@@ -727,6 +745,45 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
     assert "Could not finish the camera videos" in recorder.status.text()
     assert Path(record["camera"]["raw"]).is_dir()
     assert "converted" not in window.sessions.current.recordings("e1")[0]["camera"]
+
+    # Closed, the camera is let go: the next recording has none
+    shown.close()
+    assert recorder.camera_window is None and not camera.opened
+
+
+def test_a_camera_window_closed_while_recording_asks_what_to_do(
+    camera_window, tmp_path, monkeypatch
+):
+    window = camera_window
+    recorder = recorder_on_e1(window, tmp_path)
+    camera = recorder.camera_runner.camera
+    shown = camera_open(recorder)
+    recorder.start()
+    wait_until(lambda: recorder.recording is not None)
+
+    # Cancel: nothing changes. Keep recording: the window hides, the camera
+    # goes on, and it shows again as it was
+    monkeypatch.setattr(shown, "ask_while_recording", lambda: None)
+    shown.close()
+    assert shown.isVisible()
+    monkeypatch.setattr(shown, "ask_while_recording", lambda: KEEP)
+    shown.close()
+    assert not shown.isVisible() and camera.recording
+    recorder.show_camera()
+    assert recorder.camera_window is shown and shown.isVisible()
+
+    # Stop the camera: it stops, the file goes on
+    monkeypatch.setattr(shown, "ask_while_recording", lambda: STOP)
+    shown.close()
+    wait_until(lambda: not recorder._camera_on)
+    assert recorder.recording is not None and not camera.recording
+    assert recorder.camera_window is None and not camera.opened
+    record = window.sessions.current.recordings("e1")[0]
+    assert record["camera"]["frames"] == camera.frames_saved > 0
+
+    recorder.stop()  # the file only, now
+    wait_until(lambda: not recorder.active and not recorder.copier.running)
+    wait_until(lambda: not window.context.converting)
 
 
 def test_the_camera_videos_go_to_the_share_in_the_background(window, tmp_path):
@@ -756,6 +813,7 @@ def test_a_simulated_camera_has_no_frames_to_make_videos_of(app, tmp_path):
 
     try:
         recorder = recorder_on_e1(window, tmp_path)
+        camera_open(recorder)
         recorder.start()
         wait_until(lambda: recorder.recording is not None)
         recorder.stop()
@@ -776,6 +834,7 @@ def test_a_camera_that_does_not_start_asks_to_record_without_it(
 
     try:
         recorder = recorder_on_e1(window, tmp_path)
+        shown = camera_open(recorder)
         monkeypatch.setattr(
             window.context, "confirm", lambda *args: asked.append(args) or False
         )
@@ -784,6 +843,7 @@ def test_a_camera_that_does_not_start_asks_to_record_without_it(
         assert "No Micro-Manager" in asked[0][1]
         assert recorder.recording is None and recorder.start_button.isEnabled()
         assert window.sessions.current.recordings("e1") == []
+        assert shown.play.isEnabled()  # back to setting it up
 
         # Without the camera, then: a plain recording
         monkeypatch.setattr(window.context, "confirm", lambda *args: True)
@@ -798,9 +858,22 @@ def test_a_camera_that_does_not_start_asks_to_record_without_it(
         next(generator, None)
 
 
-def test_without_a_camera_the_box_is_off(window):
-    assert not window.recorder.with_camera.isEnabled()
-    assert not window.recorder.with_camera.isChecked()
+def test_without_a_camera_there_is_none_to_open(window):
+    assert not window.recorder.open_camera.isEnabled()
+    window.recorder.show_camera()
+    assert window.recorder.camera_window is None
+
+
+def test_without_the_camera_window_open_the_camera_is_not_recorded(
+    camera_window, tmp_path
+):
+    recorder = recorder_on_e1(camera_window, tmp_path)
+    camera_open(recorder).close()
+    recorder.start()
+    assert recorder.recording is not None and not recorder._camera_on
+    recorder.stop()
+    wait_until(lambda: not recorder.copier.running)
+    assert "camera" not in camera_window.sessions.current.recordings("e1")[0]
 
 
 def test_a_replay_records_its_file_and_stops_at_its_end(window, tmp_path, monkeypatch):
