@@ -29,6 +29,7 @@ when the app runs without the rig.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -61,6 +62,9 @@ STOP_WAIT_S = 10.0
 
 # How long a sequence may take to start or to stop
 SEQUENCE_WAIT_S = 10.0
+
+# How pymmcore-plus is told which event library to use (see `open`)
+SIGNALS_KEY = "PYMM_SIGNALS_BACKEND"
 
 # How long the frame reader sleeps when the buffer is empty (a frame comes
 # every 30-60 ms while ScanImage acquires)
@@ -251,6 +255,10 @@ class MicroManagerCamera:
         """
         if self._core is not None:
             return
+
+        # Its events through psygnal: with a Qt app running, pymmcore-plus
+        # would use Qt for them, through qtpy, which ODyn does not need
+        os.environ.setdefault(SIGNALS_KEY, "psygnal")
 
         from pymmcore_plus import CMMCorePlus
 
