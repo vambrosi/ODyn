@@ -919,6 +919,64 @@ def test_the_roi_is_drawn_on_live_and_recorded(camera_window, tmp_path):
     assert not shown.fit_roi.isEnabled()
 
 
+def test_the_levels_change_the_view_only(camera_window, tmp_path):
+    import numpy as np
+
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtTest import QTest
+
+    recorder = recorder_on_e1(camera_window, tmp_path)
+    shown = camera_open(recorder)
+    histogram, canvas = shown.histogram, shown.canvas
+    wait_until(lambda: shown._image is not None and histogram.counts.sum())
+    assert (histogram.black, histogram.white) == (0, 255)
+    assert histogram.counts.sum() == shown._image.size  # every pixel counted
+
+    def shown_level(column):
+        """The level the canvas shows at a column of the first row."""
+        return canvas.image.pixelColor(column, 0).red()
+
+    # A drag on the white line takes it to the level under the pointer;
+    # the image shows stretched, the frame itself stays as it was
+    shown.timer.stop()  # one frame, to compare with
+    at = histogram._x(255.5)
+    to = histogram._x(128.5)
+    QTest.mousePress(
+        histogram, Qt.MouseButton.LeftButton, pos=QPointF(at, 50).toPoint()
+    )
+    QTest.mouseMove(histogram, QPointF(to, 50).toPoint())
+    QTest.mouseRelease(
+        histogram, Qt.MouseButton.LeftButton, pos=QPointF(to, 50).toPoint()
+    )
+    assert histogram.white == 128 and histogram.black == 0
+    column = int(np.argmax(shown._image[0] == 64))
+    assert shown._image[0, column] == 64 and shown_level(column) in (127, 128)
+
+    # Black can never pass white
+    histogram.set_levels(200, 128)
+    assert histogram.black < histogram.white
+
+    # From the image: its percentiles; hidden, the histogram makes room
+    shown.auto_levels()
+    low, high = np.percentile(shown._image, (0.5, 99.5))
+    assert histogram.black == int(low) and histogram.white == int(np.ceil(high))
+
+    # Zoomed in, the histogram counts the part in the window, and the
+    # levels from the image are of that part
+    canvas.look_at(QRectF(0, 0, 40, 30))
+    part = shown.shown_part()
+    assert part.size < shown._image.size
+    assert histogram.counts.sum() == part.size
+    shown.auto_levels()
+    assert histogram.white == int(np.ceil(np.percentile(part, 99.5)))
+    canvas.fit()
+    assert histogram.counts.sum() == shown._image.size
+    shown.show_histogram.trigger()
+    assert not histogram.isVisible()
+    shown.show_histogram.trigger()
+    assert histogram.isVisible()
+
+
 def test_without_a_camera_there_is_none_to_open(window):
     assert not window.recorder.open_camera.isEnabled()
     window.recorder.show_camera()

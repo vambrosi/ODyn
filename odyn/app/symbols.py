@@ -153,6 +153,8 @@ GLYPHS = {
     "draw-roi": ("highlight_alt", "", "r"),
     "reset-roi": ("deselect", "", "x"),
     "fit-roi": ("fit_screen", "", "f"),
+    "histogram": ("bar_chart", "", "~"),
+    "auto-levels": ("auto_fix_high", "", "a"),
 }
 
 

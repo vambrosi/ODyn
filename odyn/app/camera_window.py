@@ -10,13 +10,18 @@ opens again as it was) or to stop the camera (the file goes on without it).
 
 The bar on top: Live (play and pause), zoom in and out, the whole image,
 the two modes of a drag (pan, or draw the ROI), clearing the ROI, fitting
-the ROI in the window, and the exposure. The ROI and the exposure are what
+the ROI in the window, levels from the image, the histogram (shown or
+hidden), and the exposure. The ROI and the exposure are what
 a recording uses, and the only camera settings changed here (the rest is the
 camera configuration of the rig); both are fixed while recording. The ROI
 is drawn on the whole sensor, which Live shows; the window opens without
 one (the whole sensor is recorded then), and fitting it only changes the
-view. The image shows as its video will have it (8 bits,
-`camera_video.to_8bit`), with its brightest pixel under it. The wheel zooms
+view. The image is what its video will have (8 bits,
+`camera_video.to_8bit`), with its brightest pixel under it, shown between
+the black and white levels set on the histogram below it (`Histogram`),
+which counts the part of the image in the window (zoomed to the ROI, the
+ROI). The levels change only what the window shows, never what is
+recorded; at first they are 0 and 255, the image as it is. The wheel zooms
 at the pointer.
 """
 
@@ -25,12 +30,23 @@ from __future__ import annotations
 import math
 import threading
 
+import numpy as np
+
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPen
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QDoubleSpinBox,
     QLabel,
     QMessageBox,
+    QSizePolicy,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -58,6 +74,13 @@ MIN_ROI_SIDE = 8
 # What to do with the camera when the window closes during a recording
 KEEP, STOP = "keep", "stop"
 
+# The histogram: its height, how near a line a press takes it (screen
+# points), and the percentiles the levels go to from the image
+HISTOGRAM_PX = 120
+GRAB_PX = 6
+LABEL_GAP_PX = 4  # between a line and its label
+AUTO_PERCENTILES = (0.5, 99.5)
+
 # The tools of the bar: what each does, and its key
 TOOLS = {
     "play": ("Live view", "Space"),
@@ -68,7 +91,139 @@ TOOLS = {
     "draw-roi": ("Drag to draw the ROI", "R"),
     "reset-roi": ("Clear the ROI (record the whole sensor)", "Backspace"),
     "fit-roi": ("Fit to ROI", "F"),
+    "auto-levels": ("Levels from the image", "A"),
+    "histogram": ("Histogram", "G"),
 }
+
+
+class Histogram(QWidget):
+    """
+    How many pixels of the image have each level, 0 to 255 (`set_image`), on a
+    log scale, and the black and white levels as two lines a drag moves:
+    `levels_changed(black, white)` gives them, black always below white.
+
+    The scale is a log one because the camera images are mostly dark
+    background: counted plainly, its peak would flatten everything else,
+    the pupil and the brightest pixels among it.
+    """
+
+    levels_changed = Signal(int, int)
+
+    MARGIN_PX = 8  # either side, so a line at 0 or 255 can be taken
+    LABEL_PX = 16  # under the plot, for the levels
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.counts = np.zeros(256)
+        self.black, self.white = 0, 255
+        self._held: None | str = None  # "black" or "white", while dragged
+        self.setFixedHeight(HISTOGRAM_PX)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMouseTracking(True)
+        self.setToolTip("Drag a line to set what shows black or white (the view only)")
+
+    def set_image(self, image: np.ndarray) -> None:
+        self.counts = np.bincount(image.ravel(), minlength=256)[:256]
+        self.update()
+
+    def set_levels(self, black: int, white: int) -> None:
+        """The levels shown black and white (`levels_changed` says so)."""
+        black = int(min(max(black, 0), 254))
+        white = int(min(max(white, black + 1), 255))
+
+        if (black, white) != (self.black, self.white):
+            self.black, self.white = black, white
+            self.update()
+            self.levels_changed.emit(black, white)
+
+    def _x(self, level: float) -> float:
+        """Where a level starts across the plot (256 of them, side by side)."""
+        width = self.width() - 2 * self.MARGIN_PX
+        return self.MARGIN_PX + level / 256 * width
+
+    def _level(self, x: float) -> int:
+        """The level under `x`."""
+        width = max(self.width() - 2 * self.MARGIN_PX, 1)
+        return min(max(math.floor((x - self.MARGIN_PX) / width * 256), 0), 255)
+
+    def _near(self, x: float) -> None | str:
+        """The line under `x`, if any (the nearer one, when both are)."""
+        found = [
+            (abs(x - self._x(level + 0.5)), name)
+            for name, level in (("black", self.black), ("white", self.white))
+            if abs(x - self._x(level + 0.5)) <= GRAB_PX
+        ]
+
+        return min(found)[1] if found else None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._held = self._near(event.position().x())
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        x = event.position().x()
+
+        if self._held is None:
+            near = self._near(x) is not None
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor if near else Qt.CursorShape.ArrowCursor
+            )
+            return
+
+        level = self._level(x)
+
+        if self._held == "black":
+            self.set_levels(min(level, self.white - 1), self.white)
+        else:
+            self.set_levels(self.black, max(level, self.black + 1))
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        self._held = None
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        painter = QPainter(self)
+        palette = QApplication.palette()
+        text = palette.color(palette.ColorRole.WindowText)
+        bottom = self.height() - self.LABEL_PX
+        top = 4
+
+        # The counts, as an area under a line
+        heights = np.log1p(self.counts.astype(float))
+        heights = heights / heights.max() if heights.max() > 0 else heights
+        path = QPainterPath(QPointF(self._x(0), bottom))
+
+        for level, height in enumerate(heights):
+            y = bottom - height * (bottom - top)
+            path.lineTo(QPointF(self._x(level), y))
+            path.lineTo(QPointF(self._x(level + 1), y))
+
+        path.lineTo(QPointF(self._x(256), bottom))
+        fill = QColor(text)
+        fill.setAlpha(110)
+        painter.fillPath(path, fill)
+        painter.setPen(QPen(text, 1))
+        painter.drawLine(QPointF(self._x(0), bottom), QPointF(self._x(256), bottom))
+
+        # The levels: black as the text, white as the highlight
+        for name, level, color in (
+            ("black", self.black, text),
+            ("white", self.white, palette.color(palette.ColorRole.Highlight)),
+        ):
+            x = round(self._x(level + 0.5))
+            painter.setPen(QPen(color, 2))
+            painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+            painter.setPen(text)
+
+            # Black reads left of its line and white right of it, so the two
+            # never cross, and both stay in the widget near either end
+            words = f"{name} {level}"
+            width = painter.fontMetrics().horizontalAdvance(words)
+            left = x - LABEL_GAP_PX - width if name == "black" else x + LABEL_GAP_PX
+            left = min(max(left, 0), self.width() - width)
+            label = QRectF(left, bottom + 1, width, self.LABEL_PX - 1)
+            painter.drawText(label, Qt.AlignmentFlag.AlignVCenter, words)
+
+        painter.end()
 
 
 class CameraCanvas(CellCanvas):
@@ -214,15 +369,20 @@ class CameraWindow(QWidget):
         self.ready = False  # the camera opened
         self._shape: None | tuple[int, ...] = None
 
+        self.histogram = Histogram()
+        self.histogram.levels_changed.connect(lambda *_: self._show_image())
+        self._image: None | np.ndarray = None  # the newest frame, in 8 bits
         layout = QVBoxLayout(self)
         layout.addWidget(self._toolbar())
 
         self.canvas = CameraCanvas()
         self.canvas.message = "opening the camera"
         self.canvas.roi_drawn.connect(self._roi_drawn)
+        self.canvas.viewed.connect(self._count_shown)  # a zoom or a pan
         layout.addWidget(self.canvas, stretch=1)
         self.line = QLabel("")
         layout.addWidget(self.line)
+        layout.addWidget(self.histogram)
 
         self.timer = QTimer(self)
         self.timer.setInterval(FRAME_MS)
@@ -255,6 +415,13 @@ class CameraWindow(QWidget):
         self.pan.setChecked(True)
         self.reset_roi = self._action(bar, "reset-roi", self.clear_roi)
         self.fit_roi = self._action(bar, "fit-roi", self._fit_roi)
+        bar.addSeparator()
+        self._action(bar, "auto-levels", self.auto_levels)
+        self.show_histogram = self._action(bar, "histogram", lambda: None)
+        self.show_histogram.setCheckable(True)
+        self.show_histogram.setChecked(True)
+        self.show_histogram.toggled.connect(self.histogram.setVisible)
+        self.show_histogram.toggled.connect(lambda _: self._count_shown())
         bar.addSeparator()
 
         bar.addWidget(QLabel(" Exposure "))
@@ -464,6 +631,53 @@ class CameraWindow(QWidget):
     def canvas_fit(self) -> None:
         self.canvas.fit()
 
+    # ----------------------------------------------------------------- #
+    # Levels
+    # ----------------------------------------------------------------- #
+
+    def shown_part(self) -> None | np.ndarray:
+        """The part of the newest frame in the window, at its zoom and pan."""
+        if self._image is None or self.canvas.image is None:
+            return None
+
+        part = self.canvas.source_rect()
+        height, width = self._image.shape[:2]
+        top, left = max(int(part.top()), 0), max(int(part.left()), 0)
+        bottom = min(math.ceil(part.bottom()), height)
+        right = min(math.ceil(part.right()), width)
+
+        return self._image[top:bottom, left:right]
+
+    def _count_shown(self) -> None:
+        """The histogram of the part shown (none while it is hidden)."""
+        part = self.shown_part()
+
+        if part is not None and part.size and self.histogram.isVisible():
+            self.histogram.set_image(part)
+
+    def auto_levels(self) -> None:
+        """Black and white at the `AUTO_PERCENTILES` of the part shown."""
+        part = self.shown_part()
+
+        if part is not None and part.size:
+            low, high = np.percentile(part, AUTO_PERCENTILES)
+            self.histogram.set_levels(int(low), int(math.ceil(high)))
+
+    def _show_image(self) -> None:
+        """The newest frame on the canvas, between the levels."""
+        if self._image is None:
+            return
+
+        black, white = self.histogram.black, self.histogram.white
+
+        if (black, white) == (0, 255):
+            self.canvas.set_image(self._image)
+            return
+
+        levels = np.arange(256, dtype=float)
+        table = np.clip((levels - black) / (white - black) * 255, 0, 255)
+        self.canvas.set_image(np.ascontiguousarray(table.astype(np.uint8)[self._image]))
+
     def _fit_roi(self) -> None:
         if self.canvas.roi is not None:
             self.canvas.look_at(self.canvas.roi)
@@ -482,7 +696,9 @@ class CameraWindow(QWidget):
             return
 
         image = to_8bit(frame, self.camera.bit_depth)
-        self.canvas.set_image(image)
+        self._image = image
+        self._show_image()
+        self._count_shown()
 
         if image.shape != self._shape:  # a new size: fit it in the window
             self._shape = image.shape
