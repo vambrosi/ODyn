@@ -8,21 +8,20 @@ before Start, the camera is let go and the recording has none. Closed while
 recording, it asks whether to keep recording (the window only hides, and
 opens again as it was) or to stop the camera (the file goes on without it).
 
-The bar on top: Live (play and pause), zoom in and out, the whole image,
-the two modes of a drag (pan, or draw the ROI), clearing the ROI, fitting
-the ROI in the window, levels from the image, the histogram (shown or
-hidden), and the exposure. The ROI and the exposure are what
-a recording uses, and the only camera settings changed here (the rest is the
-camera configuration of the rig); both are fixed while recording. The ROI
-is drawn on the whole sensor, which Live shows; the window opens without
-one (the whole sensor is recorded then), and fitting it only changes the
-view. The image is what its video will have (8 bits,
-`camera_video.to_8bit`), with its brightest pixel under it, shown between
-the black and white levels set on the histogram below it (`Histogram`),
-which counts the part of the image in the window (zoomed to the ROI, the
-ROI). The levels change only what the window shows, never what is
-recorded; at first they are 0 and 255, the image as it is. The wheel zooms
-at the pointer.
+The bar on top: Live (play and pause), zoom in and out, the whole image, the
+two modes of a drag (pan, or draw the ROI), clearing the ROI, fitting the ROI
+in the window, levels from the image or the full range, the histogram (shown
+or hidden), and the exposure. The ROI and the exposure are what a recording
+uses, and the only camera settings changed here (the rest is the camera
+configuration of the rig); both are fixed while recording. The ROI is drawn on
+the whole sensor, which Live shows; the window opens without one (the whole
+sensor is recorded then), and fitting it only changes the view. The image is
+what its video will have (8 bits, `camera_video.to_8bit`), with its brightest
+pixel under it, shown between the black and white levels set on the histogram
+below it (`Histogram`), which counts the part of the image in the window
+(zoomed to the ROI, the ROI). The levels change only what the window shows,
+never what is recorded; at first they are 0 and 255, the image as it is. The
+wheel zooms at the pointer.
 """
 
 from __future__ import annotations
@@ -86,13 +85,14 @@ TOOLS = {
     "play": ("Live view", "Space"),
     "zoom-in": ("Zoom in", "+"),
     "zoom-out": ("Zoom out", "-"),
-    "fit": ("Show whole image", "0"),
+    "fit": ("Fit image", "0"),
     "pan": ("Drag to pan", "H"),
-    "draw-roi": ("Drag to draw the ROI", "R"),
-    "reset-roi": ("Clear the ROI (record the whole sensor)", "Backspace"),
+    "draw-roi": ("Draw ROI", "R"),
+    "reset-roi": ("Clear ROI", "Backspace"),
     "fit-roi": ("Fit to ROI", "F"),
-    "auto-levels": ("Levels from the image", "A"),
-    "histogram": ("Histogram", "G"),
+    "auto-levels": ("Auto B/W levels", "A"),
+    "full-levels": ("Full B/W levels", "W"),
+    "histogram": ("Show histogram", "G"),
 }
 
 
@@ -417,6 +417,7 @@ class CameraWindow(QWidget):
         self.fit_roi = self._action(bar, "fit-roi", self._fit_roi)
         bar.addSeparator()
         self._action(bar, "auto-levels", self.auto_levels)
+        self._action(bar, "full-levels", self.full_levels)
         self.show_histogram = self._action(bar, "histogram", lambda: None)
         self.show_histogram.setCheckable(True)
         self.show_histogram.setChecked(True)
@@ -662,6 +663,10 @@ class CameraWindow(QWidget):
         if part is not None and part.size:
             low, high = np.percentile(part, AUTO_PERCENTILES)
             self.histogram.set_levels(int(low), int(math.ceil(high)))
+
+    def full_levels(self) -> None:
+        """Black and white at 0 and 255: the image as recorded."""
+        self.histogram.set_levels(0, 255)
 
     def _show_image(self) -> None:
         """The newest frame on the canvas, between the levels."""

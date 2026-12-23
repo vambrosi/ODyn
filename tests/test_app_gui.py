@@ -923,6 +923,7 @@ def test_the_levels_change_the_view_only(camera_window, tmp_path):
     import numpy as np
 
     from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QAction
     from PySide6.QtTest import QTest
 
     recorder = recorder_on_e1(camera_window, tmp_path)
@@ -971,6 +972,12 @@ def test_the_levels_change_the_view_only(camera_window, tmp_path):
     assert histogram.white == int(np.ceil(np.percentile(part, 99.5)))
     canvas.fit()
     assert histogram.counts.sum() == shown._image.size
+
+    # The full range from its button: the image as it is again
+    (full,) = [a for a in shown.findChildren(QAction) if a.text() == "Full B/W levels"]
+    full.trigger()
+    assert (histogram.black, histogram.white) == (0, 255)
+    assert shown_level(column) == 64
     shown.show_histogram.trigger()
     assert not histogram.isVisible()
     shown.show_histogram.trigger()

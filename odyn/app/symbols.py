@@ -150,11 +150,12 @@ GLYPHS = {
     "zoom-in": ("zoom_in", "", "+"),
     "zoom-out": ("zoom_out", "", "-"),
     "pan": ("pan_tool", "", "h"),
-    "draw-roi": ("highlight_alt", "", "r"),
-    "reset-roi": ("deselect", "", "x"),
-    "fit-roi": ("fit_screen", "", "f"),
+    "draw-roi": ("select", "", "r"),
+    "reset-roi": ("remove_selection", "", "x"),
+    "fit-roi": ("crop", "", "f"),
     "histogram": ("bar_chart", "", "~"),
-    "auto-levels": ("auto_fix_high", "", "a"),
+    "auto-levels": ("exposure", "", "a"),
+    "full-levels": ("reset_exposure", "", "w"),
 }
 
 
