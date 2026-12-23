@@ -145,6 +145,14 @@ GLYPHS = {
     "help": ("keyboard", "", "?"),
     "submit": ("verified", "", "s"),
     "check-traces": ("task_alt", "", "k"),
+    "play": ("play_arrow", "", ">"),
+    "pause": ("pause", "", "="),
+    "zoom-in": ("zoom_in", "", "+"),
+    "zoom-out": ("zoom_out", "", "-"),
+    "pan": ("pan_tool", "", "h"),
+    "draw-roi": ("highlight_alt", "", "r"),
+    "reset-roi": ("deselect", "", "x"),
+    "fit-roi": ("fit_screen", "", "f"),
 }
 
 

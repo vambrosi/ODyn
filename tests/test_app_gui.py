@@ -705,7 +705,7 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
     shown = camera_open(recorder)
     camera = recorder.camera_runner.camera
     wait_until(lambda: shown.line.text().startswith("Live, brightest"))
-    assert shown.play.text() == "Pause" and shown.exposure.isEnabled()
+    assert shown.play.text() == "Pause Live view" and shown.exposure.isEnabled()
     shown.exposure.setValue(7.5)
     assert camera.exposure_ms == 7.5 and camera.live
 
@@ -730,7 +730,7 @@ def test_the_camera_records_with_the_file(camera_window, tmp_path):
     assert recorder.status.text() == "stopping camera"
     wait_until(lambda: not recorder.active and not recorder.copier.running)
     assert camera.file_open_at_stop
-    assert shown.play.isEnabled() and shown.play.text() == "Play"
+    assert shown.play.isEnabled() and shown.play.text() == "Live view"
 
     # The draft notes where the raw frames are, and how many
     record = window.sessions.current.recordings("e1")[0]
@@ -856,6 +856,67 @@ def test_a_camera_that_does_not_start_asks_to_record_without_it(
 
     finally:
         next(generator, None)
+
+
+def test_the_roi_is_drawn_on_live_and_recorded(camera_window, tmp_path):
+    from PySide6.QtTest import QTest
+
+    recorder = recorder_on_e1(camera_window, tmp_path)
+    camera = recorder.camera_runner.camera
+    shown = camera_open(recorder)
+    canvas = shown.canvas
+    wait_until(lambda: canvas.image is not None)
+    assert camera.roi is None and not shown.fit_roi.isEnabled()
+
+    def drag(start, end):
+        """A drag from pixel `start` to `end`, as (column, row)."""
+        begin = canvas.canvas_point(start[1], start[0]).toPoint()
+        finish = canvas.canvas_point(end[1], end[0]).toPoint()
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=begin)
+        QTest.mouseMove(canvas, finish)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=finish)
+
+    # Panning, a drag moves nothing of the ROI
+    drag((40, 30), (240, 180))
+    assert camera.roi is None
+
+    # In ROI mode, a drag draws it, in whole pixels; a click is no ROI
+    shown.draw.trigger()
+    assert canvas.drawing and not shown.pan.isChecked()
+    drag((40, 30), (240, 180))
+    x, y, width, height = camera.roi
+    assert abs(x - 40) <= 1 and abs(y - 30) <= 1
+    assert abs(width - 200) <= 2 and abs(height - 150) <= 2
+    drag((300, 200), (301, 201))
+    assert camera.roi == (x, y, width, height)
+
+    # The view: zoom in and out, fit the ROI, the whole image again
+    shown.fit_roi.trigger()
+    assert canvas.zoom > 1.5
+    shown.canvas_fit()
+    assert canvas.zoom == 1.0
+    canvas.zoom_by(2.0)
+    canvas.zoom_by(0.5)
+    assert canvas.zoom == 1.0
+
+    # Recorded as drawn; the ROI tools wait while recording
+    recorder.start()
+    wait_until(lambda: recorder.recording is not None)
+    assert not shown.draw.isEnabled() and not canvas.drawing
+    assert shown.pan.isChecked()
+
+    with h5py.File(recorder.recording.path) as h5:
+        assert list(h5.attrs["camera_roi"]) == [x, y, width, height]
+
+    recorder.stop()
+    wait_until(lambda: not recorder.active and not recorder.copier.running)
+    wait_until(lambda: not camera_window.context.converting)
+
+    # Cleared, the next recording takes the whole sensor
+    assert shown.draw.isEnabled()
+    shown.reset_roi.trigger()
+    assert camera.roi is None and canvas.roi is None
+    assert not shown.fit_roi.isEnabled()
 
 
 def test_without_a_camera_there_is_none_to_open(window):
