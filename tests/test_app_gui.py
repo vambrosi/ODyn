@@ -1666,6 +1666,7 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     qc.hide_approved.setChecked(False)
     assert qc._model(qc.tests_view).rowCount() == 1
     assert qc.segmentation["status"].tolist() == ["ready to curate"]
+    assert qc._model(qc.segmentation_view)._frame["group"].tolist() == [group_id]
     assert qc.tabs.tabText(4) == "Segmentation (1)"
     assert not qc.curate.isEnabled()  # nothing selected
     qc.segmentation_view.selectRow(0)
@@ -1688,6 +1689,23 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert list(qc.curations.values()) == [rois]
     rois.close()
     assert qc.curations == {}
+
+
+def test_the_added_recordings_show_their_groups():
+    import pandas as pd
+
+    from odyn.app.pane_qc import group_column
+
+    experiments = pd.DataFrame(
+        {"path": ["a/e1", "a/e1, a/e2", "b/e1"], "group_id": [3, 12, 5]}
+    )
+    added = pd.DataFrame(
+        {
+            "kind": ["experiment", "experiment", "experiment", "zstack"],
+            "path": ["a/e1", "a/e2", "c/e1", "a/zstacks/z1.tif"],
+        }
+    )
+    assert group_column(added, experiments) == ["3, 12", 12, "", ""]
 
 
 def test_rois_submitted_from_the_window_are_written_and_claimed(
@@ -2015,12 +2033,16 @@ def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch)
     assert qc.experiments["path"].tolist() == ["20260304/m1/e1"]
     assert qc.experiments["user"].tolist() == ["tester"]
     model = qc._model(qc.tests_view)
-    assert list(model._frame.columns)[:3] == ["submitted_at", "path", "user"]
+    assert list(model._frame.columns)[:4] == ["submitted_at", "path", "user", "group"]
+    group_id = int(qc.experiments["group_id"].iloc[0])
+    assert model._frame["group"].tolist() == [group_id]
 
-    # The other tabs too: what was added, and its annotations to fill
+    # The other tabs too: what was added (with its group), and its
+    # annotations to fill
     assert qc.mine[["path", "user"]].values.tolist() == [["20260304/m1/e1", "tester"]]
     added = qc._model(qc.recordings_view)._frame
     assert list(added.columns)[:2] == ["submitted_at", "user"]
+    assert added["group"].tolist() == [group_id]
     annotations = qc._model(qc.missing_view)._frame
     assert set(annotations["user"]) <= {"tester"}
 

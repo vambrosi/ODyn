@@ -91,9 +91,16 @@ from .style import text_style
 from ..drafts.submissions import add_now, queued, submit_again, take_back
 
 QUEUE_COLUMNS = ["submitted_at", "session", "state", "progress"]
+
+# The recordings added, with the groups of each experiment (`group_column`),
+# to find them from a notebook or the cluster
+ADDED_COLUMNS = [*COLUMNS[: COLUMNS.index("path") + 1], "group"]
+ADDED_COLUMNS += [name for name in COLUMNS if name not in ADDED_COLUMNS]
+
 EXPERIMENT_COLUMNS = [
     "submitted_at",
     "path",
+    "group",
     "status",
     "raw check",
     "runs",
@@ -130,6 +137,7 @@ TO_DOWNLOAD = (cache.NOT_HERE, PARTLY, cache.NEWER)
 
 SEGMENTATION_COLUMNS = [
     "path",
+    "group",
     "status",
     "ROIs",
     "curated by",
@@ -279,6 +287,7 @@ def my_experiments(
                 + (f", {len(stopped)} stopped" if len(stopped) else ""),
                 "local copy": local,
                 "size": cache.human_size(size) if folders else "",
+                "group": int(group_id),
                 "group_id": int(group_id),
                 "folder": str(top),
                 "folders": [str(folder) for folder in folders],
@@ -296,6 +305,28 @@ def my_experiments(
         )
 
     return pd.DataFrame(rows, columns=[*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN])
+
+
+def group_column(added: pd.DataFrame, experiments: pd.DataFrame) -> list:
+    """
+    The groups of each recording of `added` (from `my_recordings`), by the
+    paths of each group of `experiments` (from `my_experiments`, which has
+    the groups with a test): the id, the ids of several ("3, 12"), or
+    blank (a z-stack, or an experiment with no test yet).
+    """
+    groups: dict[str, list[int]] = {}
+
+    for path, group_id in zip(experiments["path"], experiments["group_id"]):
+        for one in str(path).split(", "):
+            groups.setdefault(one, []).append(int(group_id))
+
+    found = []
+
+    for kind, path in zip(added["kind"], added["path"]):
+        ids = sorted(set(groups.get(str(path), []))) if kind == "experiment" else []
+        found.append(ids[0] if len(ids) == 1 else ", ".join(map(str, ids)))
+
+    return found
 
 
 def _raw_check_line(excluded: None | list[int]) -> str:
@@ -634,6 +665,7 @@ def segmentation_rows(
         rows.append(
             {
                 "path": row["path"],
+                "group": group_id,
                 "status": status,
                 "ROIs": count,
                 "curated by": "" if rois is None else rois["user"],
@@ -739,7 +771,7 @@ class QcPane(QWidget):
         super().__init__(parent)
         self.context = context
         self.queue = pd.DataFrame(columns=[*QUEUE_COLUMNS, "path", "user"])
-        self.mine = pd.DataFrame(columns=[*COLUMNS, "user"])
+        self.mine = pd.DataFrame(columns=[*ADDED_COLUMNS, "user"])
         self.mine_ids: list[int] = []  # each row's experiment or z-stack id
         self.experiments = pd.DataFrame(
             columns=[*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN]
@@ -1077,6 +1109,7 @@ class QcPane(QWidget):
 
         self.queue = queue.reset_index(drop=True)
         self.mine = mine.reset_index(drop=True)
+        self.mine["group"] = group_column(self.mine, experiments)
         self.mine_ids = [int(row_id) for _, row_id in mine.index]
 
         def shown(frame, columns):
@@ -1089,7 +1122,7 @@ class QcPane(QWidget):
             return frame[columns]
 
         self._model(self.queue_view).set_frame(shown(self.queue, QUEUE_COLUMNS))
-        self._model(self.recordings_view).set_frame(shown(self.mine, COLUMNS))
+        self._model(self.recordings_view).set_frame(shown(self.mine, ADDED_COLUMNS))
         self._model(self.missing_view).set_frame(
             shown(missing, [c for c in missing.columns if c != "user"])
         )
