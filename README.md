@@ -44,6 +44,27 @@ where `ODYN_PATH` is where you cloned this repository and `MAIN_FOLDER` is the f
 
 The app updates itself: at every launch it pulls the `main` branch of its clone and restarts if that brought anything new (unless the clone is on another branch or has local changes). When an update needs new packages, the app says so (run the `pip install` line above again in that case). To turn updating off, set `ODYN_NO_UPDATE=1`.
 
+### On the rig
+
+The olfactometer PC records the behavior sync file (from the DAQ board) and the pupil camera, which needs the `rig` extras as well:
+
+```bash
+pip install -e "ODYN_PATH[gui,rig]"
+mmcore install
+```
+
+`mmcore install` downloads the Micro-Manager drivers the camera runs on (run it again if opening the camera fails over a driver version). Then name the camera configuration of the rig in `.odyn\settings.json`, in the user folder:
+
+```json
+{"camera_config": "C:/path/to/Mako319B.cfg"}
+```
+
+Two more keys are optional: `micromanager_folder`, to use the drivers of an installed Micro-Manager instead, and `camera_exposure_ms`, which the app keeps there itself. Without `camera_config` (or the `rig` extras) the recorder tab has no camera.
+
+The camera takes a frame at each frame of ScanImage, so it must be set to start a frame on a rising edge of Line 1, with a timed exposure (`TriggerSelector` FrameStart, `TriggerSource` Line1, `TriggerActivation` RisingEdge, `ExposureMode` Timed). The app checks those and refuses a camera set otherwise; save them in the camera (a user set, in Vimba X) so they survive a power cycle. Close Micro-Manager before opening the camera in the app: only one program can have it.
+
+What a recording leaves on the share, and how the database reads it, is in [docs/sync.md](docs/sync.md).
+
 ## Usage
 
 Create a notebook file (extension `.ipynb`) in VS Code, and run `from odyn import Database, Group` in a cell. You will get more instructions after that. You will also need to select `caiman` as your _Python Environment_ and install the Jupyter extension (you will get prompts after you try to run a notebook cell).

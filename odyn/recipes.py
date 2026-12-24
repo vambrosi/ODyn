@@ -205,24 +205,3 @@ def block_timing(
         overrun_s=max(0.0, acquisition_s - trial_s),
         gap_s=max(0.0, trial_s - acquisition_s),
     )
-
-
-# The camera keeps rolling a little past its run, so the last acquisition
-# and the pause after it are covered (the quick maths lets it be changed)
-CAMERA_MARGIN_S = 15.0
-
-
-def camera_frames(
-    run_min: float, camera_rate_hz: float, margin_s: float = CAMERA_MARGIN_S
-) -> int:
-    """
-    How many frames to tell Micromanager to record for one run of the
-    camera (one program, or one grab) lasting `run_min`: the run plus
-    `margin_s`, at the camera's frame rate.
-    """
-    if run_min < 0 or camera_rate_hz <= 0:
-        raise ValueError(
-            "The loop cannot be negative and the camera rate must be positive."
-        )
-
-    return math.ceil((run_min * 60 + margin_s) * camera_rate_hz - 1e-9)

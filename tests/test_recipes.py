@@ -134,15 +134,3 @@ def test_an_acquisition_longer_than_its_trial_is_flagged():
             n_trials=112,
             frame_rate_hz=12.86,
         )
-
-
-def test_camera_frames_cover_the_run_and_a_little_more():
-    from odyn.recipes import camera_frames
-
-    # a 101 min program at 20 Hz: (101 * 60 + 15) * 20
-    assert camera_frames(101, 20) == 121500
-    assert camera_frames(0, 20) == 300
-    assert camera_frames(1, 20, margin_s=60) == 2400
-
-    with pytest.raises(ValueError):
-        camera_frames(10, 0)

@@ -90,7 +90,7 @@ These are the choices a reader has to know about.
   acquisitions by id, not by position.
 - **Stimulus onset.** The odor onset, the frame during which the valve
   opened, as the rig DAQ recorded the frame clock and the valve line
-  together (the sync file processed). Without a sync file, the experiment
+  together (the [sync file](sync.md) processed). Without a sync file, the experiment
   annotations `stim_onset_s` and `stim_duration_s` give it instead, for a
   stimulus at a fixed time in every recording: the onset is the frame
   during which `stim_onset_s` falls, counting from the first frame at the
@@ -122,9 +122,9 @@ These are the choices a reader has to know about.
   not), as many as cover `area_um2`, and any as near as the last of them.
   `Fneu` is not taken out of `F`. Suite2p takes out 0.7 of it; the trace
   page lets one pick how much (0.7 at first).
-- **Wheel speed.** The `Velocity` column of the encoder in the sync file of
-  the experiment (cm/s, as the recorder smoothed it), averaged over each
-  frame, from its edge on the frame clock to the next.
+- **Wheel speed.** The `Velocity` column of the encoder in the [sync
+  file](sync.md) of the experiment (cm/s, as the recorder smoothed it),
+  averaged over each frame, from its edge on the frame clock to the next.
 - **What the database said.** Odor names, programs, and conditions are as
   the database had them when the file was saved. `Group.roi_traces` reads
   them from the database again, so later corrections show there.
