@@ -62,9 +62,46 @@ def test_a_new_main_is_pulled(clones):
     assert result.commit == git(dev, "log", "-1", "--format=%h")
 
     # New packages: said, not installed
-    commit(dev, "pyproject.toml", "[project]")
+    commit(dev, "pyproject.toml", PYPROJECT.format(core='"pytest"', extra=""))
     git(dev, "push", "-q", "origin", "main")
-    assert update(user).dependencies
+    assert update(user).dependencies  # none were listed before
+
+    # An extra not installed here changes nothing here
+    rig = PYPROJECT.format(core='"pytest"', extra='rig = ["no-such-package"]')
+    commit(dev, "pyproject.toml", rig)
+    git(dev, "push", "-q", "origin", "main")
+    assert not update(user).dependencies
+
+    # One that is installed does
+    commit(dev, "pyproject.toml", rig.replace('["pytest"]', '["pytest", "h5py"]'))
+    git(dev, "push", "-q", "origin", "main")
+    result = update(user)
+    assert result.dependencies and result.extras == ("test",)
+
+
+# ODyn's packages, and its extras: `test`, installed wherever tests run
+PYPROJECT = """[project]
+name = "odyn"
+dependencies = [
+    {core},  # a comment
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+{extra}
+
+[tool.setuptools]
+packages = ["odyn"]
+"""
+
+
+def test_the_packages_are_read_from_the_project():
+    from odyn.app.update import requirements
+
+    text = (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    found = requirements(text)
+    assert "numpy" in found[""] and found["gui"] == ("PySide6",)
+    assert "pymmcore-plus" in found["rig"]
 
 
 def test_nothing_is_pulled_when_it_is_not_safe(clones, tmp_path):

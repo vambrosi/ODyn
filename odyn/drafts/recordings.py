@@ -88,13 +88,14 @@ def finish_camera(
     1. convert the raw frames into videos and a table (`camera_video`), in
     `camera_local`; adds `converted`, `videos`, `table`, `ok`, `problems`;
     2. copy those to `camera_share` (as `copy_to_share`); adds `copied`;
-    3. delete the raw frames, now that the videos are on the share; adds
-    `raw_deleted`.
+    3. delete the raw frames, now that the videos are on the share, if every
+    video has all the frames of its burst; adds `raw_deleted`.
 
     Raises where it stopped (`OSError`, or `CameraVideoError` when the
-    frames cannot be placed, which leaves the raw frames as they are).
+    frames cannot be placed or a video came out short, which leaves the raw
+    frames as they are).
     """
-    from ..camera_video import convert, table_name
+    from ..camera_video import CameraVideoError, convert, short_videos, table_name
 
     camera = dict(record["camera"])
     local = Path(record["local"])
@@ -126,6 +127,13 @@ def finish_camera(
 
     if not camera.get("raw_deleted"):
         raw = Path(camera["raw"])
+        short = short_videos(camera_local(record) / camera["table"])
+
+        if short:
+            raise CameraVideoError(
+                f"the videos of bursts {short} are missing frames, so the raw "
+                f"frames are kept in '{raw}'"
+            )
 
         if raw.exists():
             shutil.rmtree(raw)
@@ -189,8 +197,6 @@ def sync_pending(
 
     Returns what could not be done, as `{part: why}`.
     """
-    from ..camera_video import CameraVideoError
-
     failed: dict[str, str] = {}
 
     for entry in draft.parts:
@@ -219,10 +225,13 @@ def sync_pending(
                         draft.update_recording(name, record["file"], copied=_now())
 
                     if camera and not camera.get("raw_deleted"):
+                        # Any error, a TIFF cut short by a crash say, is a
+                        # failure of this part, which a forced Submit passes
                         try:
                             finish_camera(main_folder, record, note)
-                        except (OSError, CameraVideoError) as error:
-                            failed[name] = f"camera videos of {record['file']}: {error}"
+                        except Exception as error:
+                            why = str(error) or type(error).__name__
+                            failed[name] = f"camera videos of {record['file']}: {why}"
 
             except OSError as error:
                 failed[name] = f"{record['file']}: {error}"

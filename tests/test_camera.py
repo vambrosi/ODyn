@@ -266,6 +266,26 @@ def test_a_camera_in_use_or_that_never_starts_says_so(rig, tmp_path):
     assert rig.properties["TriggerMode"] == "Off" and not camera.recording
 
 
+def test_two_threads_opening_at_once_share_one_core(rig, tmp_path, monkeypatch):
+    # A slow load, so both threads are inside `open` together
+    load = Core.loadSystemConfiguration
+    monkeypatch.setattr(
+        Core,
+        "loadSystemConfiguration",
+        lambda core, path: time.sleep(0.2) or load(core, path),
+    )
+    camera = MicroManagerCamera(tmp_path / "rig.cfg")
+    threads = [threading.Thread(target=camera.open) for _ in range(2)]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    assert [entry[0] for entry in rig.log].count("core") == 1
+
+
 def test_the_camera_settings_keep_the_rest_of_the_file(tmp_path):
     path = tmp_path / "settings.json"
     assert camera_settings(path) == {}

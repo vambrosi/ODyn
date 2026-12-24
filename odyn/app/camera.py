@@ -227,6 +227,7 @@ class MicroManagerCamera:
         self._reader: None | threading.Thread = None
         self._ending = threading.Event()  # set: empty the buffer, then end
         self._failure: None | Exception = None  # what stopped the reader
+        self._opening = threading.Lock()  # one core, whoever opens first
 
     @property
     def frames_saved(self) -> int:
@@ -251,11 +252,14 @@ class MicroManagerCamera:
     def open(self) -> None:
         """
         Load the configuration, unless done already, and check that the
-        camera can follow the frame clock (`TRIGGER`).
+        camera can follow the frame clock (`TRIGGER`). Two threads opening at
+        once (the window and a Start, say) get the same core.
         """
-        if self._core is not None:
-            return
+        with self._opening:
+            if self._core is None:
+                self._open()
 
+    def _open(self) -> None:
         # Its events through psygnal: with a Qt app running, pymmcore-plus
         # would use Qt for them, through qtpy, which ODyn does not need
         os.environ.setdefault(SIGNALS_KEY, "psygnal")

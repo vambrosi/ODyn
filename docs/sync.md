@@ -21,9 +21,10 @@ keeps of them.
 For example `20261218/m442/e1/sync/m442_e1_2026-12-18_14-02-11.h5`, where
 `<start>` is when the recording started (the clock of the olfactometer PC).
 An experiment has one sync file in use, one replaced by a later recording is
-renamed `.replaced-<name>`, its videos and table too, which every reader in
-ODyn passes over. They are kept only if needed, deleting them loses nothing
-ODyn uses.
+renamed `.replaced-<name>`, which every reader in ODyn passes over. The sync
+file is renamed as the new recording starts (or at Submit, if it was not on
+the share yet), and its videos and table at Submit, once they are on the
+share. They are kept only if needed, deleting them loses nothing ODyn uses.
 
 The app writes the file on the olfactometer PC first and copies it to the
 share at Stop, so a file on the share is complete.
@@ -147,10 +148,13 @@ ok, frame = video.read()  # BGR; the three channels are the same gray
 - **Placing frames.** The camera saves its frames in the order it takes them
   and the file has a strobe for each, so the frames saved are the strobes,
   in order. When their numbers differ, no frame can be placed, and the app
-  writes no video (the raw frames stay on the olfactometer PC).
-- **Pixels.** H.264 (`yuv420p`, CRF 18), 8 bits. The Mako takes 12, and the
-  lowest 4 are dropped: a fixed shift, never a stretch, so brightness
-  compares across frames and videos. The image is the ROI of
+  writes no video. The raw frames then stay on the olfactometer PC, as
+  they do when a video came out short. Otherwise they are deleted once the
+  videos are on the share.
+- **Pixels.** H.264 (`yuv420p`, CRF 18), 8 bits. The rig records 8 bits
+  (`camera_bit_depth`), which the videos keep as they are. A camera set to
+  more would lose its lowest bits, a fixed shift, never a stretch, so
+  brightness compares across frames and videos. The image is the ROI of
   `camera_roi`, less its last column if the width is odd and its last row
   if the height is (H.264 needs even sides).
 - **Rate.** Each video plays at the frame rate of its burst; the time of a

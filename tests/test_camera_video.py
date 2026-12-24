@@ -213,6 +213,41 @@ def test_camera_frames_that_cannot_be_placed_are_kept_and_reported(tmp_path):
     assert raw.is_dir() and list(camera_pending(draft)) == ["e1"]
 
 
+def test_a_short_video_keeps_the_raw_frames(tmp_path, monkeypatch):
+    import odyn.camera_video as camera_video
+
+    write = camera_video._write_video
+    monkeypatch.setattr(camera_video, "_write_video", lambda *args: write(*args) - 3)
+    draft, record = recorded(tmp_path, acquisitions=2, camera_misses=((1, 5),))
+
+    # The videos go to the share, but the frames they lack are only raw
+    failed = sync_pending(tmp_path / "share", draft)
+    assert "the videos of bursts [0, 1] are missing frames" in failed["e1"]
+    camera = draft.recordings("e1")[0]["camera"]
+    assert camera["copied"] and not camera.get("raw_deleted")
+    assert Path(record["camera"]["raw"]).is_dir()
+
+    # A burst keeps both of its problems
+    assert camera["problems"][1] == (
+        "burst 1: 20 2P frames but 19 camera frames; " "the video has 16 frames, not 19"
+    )
+
+
+def test_any_camera_error_is_a_failure_submit_can_pass(tmp_path, monkeypatch):
+    import odyn.camera_video as camera_video
+
+    def cut_short(*args):
+        raise ValueError("failed to read 2542 bytes, got 2342")
+
+    monkeypatch.setattr(camera_video, "convert", cut_short)
+    draft, record = recorded(tmp_path, acquisitions=1)
+
+    failed = sync_pending(tmp_path / "share", draft)
+    assert "failed to read" in failed["e1"]
+    assert draft.recordings("e1")[0]["copied"]  # the sync file went
+    assert Path(record["camera"]["raw"]).is_dir()
+
+
 def test_a_replaced_recording_hides_its_camera_videos(tmp_path):
     draft, record = recorded(tmp_path, acquisitions=1)
     main = tmp_path / "share"

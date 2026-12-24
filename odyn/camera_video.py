@@ -40,7 +40,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from .shared import atomic_write, write_json
+from .shared import atomic_write, read_json, write_json
 from .sync import SyncBlock, decode
 from .utils import Object, logger
 
@@ -113,17 +113,22 @@ def convert(sync_path: Path, raw: Path, out: Path) -> Object:
                 fps = 1 / (burst.frame_period_s or usual)
                 written = _write_video(out / name, frames, indices, fps, bits)
                 row.update(video=name, video_frames=written, fps=round(fps, 4))
-
-                if written != burst.camera_frames:
-                    row["problem"] = (
-                        f"the video has {written} frames, not {burst.camera_frames}"
-                    )
+            problems = []
 
             if burst.camera_frames != burst.frame_count:
-                row["problem"] = (
+                problems.append(
                     f"{burst.frame_count} 2P frames but {burst.camera_frames} "
                     "camera frames"
                 )
+
+            if burst.camera_frames and row["video_frames"] != burst.camera_frames:
+                problems.append(
+                    f"the video has {row['video_frames']} frames, "
+                    f"not {burst.camera_frames}"
+                )
+
+            if problems:
+                row["problem"] = "; ".join(problems)
 
             rows.append(row)
 
@@ -154,6 +159,18 @@ def convert(sync_path: Path, raw: Path, out: Path) -> Object:
     )
 
     return table
+
+
+def short_videos(table_path: Path) -> list[int]:
+    """
+    The bursts (`sync_block`) whose video lacks frames of the burst, by the
+    table at `table_path`. Those frames are only in the raw ones then.
+    """
+    return [
+        row["sync_block"]
+        for row in read_json(table_path)["bursts"]
+        if row["camera_frames"] and row.get("video_frames") != row["camera_frames"]
+    ]
 
 
 def _row(burst: SyncBlock, fragment: bool) -> Object:

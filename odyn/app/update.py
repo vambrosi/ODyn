@@ -11,8 +11,10 @@ It only updates when that is safe, and otherwise says why in the log:
 
 Git never asks for a password here (`GIT_TERMINAL_PROMPT=0`) and is stopped
 after `TIMEOUT_S`, so no network, or a slow one, never keeps the app from
-opening. When an update changes `pyproject.toml` (new packages, say), the
-app says to run `pip install` rather than installing anything itself.
+opening. When an update changes the packages this installation needs (in
+`pyproject.toml`: those of ODyn, and of the extras installed here, see
+`needs_install`), the app says to run `pip install` rather than installing
+anything itself.
 
 Off with `--no-update` or `ODYN_NO_UPDATE=1`.
 
@@ -21,7 +23,9 @@ No Qt in here: it runs before the app is imported.
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
+import re
 import subprocess
 import sys
 
@@ -47,7 +51,8 @@ class Update:
     reason: str = ""
     commit: str = ""  # the short commit now checked out, once updated
     date: str = ""  # and its date
-    dependencies: bool = False  # `pyproject.toml` changed
+    dependencies: bool = False  # what this installation needs changed
+    extras: tuple[str, ...] = ()  # the extras installed here (`gui`, say)
 
 
 def clone_folder() -> None | Path:
@@ -105,6 +110,11 @@ def update(root: Path, branch: str = BRANCH, timeout: float = TIMEOUT_S) -> Upda
             return Update(reason=f"the clone has commits not on origin/{branch}")
 
         changed = _git(root, "diff", "--name-only", old, new).splitlines()
+        needs, extras = False, ()
+
+        if "pyproject.toml" in changed:
+            needs, extras = needs_install(_pyproject(root, old), _pyproject(root, new))
+
         _git(root, "merge", "--ff-only", "--quiet", new)
         commit, date = _git(root, "log", "-1", "--format=%h %cs").split()
 
@@ -112,11 +122,76 @@ def update(root: Path, branch: str = BRANCH, timeout: float = TIMEOUT_S) -> Upda
             updated=True,
             commit=commit,
             date=date,
-            dependencies="pyproject.toml" in changed,
+            dependencies=needs,
+            extras=extras,
         )
 
     except RuntimeError as error:
         return Update(reason=str(error))
+
+
+def needs_install(old: str, new: str) -> tuple[bool, tuple[str, ...]]:
+    """
+    Whether going from the `pyproject.toml` text `old` to `new` changes what
+    this installation needs, and the extras it has. An extra counts as
+    installed when every package `old` lists for it is; a change to one
+    that is not (the `rig` extra off the rig, say) needs nothing here.
+    """
+    before, after = requirements(old), requirements(new)
+    extras = tuple(
+        name
+        for name, packages in before.items()
+        if name and all(_installed(package) for package in packages)
+    )
+    needs = before.get("", ()) != after.get("", ()) or any(
+        before[name] != after.get(name, ()) for name in extras
+    )
+
+    return needs, tuple(name for name in extras if name in after)
+
+
+def requirements(text: str) -> dict[str, tuple[str, ...]]:
+    """
+    The packages a `pyproject.toml` lists: ODyn's own under `""`, and each
+    optional extra under its name. Read by hand, as `tomllib` is only in
+    Python 3.11, so only lists of quoted names are understood.
+    """
+    found: dict[str, tuple[str, ...]] = {}
+    sections = re.split(r"^\[([^\]]+)\]\s*$", text, flags=re.M)
+
+    for title, body in zip(sections[1::2], sections[2::2]):
+        body = re.sub(r"#.*", "", body)
+        lists = re.finditer(r"^([\w-]+)\s*=\s*\[(.*?)\]", body, flags=re.M | re.S)
+
+        for match in lists:
+            key, packages = match[1], tuple(re.findall(r'"([^"]+)"', match[2]))
+
+            if title == "project" and key == "dependencies":
+                found[""] = packages
+            elif title == "project.optional-dependencies":
+                found[key] = packages
+
+    return found
+
+
+def _installed(requirement: str) -> bool:
+    """Whether the package of `requirement` (`numpy>=2`, say) is installed."""
+    name = re.match(r"[A-Za-z0-9._-]+", requirement)
+
+    try:
+        importlib.metadata.distribution(name[0] if name else requirement)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+    return True
+
+
+def _pyproject(root: Path, commit: str) -> str:
+    """`pyproject.toml` as it is at `commit` (empty if it has none)."""
+    try:
+        return _git(root, "show", f"{commit}:pyproject.toml")
+    except RuntimeError:
+        return ""
 
 
 def update_and_restart(argv: list[str]) -> None:
@@ -140,9 +215,10 @@ def update_and_restart(argv: list[str]) -> None:
     os.environ[UPDATED_ENV] = f"{result.commit} ({result.date})"
 
     if result.dependencies:
+        extras = f"[{','.join(result.extras)}]" if result.extras else ""
         os.environ[NOTE_ENV] = (
             "This update changed what ODyn needs installed. Close the app and run "
-            f'pip install -e "{root}[gui]" in the caiman environment'
+            f'pip install -e "{root}{extras}" in the caiman environment'
         )
 
     command = [sys.executable, "-m", "odyn.app", *argv]

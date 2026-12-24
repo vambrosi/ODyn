@@ -528,6 +528,15 @@ class RecorderPane(QWidget):
             )
             return
 
+        # The camera window records the camera, once the camera opened
+        if self.camera_shown and not self.camera_window.ready:
+            self.context.report(
+                "Recorder",
+                "The camera is not ready\n(wait for Live, or close the camera "
+                "window to record without the camera)",
+            )
+            return
+
         earlier = Draft.latest(entry)
 
         if earlier is not None and not self.context.confirm(

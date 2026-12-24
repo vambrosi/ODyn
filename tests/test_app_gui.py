@@ -6,6 +6,7 @@ file where `submit` will look for it.
 """
 
 import os
+import threading
 import time
 
 from pathlib import Path
@@ -110,6 +111,18 @@ class NoCamera(SimulatedCamera):
 
     def arm(self, folder, name):
         raise CameraError("No Micro-Manager on port 4827")
+
+
+class SlowCamera(SimulatedCamera):
+    """A camera that opens only once `opening` is set."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.opening = threading.Event()
+
+    def open(self) -> None:
+        self.opening.wait(10)
+        super().open()
 
 
 def open_window(tmp_path, camera=None):
@@ -855,6 +868,36 @@ def test_a_camera_that_does_not_start_asks_to_record_without_it(
         wait_until(lambda: not recorder.copier.running)
 
     finally:
+        next(generator, None)
+
+
+def test_start_waits_for_the_camera_to_open(app, tmp_path):
+    camera = SlowCamera(rate=200.0)
+    generator = open_window(tmp_path, camera)
+    window = next(generator)
+
+    try:
+        # While the window opens the camera, Start says to wait
+        recorder = recorder_on_e1(window, tmp_path)
+        recorder.show_camera()
+        assert recorder.camera_shown and not recorder.camera_window.ready
+        recorder.start()
+        assert "camera is not ready" in window.context.last_report[1]
+        assert recorder.recording is None and recorder._arming is None
+        assert window.sessions.current.recordings("e1") == []
+
+        # Once it is open, Start records it
+        camera.opening.set()
+        shown = camera_open(recorder)
+        recorder.start()
+        wait_until(lambda: recorder.recording is not None)
+        assert recorder._camera_on and camera.recording
+        recorder.stop()
+        wait_until(lambda: not recorder._camera_on and not recorder.copier.running)
+        assert shown.isVisible() and not camera.recording
+
+    finally:
+        camera.opening.set()
         next(generator, None)
 
 

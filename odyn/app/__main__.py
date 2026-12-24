@@ -9,8 +9,8 @@ For trying the app without the rig, the recorder can take a stand-in for the
 DAQ: `--simulate` (invented signals) or `--replay FILE [--speed X]` (a sync
 file recorded on the rig, played back X times faster than it was recorded).
 Both record a simulated pupil camera too; otherwise the camera is the one
-`settings.json` in `~/.odyn` names (`app.camera`), when `pymmcore-plus` is
-installed.
+`settings.json` in `~/.odyn` names (`app.camera`), when the `rig` extras for
+it are installed (`RIG_CAMERA_MODULES`).
 """
 
 from __future__ import annotations
@@ -21,10 +21,14 @@ import sys
 
 from pathlib import Path
 
+# What the pupil camera needs: pymmcore-plus to run it, imageio-ffmpeg to make
+# its videos
+RIG_CAMERA_MODULES = ("pymmcore_plus", "imageio_ffmpeg")
+
 
 def _rig_camera():
-    """The camera `settings.json` names, if any and pymmcore-plus is here."""
-    if importlib.util.find_spec("pymmcore_plus") is None:
+    """The camera `settings.json` names, if any and its `rig` extras are here."""
+    if any(importlib.util.find_spec(name) is None for name in RIG_CAMERA_MODULES):
         return None
 
     from .camera import CONFIG_KEY, EXPOSURE_KEY, FOLDER_KEY, SETTINGS_FILE
