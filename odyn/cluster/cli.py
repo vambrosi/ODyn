@@ -19,8 +19,10 @@ from .mcor import (
     mcor_backfill,
     run_mcor_sweep,
     run_mcor_test,
+    run_prepare,
     submit_mcor_sweep,
     submit_mcor_test,
+    submit_prepare,
     submit_traces,
 )
 from .messages import REQUESTABLE, send_request
@@ -72,6 +74,20 @@ def main(argv: None | list[str] = None) -> int:
     commands.add_parser("stop", help="stop the chain of ticks")
     commands.add_parser("status", help="last tick, queue and requests")
     commands.add_parser("qc-view", help="rebuild the QC page's view (qc.json)")
+
+    prepare = commands.add_parser(
+        "prepare",
+        help="submit the first step of motion correction of a group as a job",
+    )
+    prepare.add_argument("--group", type=int, required=True)
+    prepare.add_argument(
+        "--user", help="whose it is (default: who added the experiment)"
+    )
+    prepare.add_argument("--dry-run", action="store_true", help="only show the job")
+
+    prepared = commands.add_parser("run-prepare", help="what the prepare job runs")
+    prepared.add_argument("--group", type=int, required=True)
+    prepared.add_argument("--user", required=True)
 
     test = commands.add_parser(
         "mcor-test", help="submit a test motion correction of a group as a job"
@@ -221,6 +237,19 @@ def main(argv: None | list[str] = None) -> int:
 
     elif args.command == "qc-view":
         write_qc_view(Database(args.main_folder, project=args.project))
+
+    elif args.command == "prepare":
+        submit_prepare(
+            args.main_folder,
+            args.project,
+            args.group,
+            user=args.user,
+            dry_run=args.dry_run,
+        )
+
+    elif args.command == "run-prepare":
+        path = run_prepare(args.main_folder, args.project, args.group, args.user)
+        print(f"Wrote {path}")
 
     elif args.command == "mcor-test":
         submit_mcor_test(

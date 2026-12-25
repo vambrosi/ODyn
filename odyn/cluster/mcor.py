@@ -7,6 +7,7 @@ Cellpose candidates after an approval.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import subprocess
 
@@ -24,6 +25,7 @@ from .config import (
     ClusterConfig,
     JOBS_FOLDER,
     MCOR_FOLDER,
+    PREPARE_STEP,
     SWEEPS_FOLDER,
     TIME_FORMAT,
     TickReport,
@@ -487,6 +489,93 @@ def run_mcor_test(
     return db.groups[group_id].test_motion_correction(whole=whole, **given)
 
 
+def submit_prepare(
+    main_folder: str | Path,
+    project: None | str,
+    group_id: int,
+    *,
+    user: None | str = None,
+    dry_run: bool = False,
+) -> None | str:
+    """
+    Submit the first step of motion correction of `group_id`
+    (`Group.prepare_mcor`) as a job, recorded as `user`'s: by default whoever
+    added the experiment. It reads the raw TIFFs and writes videos, with
+    `prepare_cpus`, `prepare_memory` and `prepare_time`, and no scratch disk.
+    Writes the script to `jobs/` and the job to
+    `mcor/<group_id>/prepare-<n>.json` (`n` counts the jobs sent). Returns
+    the job id (`None` in a dry run, which only writes and shows the script).
+    """
+    db = Database(main_folder, project=project)
+
+    if user is None:
+        user = experiment_owner(db, group_id)
+
+    config = ClusterConfig.read(main_folder)
+    job_id = _submit_group_job(
+        main_folder,
+        project,
+        group_id,
+        user=user,
+        kind=PREPARE_STEP,
+        what="preparation for motion correction",
+        commands=("run-prepare",),
+        dry_run=dry_run,
+        resources={
+            "time": config.prepare_time,
+            "cpus": config.prepare_cpus,
+            "memory": config.prepare_memory,
+            "scratch": False,
+        },
+    )
+
+    if job_id is not None:
+        write_json(
+            _new_job_record(main_folder, project, group_id, PREPARE_STEP),
+            {
+                "step": PREPARE_STEP,
+                "group_id": group_id,
+                "path": group_paths(db, group_id),
+                "job_id": job_id,
+                "user": user,
+                "submitted_at": datetime.now().strftime(TIME_FORMAT),
+                "state": "pending",
+            },
+        )
+
+    return job_id
+
+
+def _new_job_record(
+    main_folder: str | Path, project: None | str, group_id: int, step: str
+) -> Path:
+    """
+    Where the next job of `step` of `group_id` is recorded:
+    `mcor/<group_id>/<step>-<n>.json`, with `n` one more than the last.
+    """
+    folder = cluster_folder(main_folder, project) / MCOR_FOLDER / str(group_id)
+    sent = [
+        int(found[1])
+        for path in folder.glob(f"{step}-*.json")
+        if (found := re.fullmatch(rf"{re.escape(step)}-(\d+)\.json", path.name))
+    ]
+
+    return folder / f"{step}-{max(sent, default=0) + 1}.json"
+
+
+def run_prepare(
+    main_folder: str | Path, project: None | str, group_id: int, user: str
+) -> Path:
+    """
+    What the job of `submit_prepare` runs: `Group.prepare_mcor`, with
+    `by_condition`, recorded as `user`. Returns the path of `prepare.json`.
+    """
+    db = Database(main_folder, project=project, user=user)
+    config = ClusterConfig.read(main_folder)
+
+    return db.groups[group_id].prepare_mcor(by_condition=config.by_condition)
+
+
 def submit_cellpose(
     main_folder: str | Path,
     project: None | str,
@@ -551,11 +640,14 @@ def _submit_group_job(
     what: str,
     commands: tuple[str, ...],
     dry_run: bool,
+    resources: None | dict[str, Any] = None,
 ) -> None | str:
     """
     One job that runs the odyn `commands` on group `group_id` in turn, as
     `user`: the script `jobs/<kind>-g<id>.sh`, the job named
-    `odyn-<kind>-<project>-g<id>`. Its job id, or `None` in a dry run.
+    `odyn-<kind>-<project>-g<id>`, with `resources` (`_mcor_script` options;
+    by default the time of a whole correction, as it reads every
+    acquisition, and nothing on scratch). Its job id, or `None` in a dry run.
     """
     db = Database(main_folder, project=project)
     config = ClusterConfig.read(main_folder)
@@ -578,9 +670,7 @@ def _submit_group_job(
             name=f"odyn-{kind}-{project or 'main'}-g{group_id}",
             about=f"{what[:1].upper()}{what[1:]} of {where} for {user}",
             command="\n".join(shlex.join(step) for step in steps),
-            # It reads every acquisition, as a whole correction does
-            time=config.whole_time,
-            disk_gb=1,  # nothing goes to scratch
+            **(resources or {"time": config.whole_time, "disk_gb": 1}),
         )
     )
     job_id = _sbatch([str(script)], dry_run)

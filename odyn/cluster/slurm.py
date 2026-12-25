@@ -77,31 +77,48 @@ def _mcor_script(
     command: str,
     time: str,
     disk_gb: None | int = None,
+    cpus: None | int = None,
+    memory: None | str = None,
+    scratch: bool = True,
 ) -> str:
     """
     A job script that runs `command` with caiman's files on scratch
-    (`disk_gb` of it, `mcor_disk_gb` by default), on no node of
-    `exclude_nodes`, charged to `account` and `qos` when set.
+    (`disk_gb` of it, `mcor_disk_gb` by default; none without `scratch`),
+    with `cpus` cores and `memory` (`mcor_cpus` and `mcor_memory` by
+    default), on no node of `exclude_nodes`, charged to `account` and `qos`
+    when set.
     """
     logs = cluster_folder(Path(main_folder).resolve(), project) / JOBS_FOLDER
     exclude = (
         f"#SBATCH --exclude={config.exclude_nodes}\n" if config.exclude_nodes else ""
     )
+    disk = f"#SBATCH --gres=disk:{disk_gb or config.mcor_disk_gb}\n" if scratch else ""
+    note = (
+        "# caiman's temporary files go to the node's scratch disk, removed however "
+        "the\n# job ends.\n"
+        if scratch
+        else ""
+    )
+    temporary = (
+        f'export CAIMAN_TEMP="{config.scratch}/${{SLURM_JOB_ID}}"\n'
+        'mkdir -p "$CAIMAN_TEMP"\n'
+        "trap 'rm -rf \"$CAIMAN_TEMP\"' EXIT\n"
+        if scratch
+        else ""
+    )
+    where = ", temporary files in $CAIMAN_TEMP" if scratch else ""
 
     return f"""#!/bin/bash
 #SBATCH --partition={config.partition}
 {_charged_to(config)}#SBATCH --job-name={name}
 #SBATCH --output={logs}/%x-%j.out
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task={config.mcor_cpus}
-#SBATCH --mem={config.mcor_memory}
+#SBATCH --cpus-per-task={cpus or config.mcor_cpus}
+#SBATCH --mem={memory or config.mcor_memory}
 #SBATCH --time={time}
-#SBATCH --gres=disk:{disk_gb or config.mcor_disk_gb}
-{exclude}
+{disk}{exclude}
 # {about}
-# caiman's temporary files go to the node's scratch disk, removed however the
-# job ends.
-
+{note}
 set -euo pipefail
 
 # What the job writes on the share is the lab's: writable by the group (the
@@ -110,10 +127,7 @@ umask {SHARE_UMASK:04o}
 
 export PYTHONUNBUFFERED=1
 export TQDM_DISABLE=1
-export CAIMAN_TEMP="{config.scratch}/${{SLURM_JOB_ID}}"
-mkdir -p "$CAIMAN_TEMP"
-trap 'rm -rf "$CAIMAN_TEMP"' EXIT
-
+{temporary}
 source "{config.conda_sh}"
 set +u
 conda activate {config.conda_env}
@@ -121,7 +135,7 @@ set -u
 
 echo {shlex.quote(about)}
 echo "{name} as job ${{SLURM_JOB_ID:-none}} on $(hostname)"
-echo "cores    ${{SLURM_CPUS_PER_TASK:-?}}, temporary files in $CAIMAN_TEMP"
+echo "cores    ${{SLURM_CPUS_PER_TASK:-?}}{where}"
 echo "started  $(date --iso-8601=seconds)"
 {command}
 echo "finished $(date --iso-8601=seconds)"

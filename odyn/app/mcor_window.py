@@ -4,14 +4,16 @@ QC page. As the main window: the steps on a bar at the left (Raw check,
 Tests, Final check), a page each, and the tools of the page on a bar at the
 right, each with its shortcut (in its tooltip).
 
-The full run (`full/`, written by the whole correction) has every
-acquisition raw and as corrected and saved, at half size, read from the
-files as they play (too long to hold), with the acquisition shown and the
-plots over every frame. Two steps show it, on the same page:
+The full run (`full/`) has every acquisition raw (from
+`Group.prepare_mcor`) and as corrected and saved (by the whole correction),
+at half size, read from the files as they play (too long to hold), with the
+acquisition shown and the plots over every frame. Two steps show it, on the
+same page:
 
-**Raw check** shows the raw video alone. E excludes the acquisition shown;
-Finished raw check, at the foot of the bar, claims the list (the cluster
-records it as `Group.check_raw`) and goes on to the tests. The window opens on it until
+**Raw check** shows the raw video alone, which is there before any
+correction. E excludes the acquisition shown; Finished raw check, at the
+foot of the bar, claims the list (the cluster records it as
+`Group.check_raw`) and goes on to the tests. The window opens on it until
 the raw check is done.
 
 **Final check** shows raw | corrected, once the picked correction is saved
@@ -301,7 +303,7 @@ class McorWindow(QWidget):
         # Where the experiment's corrected files and reference are, on the share
         self.saved_folder = saved_folder
         self.step = TESTS_STEP
-        self.full_videos: list[Video] = []  # raw, corrected
+        self.full_videos: list[Video] = []  # raw, and corrected once there
         self.full_shown: None | int = None  # the step the full grid is set for
         self.excluded = [int(acq_id) for acq_id in excluded]  # in order
         self.runs: dict[str, Run] = {}  # each tile's run, by the tile's name
@@ -521,24 +523,31 @@ class McorWindow(QWidget):
 
     def set_full(self) -> None:
         """
-        Read the full run from `full/` in the local folder, when there, and
-        open on the step the work is at: the raw check until it is done, the
-        final check once the picked correction is saved, else the tests.
+        Read the full run from `full/` in the local folder, when there (the
+        raw video, and the corrected one for the final check), and open on
+        the step the work is at: the raw check until it is done, the final
+        check once the picked correction is saved, else the tests.
         """
         folder = self.folder / FULL_FOLDER
         raw = next(iter(_videos(folder, "raw")), None)
         corrected = next(iter(_videos(folder, "mcor")), None)
-        there = raw is not None and corrected is not None
-        self.raw_action.setEnabled(there)
-        self.final_action.setEnabled(there and self.final_ready)
+        self.raw_action.setEnabled(raw is not None)
+        self.final_action.setEnabled(
+            raw is not None and corrected is not None and self.final_ready
+        )
 
-        if not there:
+        if raw is None:
             return
 
         self.full_videos = [
-            Video("raw", raw, candidate=False, color=RAW_COLOR, stream=True),
-            Video("corrected", corrected, color=run_color(0), stream=True),
+            Video("raw", raw, candidate=False, color=RAW_COLOR, stream=True)
         ]
+
+        if corrected is not None:
+            self.full_videos.append(
+                Video("corrected", corrected, color=run_color(0), stream=True)
+            )
+
         self.full_shown = None
         self.full_frames = read_frame_map(frame_map_path(raw))
         data = read_summary(folder)
@@ -556,7 +565,7 @@ class McorWindow(QWidget):
             self.full_missing.setText("")
             self.full_x = frame_positions(self.full_frames, data)
 
-        if self.final_ready:
+        if self.final_ready and corrected is not None:
             self.show_step(FINAL_STEP)
         elif not self.raw_checked:
             self.show_step(RAW_STEP)
@@ -720,7 +729,9 @@ class McorWindow(QWidget):
         for grid in (self.grid, self.full_grid):
             grid.pause()
 
-        if step != TESTS_STEP and not self.full_videos:
+        if (step == RAW_STEP and not self.full_videos) or (
+            step == FINAL_STEP and not self._corrected_there()
+        ):
             step = TESTS_STEP
 
         if step != TESTS_STEP and step != self.full_shown:
@@ -886,7 +897,7 @@ class McorWindow(QWidget):
 
         if final_ready is not None and final_ready != self.final_ready:
             self.final_ready = final_ready
-            self.final_action.setEnabled(final_ready and bool(self.full_videos))
+            self.final_action.setEnabled(final_ready and self._corrected_there())
             self._enable()
 
     def raw_check_done(self) -> None:
@@ -897,8 +908,12 @@ class McorWindow(QWidget):
     def final_check(self) -> None:
         """The picked correction is saved: on to the final check."""
         self.final_ready = True
-        self.final_action.setEnabled(bool(self.full_videos))
+        self.final_action.setEnabled(self._corrected_there())
         self.show_step(FINAL_STEP)
+
+    def _corrected_there(self) -> bool:
+        """Whether the full run has its corrected video, for the final check."""
+        return len(self.full_videos) > 1
 
     def _show_details(self, video: None | Video = None) -> None:
         """The numbers of the run under the pointer, else the one focused."""

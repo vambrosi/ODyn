@@ -20,6 +20,8 @@ LOG_FILE = "tick.log"
 STOP_FILE = "STOP"
 SEEN_FILE = "seen.json"
 MCOR_FOLDER = "mcor"
+# The step of motion correction a job record in `mcor/<group_id>/` is of
+PREPARE_STEP = "prepare"
 SWEEPS_FOLDER = "sweeps"
 # The run of a sweep every other run is compared with, and takes the
 # reference and the movie levels from
@@ -116,6 +118,12 @@ class ClusterConfig:
     # correction stopped partway starts over when this changes
     whole_batch_acqs: None | int = None
     scratch: str = "/mnt/scratch"
+    # The first step of motion correction (`submit_prepare`) reads the raw
+    # TIFFs and writes videos, with no scratch disk; the raw video of every
+    # acquisition is in memory while it is written
+    prepare_cpus: int = 2
+    prepare_memory: str = "64G"
+    prepare_time: str = "4:00:00"
     # Nodes motion correction jobs are not sent to, as Slurm writes them
     # ("cnode-07-[21-29],cnode-08-[24-27,29-35]"): caiman ran about 4 times
     # slower on those (2026-11-06), and whole corrections ran out of time.

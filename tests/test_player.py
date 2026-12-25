@@ -573,6 +573,32 @@ def test_without_a_full_run_the_window_opens_on_the_tests(app, tmp_path):
     window.close()
 
 
+def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_path):
+    from odyn.app.mcor_window import FULL_PAGE, McorWindow
+    from odyn.groups import frame_map_path, write_frame_map
+
+    raw = a_video(tmp_path / "full" / "G_e1_raw.avi", frames=6)
+    write_frame_map(frame_map_path(raw), [4, 4, 4, 9, 9, 9], [0, 50, 99] * 2)
+
+    # The raw video alone, nothing to plot yet
+    window = McorWindow("e1", tmp_path, [], print, check_raw=print)
+    assert window.raw_action.isEnabled() and window.raw_action.isChecked()
+    assert window.pages.currentIndex() == FULL_PAGE
+    assert [tile.video.name for tile in window.full_grid.tiles] == ["raw"]
+    assert window.check_action.isVisible() and window.exclude_action.isEnabled()
+    assert "No per-frame numbers" in window.full_missing.text()
+
+    # No final check without the corrected video
+    assert not window.final_action.isEnabled()
+    window.final_check()
+    assert not window.final_action.isEnabled() and window.tests_action.isChecked()
+    window.close()
+
+    window = McorWindow("e1", tmp_path, [], print, final_ready=True)
+    assert window.raw_action.isChecked() and not window.final_action.isEnabled()
+    window.close()
+
+
 def test_acquisitions_are_excluded_on_the_full_run(app, tmp_path):
     from PySide6.QtTest import QTest
 

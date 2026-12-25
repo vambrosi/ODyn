@@ -31,7 +31,9 @@ as each test or sweep job ends;
 - `jobs/` holds the job scripts and their output;
 - `mcor/` has a file per group whose test motion correction was submitted
 (`<group_id>.json`: the job, who it is for, when), so no group is tested twice
-by the tick;
+by the tick, and a folder per group with a record of each job of a step
+of its motion correction (`<group_id>/prepare-<n>.json`: the job, who it is
+for, when, its state);
 - `sweeps/` has a file per group whose sweep of test motion corrections was
 submitted (`g<group_id>.json`: its runs and jobs, see `submit_mcor_sweep`);
 - `STOP` stops the chain (the running tick does not submit the next one).
@@ -46,6 +48,7 @@ python -m odyn.cluster <main_folder> start [--every MINUTES] [--dry-run]
 python -m odyn.cluster <main_folder> stop
 python -m odyn.cluster <main_folder> status
 python -m odyn.cluster <main_folder> request process_sync exp_id=12
+python -m odyn.cluster <main_folder> prepare --group 7 [--dry-run]
 python -m odyn.cluster <main_folder> mcor-test --group 7 [--whole] [--dry-run]
 python -m odyn.cluster <main_folder> mcor-sweep --group 7 --grid grid.json
 python -m odyn.cluster <main_folder> mcor-backfill --batch 4 [--objective 20]
@@ -59,6 +62,8 @@ python -m odyn.cluster <main_folder> cellpose --missing
 python -m odyn.cluster <main_folder> traces --group 7 [--group 8 ...]
 python -m odyn.cluster <main_folder> traces --stale [--submit]
 ```
+`prepare` submits the first step of motion correction of a group as a job
+(`Group.prepare_mcor`: its test acquisitions, reference and raw videos).
 `full-previews` writes the full run's videos of a group corrected before
 they were written (`Group.save_full_previews`), and `full-report` the
 report on every acquisition (`Group.full_report`; `--missing` lists the
@@ -127,10 +132,12 @@ from .mcor import (
     mcor_backfill,
     run_mcor_sweep,
     run_mcor_test,
+    run_prepare,
     submit_cellpose,
     submit_mcor_sweep,
     submit_mcor_test,
     submit_picks,
+    submit_prepare,
     submit_reruns,
     submit_traces,
     sweep_grid_for,
@@ -181,6 +188,7 @@ __all__ = [
     "record_rois",
     "run_mcor_sweep",
     "run_mcor_test",
+    "run_prepare",
     "segmentation_states",
     "send_request",
     "start_chain",
@@ -189,6 +197,7 @@ __all__ = [
     "submit_cellpose",
     "submit_mcor_sweep",
     "submit_mcor_test",
+    "submit_prepare",
     "submit_picks",
     "submit_reruns",
     "submit_traces",

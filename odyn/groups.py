@@ -94,6 +94,7 @@ MCOR_TESTS_FOLDER = "mcor-tests"
 # and the black and white its videos share
 RAW_PREVIEW_FOLDER = "raw"
 RAW_LEVELS_FILE = "levels.json"
+PREPARE_FILE = "prepare.json"  # what `prepare_mcor` wrote, at the top
 FULL_FOLDER = "full"  # the full run: every acquisition, previews and plots
 PARTS_FOLDER = "parts"  # in it: each saved batch's numbers, to resume
 # The edge a report on a correction from before leaves out, without its own
@@ -1674,6 +1675,7 @@ class Group(CallRecorder):
         downsample_ratio: float = 0.03,
         downsample_type: str = "skip",
         raw_of_test: bool = False,
+        parts: None | Sequence[Sequence[int]] = None,
         save_folder: str = r"./movies",
         frame_rate: float = 30,
         q_min: float = 1.0,
@@ -1701,6 +1703,10 @@ class Group(CallRecorder):
         - `downsample_type`: how to drop frames ("average" or "skip")
         - `raw_of_test`: raw movies of the latest test's acquisitions only,
         the same frames as its "test" panel (always so with "test" in `grid`)
+        - `parts`: "raw" or "mcor" movies of these parts only, in order, as
+        `[acq_id, first frame, frames]` (a part that is all of its acquisition
+        is read whole, as a test reads it), so the video shows the frames of
+        a test video
 
         **ALERT:** "average" reads every frame and averages them down, which
         looks less noisy but smooths away residual motion. "skip" (the default)
@@ -1753,6 +1759,9 @@ class Group(CallRecorder):
                 f"but instead got {downsample_type!r}."
             )
 
+        if parts is not None and (raw_of_test or MovieType.TEST.value in grid):
+            raise ValueError("'parts' are of raw or mcor movies, not of a test.")
+
         movie_types = tuple(MovieType(name) for name in grid)
 
         folder = (
@@ -1770,7 +1779,7 @@ class Group(CallRecorder):
 
         movie, frame_acq, frame_in_acq, frame_labels, frames_in = (
             self._load_preview_movie(
-                movie_types, downsample_ratio, downsample_type, raw_of_test
+                movie_types, downsample_ratio, downsample_type, raw_of_test, parts
             )
         )
 
@@ -1827,13 +1836,19 @@ class Group(CallRecorder):
         return path
 
     def _movie_paths(
-        self, movie_types: tuple[MovieType, ...], raw_of_test: bool = False
-    ) -> dict[MovieType, list[tuple[int, Path, None | int]]]:
+        self,
+        movie_types: tuple[MovieType, ...],
+        raw_of_test: bool = False,
+        parts: None | Sequence[Sequence[int]] = None,
+    ) -> dict[MovieType, list[tuple[int, Path, None | int, None | int]]]:
         """
         Every file each panel needs, checked before anything is loaded, as
-        `(acq_id, path, first)`, where `first` is `None` for a whole
-        acquisition and the first frame of a segment of a long one (which a
-        test reads from a copy, see `_pair_with_raw`).
+        `(acq_id, path, first, frames)`. `first` is `None` for a whole
+        acquisition, else where its frames start in the acquisition; `frames`
+        is `None` when `path` has just those frames (a test reads a segment
+        of a long acquisition from a copy, see `_pair_with_raw`), else how
+        many frames of `path` to read from `first` (one of `parts`, see
+        `save_preview_movie`).
 
         This is to do checks upfront, since files can be very slow to load.
         """
@@ -1850,15 +1865,27 @@ class Group(CallRecorder):
                 self._latest_test_movies()
             )
 
-        paths_by_type: dict[MovieType, list[tuple[int, Path, None | int]]] = {}
+        paths_by_type: dict[
+            MovieType, list[tuple[int, Path, None | int, None | int]]
+        ] = {}
 
         for movie_type in movie_types:
             if movie_type == MovieType.TEST:
-                pairs = list(zip(test_acq_ids, test_paths, first_frames))
+                pairs = [
+                    (acq_id, path, first, None)
+                    for acq_id, path, first in zip(
+                        test_acq_ids, test_paths, first_frames
+                    )
+                ]
 
             # A test uses a slice of the raw files, so only pick those
             elif of_test:
-                pairs = list(zip(test_acq_ids, raw_paths, first_frames))
+                pairs = [
+                    (acq_id, path, first, None)
+                    for acq_id, path, first in zip(
+                        test_acq_ids, raw_paths, first_frames
+                    )
+                ]
 
             else:
                 stored = (
@@ -1871,16 +1898,20 @@ class Group(CallRecorder):
                         int(cast(int, acq_id)),
                         self.db.main_folder / cast(str, path),
                         None,
+                        None,
                     )
                     for acq_id, path in stored.items()
                 ]
+
+                if parts is not None:
+                    pairs = self._parts_of(pairs, parts, movie_type)
 
             if not pairs:
                 raise RuntimeError(
                     f"{self!r} has no {movie_type.value} files to put in a movie."
                 )
 
-            missing = [path for _, path, _ in pairs if not path.is_file()]
+            missing = [path for _, path, *_ in pairs if not path.is_file()]
 
             if missing:
                 raise FileNotFoundError(
@@ -1892,15 +1923,45 @@ class Group(CallRecorder):
 
         return paths_by_type
 
+    def _parts_of(
+        self,
+        pairs: list[tuple[int, Path, None | int, None | int]],
+        parts: Sequence[Sequence[int]],
+        movie_type: MovieType,
+    ) -> list[tuple[int, Path, None | int, None | int]]:
+        """
+        The files of `pairs` (every acquisition, see `_movie_paths`) for each
+        of `parts` (`[acq_id, first, frames]`): the whole file for a part
+        that is all of its acquisition, else its frames.
+        """
+        files = {acq_id: path for acq_id, path, _, _ in pairs}
+        counts = self.acquisitions["frame_count"]
+        chosen: list[tuple[int, Path, None | int, None | int]] = []
+
+        for acq_id, first, frames in ((int(a), int(f), int(n)) for a, f, n in parts):
+            if acq_id not in files:
+                raise RuntimeError(
+                    f"{self!r} has no {movie_type.value} file of acquisition {acq_id}."
+                )
+
+            whole = first == 0 and frames == int(counts[acq_id])
+            chosen.append(
+                (acq_id, files[acq_id], *((None, None) if whole else (first, frames)))
+            )
+
+        return chosen
+
     def _load_preview_movie(
         self,
         movie_types: tuple[MovieType, ...],
         downsample_ratio: float,
         downsample_type: str,
         raw_of_test: bool = False,
+        parts: None | Sequence[Sequence[int]] = None,
     ) -> tuple[cm.movie, np.ndarray, np.ndarray, list[str], int]:
         """
-        Load and downsample the movies for `movie_types`, side by side.
+        Load and downsample the movies for `movie_types`, side by side (of
+        `raw_of_test` and `parts` as `save_preview_movie` takes them).
 
         Frames go along time and the types along width, so a two-type grid is
         one movie with the panels next to each other.
@@ -1925,7 +1986,7 @@ class Group(CallRecorder):
         within: list[np.ndarray] = []
         named: list[list[str]] = []
         frames_in = 0
-        paths_by_type = self._movie_paths(movie_types, raw_of_test)
+        paths_by_type = self._movie_paths(movie_types, raw_of_test, parts)
 
         for movie_type in movie_types:
             movie_paths = paths_by_type[movie_type]
@@ -1942,16 +2003,24 @@ class Group(CallRecorder):
             frame_labels: list[str] = []
             total_frames = 0
 
-            for acq_id, path, first in tqdm(
+            for acq_id, path, first, count in tqdm(
                 movie_paths, desc=f"Loading {movie_type.value} movies"
             ):
+                # Some frames of the file (a part of a long acquisition), from
+                # the first of them
+                start = 0 if count is None else int(cast(int, first))
+
                 if downsample_type == "skip":
                     # This should be equal for all acquisitions in the movie.
                     # We recompute every time, though, to always match what the
                     # "else" path would produce.
-                    frames_to_keep, total = _frames_to_keep(path, downsample_ratio)
+                    if count is None:
+                        frames_to_keep, total = _frames_to_keep(path, downsample_ratio)
+                    else:
+                        frames_to_keep = _spread_frames(count, downsample_ratio)
+                        total = count
 
-                    movie = cm.load(path, subindices=frames_to_keep)
+                    movie = cm.load(path, subindices=start + frames_to_keep)
 
                     # Reading a single frame drops the time axis, and the movies
                     # are stacked along it. Happens whenever the ratio is small
@@ -1962,7 +2031,11 @@ class Group(CallRecorder):
                     frame_in_acq.append((first or 0) + np.asarray(frames_to_keep, int))
 
                 else:
-                    movie = cm.load(path)
+                    movie = (
+                        cm.load(path)
+                        if count is None
+                        else cm.load(path, subindices=np.arange(start, start + count))
+                    )
                     total = len(movie)
                     movie = movie.resize(1, 1, downsample_ratio)
                     bins = total / len(movie)
@@ -2162,13 +2235,7 @@ class Group(CallRecorder):
         )
         acquisitions_slice = self.acquisitions.iloc[positions]
 
-        # max_shift_um has to less than size of image (in μm / 4)
-        height_um = self.experiments["height_um"].min()
-        width_um = self.experiments["width_um"].min()
-        max_shift_um = [
-            clamp(max_shift_um[0], 0, height_um / 4),
-            clamp(max_shift_um[1], 0, width_um / 4),
-        ]
+        max_shift_um = self._max_shift_um(max_shift_um)
 
         # Record the values actually used (after GUI overrides, is_test
         # adjustments, and clamping) so the run is reproducible from
@@ -2202,10 +2269,7 @@ class Group(CallRecorder):
             raw_paths = self._segment_files(chosen, raw_paths)
 
         # CaImAn only uses pixels as units, so we make the conversion
-        factor = [
-            height_um / self.experiments["height_px"].min(),
-            width_um / self.experiments["width_px"].min(),
-        ]
+        factor = self._um_per_px()
 
         settings = {
             "border_nan": border_nan,
@@ -3152,6 +3216,141 @@ class Group(CallRecorder):
         self.db._tables.pop("mcor_files", None)
 
     @record_call
+    def prepare_mcor(
+        self,
+        *,
+        test_acqs: int = TEST_ACQS,
+        reference_acqs: int = REFERENCE_ACQS,
+        max_shift_um: list[float] = DEFAULT_MAX_SHIFT_UM,
+        movie_size: float = TEST_MOVIE_SIZE,
+        by_condition: bool = True,
+    ) -> Path:
+        """
+        What every motion correction of the experiment starts from
+
+        **USAGE**
+        ```python
+        group = db.groups[some_index]
+        path = group.prepare_mcor()
+        ```
+
+        Writes, for the tests (`test_motion_correction`) and the final
+        correction to share:
+        - the test acquisitions, spread over the experiment (segments of long
+        ones, see `run_motion_correction`);
+        - the reference every acquisition is aligned to, in `processed/mcor/`
+        of the first experiment (`reference_group_<id>.tif`);
+        - `raw/`, in the test folder of the experiment (`mcor_test_folder`):
+        the raw video of the test acquisitions, the frames every test video
+        shows, with its black and white (`raw/levels.json`);
+        - `full/`, beside it: the raw video of every acquisition, a few
+        frames each, at half size, with its frame map;
+        - `prepare.json`, beside them: the test acquisitions (and segments),
+        the reference (path from the main folder, SHA-1), and each video with
+        its black and white (and for `full/`, its frame map and size).
+
+        It writes only what is missing, and keeps what is there and matches.
+        So a stopped run goes on where it stopped, and an experiment tested
+        before keeps its reference and videos. The test acquisitions stay as
+        first chosen (in `prepare.json`, or in `raw/levels.json` of earlier
+        tests). To choose or build anything again, delete it first. It reads
+        the raw TIFFs only. Returns the path of `prepare.json`.
+
+        **PARAMETERS**
+        - `test_acqs`: how many test acquisitions (segments, for long ones)
+        - `reference_acqs`: how many acquisitions the reference is built from
+        (see `run_motion_correction`)
+        - `max_shift_um`: the largest shift allowed while building the
+        reference
+        - `movie_size`: the size of the raw video of the test acquisitions,
+        from that of the movies (half by default)
+        - `by_condition`: the test acquisitions and the reference from every
+        condition alike (see `run_motion_correction`)
+        """
+        folder = self.mcor_test_folder()
+        path = folder / PREPARE_FILE
+        known = _json_or_empty(path)
+
+        # The test acquisitions of every test of the experiment, once chosen
+        chosen = known or _json_or_empty(folder / RAW_PREVIEW_FOLDER / RAW_LEVELS_FILE)
+
+        if "acq_ids" in chosen:
+            acq_ids = [int(i) for i in chosen["acq_ids"]]
+            segments = chosen.get("segments")
+            logger.info(f"Keeping the test acquisitions {acq_ids}.")
+        else:
+            every = self._segments()
+            cut = [every[i] for i in self._test_segments(test_acqs, by_condition)]
+            acq_ids = [int(self.acquisitions.index[position]) for position, _, _ in cut]
+            segments = self._segment_rows(cut) if self._partial(cut) else None
+
+        reference = self._reference_path()
+
+        if reference.is_file():
+            logger.info(f"Keeping the reference in {reference}")
+        else:
+            limit = um_to_pixels(self._max_shift_um(max_shift_um), self._um_per_px())
+            self._reference_template(reference_acqs, limit, by_condition)
+
+        raw_levels = self._raw_preview(acq_ids, movie_size, segments, from_raw=True)
+
+        # The raw video of every acquisition, with its black and white (from
+        # the call that wrote it, for one written before `prepare.json`)
+        name = self._output_name("raw", "avi")
+        video = folder / FULL_FOLDER / name
+        frames = read_frame_map(frame_map_path(video))
+        levels = (known.get("full") or {}).get("levels")
+
+        if levels is None:
+            earlier = self.latest_output("Group.save_full_previews") or {}
+            levels = earlier.get("levels")
+
+        if (
+            levels is None
+            or not video.is_file()
+            or frames is None
+            or list(dict.fromkeys(frames["acq_id"].tolist()))
+            != [int(i) for i in self.acquisitions.index]
+        ):
+            self.save_preview_movie(
+                grid=["raw"], save_folder=str(video.parent), size=FULL_SIZE, title="raw"
+            )
+            levels = self.preview_levels
+        else:
+            logger.info(f"Keeping the raw video of every acquisition, {video}")
+
+        content = {
+            "group_id": self.group_id,
+            "acq_ids": acq_ids,
+            **({} if segments is None else {"segments": segments}),
+            "reference": {
+                "file": reference.relative_to(self.db.main_folder).as_posix(),
+                "sha1": _sha1(reference),
+            },
+            "raw": {"file": f"{RAW_PREVIEW_FOLDER}/{name}", "levels": raw_levels},
+            "full": {
+                "file": f"{FULL_FOLDER}/{name}",
+                "frame_map": f"{FULL_FOLDER}/{frame_map_path(video).name}",
+                "levels": [float(v) for v in levels],
+                "size": FULL_SIZE,
+            },
+        }
+
+        if content != known:
+            write_json(path, content)
+            self.add_output_file(path)
+
+        self.set_output(
+            {
+                "file": path.relative_to(self.db.main_folder).as_posix(),
+                "acq_ids": acq_ids,
+                **({} if segments is None else {"segments": segments}),
+            }
+        )
+
+        return path
+
+    @record_call
     def test_motion_correction(
         self,
         *,
@@ -3399,13 +3598,16 @@ class Group(CallRecorder):
         acq_ids: list[int],
         size: float,
         segments: None | list[list[int]] = None,
+        *,
+        from_raw: bool = False,
     ) -> list[float]:
         """
         The raw video of the acquisitions of a test (`acq_ids`, the frames
         every test video shows; `segments`, the parts of long ones, as
         `[acq_id, first frame, frames]`) in `raw/` of the experiment test
         folder, written unless there for the same frames, and its black and
-        white, which every test video uses.
+        white, which every test video uses. Read from the files of the test
+        this object ran, or with `from_raw` from the raw files.
         """
         folder = self.mcor_test_folder() / RAW_PREVIEW_FOLDER
         saved = folder / RAW_LEVELS_FILE
@@ -3423,9 +3625,15 @@ class Group(CallRecorder):
         for old in folder.glob("*_raw.*"):
             old.unlink()
 
+        counts = self.acquisitions["frame_count"]
         path = self.save_preview_movie(
             grid=["raw"],
-            raw_of_test=True,
+            raw_of_test=not from_raw,
+            parts=(
+                (segments or [[i, 0, int(counts[i])] for i in acq_ids])
+                if from_raw
+                else None
+            ),
             save_folder=str(folder),
             levels=None,  # its own 1st and 99.5th percentiles
             title="raw",
@@ -3455,6 +3663,24 @@ class Group(CallRecorder):
         folder = mcor_test_folder(self.db, self.group_id, self.acquisitions)
 
         return folder if run is None else folder / run
+
+    def _um_per_px(self) -> list[float]:
+        """The size of a pixel (um), down and across, as caiman takes pixels."""
+        experiments = self.experiments
+
+        return [
+            experiments["height_um"].min() / experiments["height_px"].min(),
+            experiments["width_um"].min() / experiments["width_px"].min(),
+        ]
+
+    def _max_shift_um(self, max_shift_um: Sequence[float]) -> list[float]:
+        """`max_shift_um`, down and across, held to a quarter of the frame."""
+        experiments = self.experiments
+
+        return [
+            clamp(max_shift_um[0], 0, experiments["height_um"].min() / 4),
+            clamp(max_shift_um[1], 0, experiments["width_um"].min() / 4),
+        ]
 
     def _reference_template(
         self, wanted: int, max_shifts, by_condition: bool = True
@@ -5148,8 +5374,21 @@ def read_frame_map(path: Path) -> None | pd.DataFrame:
 
 def _frames_to_keep(path: Path, downsample_ratio: float) -> tuple[np.ndarray, int]:
     """
-    Which frames of `path` to read to downsample it by `downsample_ratio`,
-    and how many frames it has.
+    Which frames of `path` to read to downsample it by `downsample_ratio`
+    (see `_spread_frames`), and how many frames it has.
+    """
+    from caiman.base.movies import get_file_size
+
+    _, frames = get_file_size(path)
+    frames = int(cast(int, frames))
+
+    return _spread_frames(frames, downsample_ratio), frames
+
+
+def _spread_frames(frames: int, downsample_ratio: float) -> np.ndarray:
+    """
+    Which of `frames` frames to keep to downsample them by
+    `downsample_ratio`, evenly spread.
 
     Matches how many frames caiman's `resize` would leave, so that skipping and
     averaging produce movies of the same length. It keeps `int(ratio * frames)`
@@ -5158,14 +5397,9 @@ def _frames_to_keep(path: Path, downsample_ratio: float) -> tuple[np.ndarray, in
     NOTE: this must be an array. `caiman.load` reads a *list* of subindices as
     one index per dimension, so a list would be taken as [time, y, x].
     """
-    from caiman.base.movies import get_file_size
+    keep = max(1, min(frames, int(downsample_ratio * frames)))
 
-    _, frames = get_file_size(path)
-    frames = cast(int, frames)
-
-    keep = max(1, min(int(frames), int(downsample_ratio * frames)))
-
-    return np.linspace(0, frames - 1, keep).round().astype(int), int(frames)
+    return np.linspace(0, frames - 1, keep).round().astype(int)
 
 
 def _draw_label(
@@ -5496,6 +5730,14 @@ def _tiff_shape(path: Path, expected_frames: int) -> tuple[tuple[int, int], int]
             frames = len(tif.pages)
 
     return (height, width), int(frames)
+
+
+def _json_or_empty(path: Path) -> dict:
+    """The JSON object in `path`, or `{}` when there is none to read."""
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return {}
 
 
 def _add_to_json(path: Path, values: dict) -> None:
