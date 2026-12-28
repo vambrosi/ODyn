@@ -1,7 +1,7 @@
 """
-Submitting test motion corrections and sweeps (and what their jobs run),
-whole corrections after a pick, runs asked again, and the mean images and
-Cellpose candidates after an approval.
+Submitting Prepare and the sweeps of test motion corrections (and what
+their jobs run), whole corrections after a pick, runs asked again, and the
+mean images and Cellpose candidates after an approval.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import subprocess
 
 from datetime import datetime
 from pathlib import Path
@@ -35,9 +34,13 @@ from .records import (
     experiment_owner,
     group_objective,
     group_paths,
+    latest_approvals,
     latest_picks,
     latest_reruns,
     mcor_sweep_runs,
+    step_jobs,
+    sweep_tasks,
+    test_name,
 )
 from .slurm import _mcor_script, _odyn_command, _sbatch
 
@@ -68,22 +71,18 @@ def mcor_backfill(
     dry_run: bool = False,
 ) -> list[str]:
     """
-    Correct the next `batch` experiments of the database that were never
-    tested (no test submitted, by the tick or by hand), oldest first, as the
-    tick does a new one: the whole rigid correction (which saves every
-    acquisition, over the files there), or a test when
-    `whole_new_experiments` is off, and a sweep with the grid of the
-    experiment's objective (`sweep_grid_for`). `objective` keeps those
-    through it. Each is recorded as its owner's (`experiment_owner`), whose
-    QC page lists it. Returns what was done (or would be), a line each.
+    Submit Prepare (`submit_prepare`) for the next `batch` experiments of the
+    database without one and not approved, oldest first. The tick then sends
+    the sweep of each once its Prepare finished, as for a new experiment.
+    `objective` keeps those through it. Each is recorded as its owner's
+    (`experiment_owner`), whose QC page lists it. Returns what was done (or
+    would be), a line each.
 
     Run it again for the next batch: what was submitted is not again.
     """
     db = Database(main_folder, project=project)
-    config = ClusterConfig.read(main_folder)
-    whole = config.whole_new_experiments
-    first = "the whole correction" if whole else "a test"
-    folder = cluster_folder(main_folder, project)
+    prepared = step_jobs(main_folder, project, PREPARE_STEP)
+    approved = latest_approvals(db)
     links = db.group_experiments
     sizes = links.index.value_counts()
     paths = db.experiments["exp_path"]
@@ -96,7 +95,7 @@ def mcor_backfill(
     ):
         group_id, where = int(group_id), str(paths[exp_id])
 
-        if sizes[group_id] != 1 or (folder / MCOR_FOLDER / f"{group_id}.json").exists():
+        if sizes[group_id] != 1 or group_id in prepared or group_id in approved:
             continue
 
         seen = group_objective(db, group_id)
@@ -108,36 +107,21 @@ def mcor_backfill(
             waiting += 1
             continue
 
-        grid = sweep_grid_for(config, seen)
         what = f"{where} ({seen}x, group {group_id})"
 
-        if grid is None:
-            done.append(f"{what}: no sweep grid for {seen}x in cluster.json, skipped")
-            continue
-
         if dry_run:
-            done.append(f"{what}: would submit {first} and a sweep")
+            done.append(f"{what}: would submit Prepare")
             sent += 1
             continue
 
         try:
-            job = submit_mcor_test(main_folder, project, group_id, whole=whole)
-            sweep = (
-                submit_mcor_sweep(
-                    main_folder, project, group_id, grid, time=config.sweep_time
-                )
-                if not _sweep_sent(folder, group_id)
-                else None
-            )
+            job = submit_prepare(main_folder, project, group_id)
         except Exception as error:  # said, and the next one is tried
             done.append(f"{what}: {type(error).__name__}: {error}")
             continue
 
         sent += 1
-        done.append(
-            f"{what}: {'whole correction' if whole else 'test'} job {job}"
-            + (f", sweep jobs {sweep[0]} and {sweep[1]}" if sweep else "")
-        )
+        done.append(f"{what}: Prepare job {job}")
 
     if waiting:
         done.append(f"{waiting} more waiting for the next batch")
@@ -152,17 +136,16 @@ def _sweep_sent(folder: Path, group_id: int) -> bool:
     except (OSError, ValueError):
         return False
 
-    return "baseline_job" in sweep
+    return "array_job" in sweep
 
 
 def submit_reruns(
     db: Database, project: None | str, report: TickReport, dry_run: bool
 ) -> None:
     """
-    Submit again the test jobs a `Group.run_again` call asked for, once
-    each: the experiment's own (`CORRECTION_RUN`, with its settings, label
-    and pick), and a sweep's runs (the stopped baseline with every run not
-    finished after it, which waited on it). Each record keeps the call it
+    Submit again the jobs a `Group.run_again` call asked for, once each: the
+    whole correction of the experiment (`CORRECTION_RUN`, with its settings,
+    label and pick), and runs of its sweep. Each record keeps the call it
     ran (`rerun_call_id`), so a call is never run twice.
     """
     folder = cluster_folder(db.main_folder, project)
@@ -176,8 +159,9 @@ def submit_reruns(
             if CORRECTION_RUN in names and sent_path.is_file():
                 sent = read_json(sent_path)
 
-                if sent.get("rerun_call_id") != call_id:
-                    what = f"group {group_id}: {sent.get('label') or 'test'} again"
+                # Only a whole correction: a test is a run of the sweep
+                if sent.get("rerun_call_id") != call_id and sent.get("whole"):
+                    what = f"group {group_id}: {test_name(sent)} again"
 
                     if dry_run:
                         report.tests.append(f"would submit {what}")
@@ -187,7 +171,6 @@ def submit_reruns(
                             project,
                             group_id,
                             user=sent["user"],
-                            whole=bool(sent.get("whole")),
                             settings=sent.get("settings") or None,
                             label=sent.get("label"),
                             pick_call_id=sent.get("pick_call_id"),
@@ -229,62 +212,31 @@ def rerun_sweep(
     main_folder: str | Path, project: None | str, sweep: dict, names: set[str]
 ) -> dict[str, str]:
     """
-    Submit again the runs `names` of `sweep` with its own job script: the
-    baseline as one job, the piecewise runs as an array of their tasks (after
-    the baseline, when it runs again too, with every run not finished). The
-    first sweep's tasks still waiting on a failed baseline are cancelled.
-    Returns each run's new job id.
+    Submit again the runs `names` of `sweep` with its own job script, as one
+    array of their tasks (see `sweep_tasks`). Returns each new job id, by
+    run.
     """
     folder = cluster_folder(main_folder, project)
     script = folder / JOBS_FOLDER / f"mcor-sweep-g{sweep['group_id']}.sh"
-    logs = folder.resolve() / JOBS_FOLDER
-    states = {run: state for run, state in _sweep_states(main_folder, project, sweep)}
-    baseline = BASELINE_RUN in names
     tasks = [
         (task, run["run"])
-        for task, run in enumerate(sweep["runs"], start=1)
-        if run["run"] in names or (baseline and states.get(run["run"]) != "finished")
+        for task, run in enumerate(sweep_tasks(sweep))
+        if run["run"] in names
     ]
-    jobs: dict[str, str] = {}
-    base_job = None
 
-    if baseline:
-        _cancel_waiting(sweep)
-        base_job = _sbatch([str(script)], dry_run=False)
-        jobs[BASELINE_RUN] = str(base_job)
+    if not tasks:
+        return {}
 
-    if tasks:
-        arguments = [
+    array = _sbatch(
+        [
             f"--array={','.join(str(task) for task, _ in tasks)}",
-            f"--output={logs}/%x-%A_%a.out",
-        ]
+            f"--output={folder.resolve() / JOBS_FOLDER}/%x-%A_%a.out",
+            str(script),
+        ],
+        dry_run=False,
+    )
 
-        if base_job is not None:
-            arguments.append(f"--dependency=afterok:{base_job}")
-
-        array = _sbatch([*arguments, str(script)], dry_run=False)
-        jobs |= {run: f"{array}_{task}" for task, run in tasks}
-
-    return jobs
-
-
-def _sweep_states(main_folder, project, sweep: dict) -> list[tuple[str, str]]:
-    """Each run of `sweep` with its state, as `mcor_sweep_runs` has it."""
-    states = {
-        (run["run"], run["state"])
-        for run in mcor_sweep_runs(main_folder, project)
-        if run["group_id"] == int(sweep["group_id"])
-    }
-
-    return sorted(states)
-
-
-def _cancel_waiting(sweep: dict) -> None:
-    """Cancel the sweep's first array, whose tasks wait on its baseline."""
-    try:
-        subprocess.run(["scancel", str(sweep["array_job"])], capture_output=True)
-    except FileNotFoundError:
-        pass
+    return {run: f"{array}_{task}" for task, run in tasks}
 
 
 def submit_picks(
@@ -321,7 +273,6 @@ def submit_picks(
                 project,
                 group_id,
                 user=pick["user"],
-                whole=True,
                 settings=pick["settings"],
                 label=f"{pick['run']} (all)",
                 pick_call_id=pick["call_id"],
@@ -338,14 +289,13 @@ def mcor_test_script(
     group_id: int,
     user: str,
     config: ClusterConfig,
-    whole: bool = False,
     settings: None | dict = None,
     label: None | str = None,
     path: str = "",
 ) -> str:
     """
-    The job script of one test motion correction (see `submit_mcor_test`);
-    `path` is the experiment folder, said in its log.
+    The job script of one whole correction (see `submit_mcor_test`); `path`
+    is the experiment folder, said in its log.
     """
     settings = settings or {}
     command = [
@@ -355,32 +305,25 @@ def mcor_test_script(
         str(group_id),
         "--user",
         user,
-        *(["--whole"] if whole else []),
+        "--whole",
         *(["--settings", json.dumps(settings)] if settings else []),
         *(["--label", label] if label else []),
     ]
-    kind = "piecewise rigid" if settings.get("pw_rigid") else "rigid"
+    pw_rigid = bool(settings.get("pw_rigid"))
     where = f"group {group_id}" + (f" ({path})" if path else "")
-    about = (
-        f"Whole {kind} motion correction of {where} for {user}"
-        if whole
-        else f"Test motion correction of {where} for {user}"
-    )
-
-    if whole:
-        time = config.whole_pw_time if settings.get("pw_rigid") else config.whole_time
-    else:
-        time = config.mcor_time
 
     return _mcor_script(
         main_folder,
         project,
         config,
         name=f"odyn-mcor-{project or 'main'}-g{group_id}",
-        about=about,
+        about=(
+            f"Whole {'piecewise rigid' if pw_rigid else 'rigid'} motion correction "
+            f"of {where} for {user}"
+        ),
         command=shlex.join(command),
-        time=time,
-        disk_gb=config.whole_disk_gb if whole else config.mcor_disk_gb,
+        time=config.whole_pw_time if pw_rigid else config.whole_time,
+        disk_gb=config.whole_disk_gb,
     )
 
 
@@ -390,24 +333,22 @@ def submit_mcor_test(
     group_id: int,
     *,
     user: None | str = None,
-    whole: bool = False,
     settings: None | dict = None,
     label: None | str = None,
     pick_call_id: None | int = None,
     dry_run: bool = False,
 ) -> None | str:
     """
-    Submit a test motion correction of `group_id` (`Group.test_motion_correction`)
-    as its own job, recorded as `user`'s: by default whoever added the group's
-    experiment. With `whole`, the job corrects and saves every acquisition (the
-    final correction, with `whole_time`, or `whole_pw_time` for piecewise
-    rigid, and `whole_disk_gb`) and reports on the test acquisitions.
-    `settings` are the test settings (`CANDIDATE_SETTINGS`; rigid by
-    default), `label` the name on the report, and `pick_call_id` the
-    `pick_mcor_candidate` call it runs.
-    Writes the script to `jobs/` and what was submitted to
-    `mcor/<group_id>.json`. Returns the job id (`None` in a dry run, which only
-    writes and shows the script).
+    Submit a whole correction of `group_id` (`Group.test_motion_correction`
+    with `whole`) as its own job, recorded as `user`'s: by default whoever
+    added the experiment. The job corrects and saves every acquisition (with
+    `whole_time`, or `whole_pw_time` for piecewise rigid, and
+    `whole_disk_gb`) and reports on the test acquisitions. `settings` are
+    the test settings (`CANDIDATE_SETTINGS`; rigid by default), `label` the
+    name on the report, and `pick_call_id` the `pick_mcor_candidate` call it
+    runs. Writes the script to `jobs/` and what was submitted to
+    `mcor/<group_id>.json`. Returns the job id (`None` in a dry run, which
+    only writes and shows the script).
     """
     db = Database(main_folder, project=project)
 
@@ -421,15 +362,7 @@ def submit_mcor_test(
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(
         mcor_test_script(
-            main_folder,
-            project,
-            group_id,
-            user,
-            config,
-            whole,
-            settings,
-            label,
-            path=path,
+            main_folder, project, group_id, user, config, settings, label, path=path
         )
     )
     job_id = _sbatch([str(script)], dry_run)
@@ -445,16 +378,15 @@ def submit_mcor_test(
             "path": path,
             "job_id": job_id,
             "user": user,
-            "whole": whole,
+            "whole": True,
             "settings": settings or {},
             "label": label,
             "pick_call_id": pick_call_id,
             "submitted_at": datetime.now().strftime(TIME_FORMAT),
         },
     )
-    what = "whole test" if whole else "test"
     logger.info(
-        f"Submitted the {what} motion correction of group {group_id} as job {job_id}."
+        f"Submitted the whole motion correction of group {group_id} as job {job_id}."
     )
 
     return job_id
@@ -465,13 +397,12 @@ def run_mcor_test(
     project: None | str,
     group_id: int,
     user: str,
-    whole: bool = False,
     settings: None | dict = None,
     label: None | str = None,
 ) -> Path:
     """
-    What the job runs: the test (`whole`: saving every acquisition,
-    `whole_batch_acqs` at a time when set), with `settings`
+    What the job of `submit_mcor_test` runs: the whole correction,
+    `whole_batch_acqs` at a time when set, with `settings`
     (`CANDIDATE_SETTINGS`), `label` and `by_condition`, recorded as `user`.
     Returns the test folder.
     """
@@ -483,10 +414,10 @@ def run_mcor_test(
     if label:
         given["label"] = label
 
-    if whole and config.whole_batch_acqs:
+    if config.whole_batch_acqs:
         given["batch_acqs"] = int(config.whole_batch_acqs)
 
-    return db.groups[group_id].test_motion_correction(whole=whole, **given)
+    return db.groups[group_id].test_motion_correction(whole=True, **given)
 
 
 def submit_prepare(
@@ -688,23 +619,24 @@ def submit_mcor_sweep(
     main_folder: str | Path,
     project: None | str,
     group_id: int,
-    grid: dict[str, Any],
+    grid: None | dict[str, Any],
     *,
     user: None | str = None,
     time: None | str = None,
     dry_run: bool = False,
-) -> None | tuple[str, str]:
+) -> None | str:
     """
     Submit a sweep of test motion corrections of `group_id`, to compare
-    piecewise rigid settings: a rigid baseline run (named "rigid") as one job,
-    then every piecewise run of `grid` at once as an array job that starts
-    when the baseline ends well. Slurm runs as many as it allows and keeps the
-    rest waiting.
+    piecewise rigid settings: a rigid run (named "rigid") and every
+    piecewise run of `grid` (none without one), all at once as one array
+    job, the rigid run its task 0. Slurm runs as many as it allows and keeps
+    the rest waiting. Refused before `Group.prepare_mcor` ran. The rigid run
+    is left out when the last sweep of the experiment has it finished, which
+    the record then keeps.
 
-    The baseline builds and saves the reference, which the piecewise runs
-    reuse. Every run writes its test video, of the same frames and with the
-    same black and white as the experiment's raw video (in `raw/` of its test
-    folder, written by the first), so all the videos compare. No run writes
+    Every run is a test on the test acquisitions of `prepare_mcor`, aligned
+    to its reference, and writes its test video in the frames and the black
+    and white of its raw video, so all the videos compare. No run writes
     `side_by_side.tif`, and the patches' shifts are kept in `shifts.npz` only
     with `"keep_patch_shifts": true` (for looking into the patches afterwards;
     large at small patches). Each run has its folder in the experiment's test
@@ -712,38 +644,42 @@ def submit_mcor_sweep(
 
     `grid` is (as a JSON file for the command line):
     ```json
-    {"test_acqs": 24, "max_shift_um": [80, 80],
+    {"max_shift_um": [80, 80],
      "runs": [{"strides_um": [128, 128], "overlap_um": [64, 64],
                "max_deviation_um": 6}, ...]}
     ```
     A run is named from its settings (`s128_o64_d6`), or by its own `"run"`.
 
     Writes the job script to `jobs/` and the sweep to `sweeps/g<group>.json`,
-    which the jobs read. Returns the two job ids (`None` in a dry run).
+    which the jobs read. Returns the job id (`None` in a dry run).
     """
-    runs = sweep_runs(grid)
+    grid = grid or {}
+    runs = [{"run": BASELINE_RUN}, *(sweep_runs(grid) if grid else [])]
     db = Database(main_folder, project=project)
 
     if user is None:
         user = experiment_owner(db, group_id)
 
+    db.groups[group_id]._prepared()  # raises before Prepare
     config = ClusterConfig.read(main_folder)
     folder = cluster_folder(main_folder, project)
     sweep = folder / SWEEPS_FOLDER / f"g{group_id}.json"
-    content = {
-        "main_folder": str(Path(main_folder).resolve()),
-        "project": project,
-        "group_id": group_id,
-        "user": user,
-        "test_acqs": int(grid.get("test_acqs", 24)),
-        "max_shift_um": list(grid.get("max_shift_um", [80, 80])),
-        "keep_patch_shifts": bool(grid.get("keep_patch_shifts", False)),
-        # Every run of the sweep on the same acquisitions, whatever
-        # cluster.json says by the time it runs
-        "by_condition": config.by_condition,
-        "runs": runs,
-    }
-    write_json(sweep, content)
+    rigid = next(
+        (
+            run["job_id"]
+            for run in mcor_sweep_runs(main_folder, project)
+            if run["group_id"] == group_id
+            and run["run"] == BASELINE_RUN
+            and run["state"] == "finished"
+        ),
+        None,
+    )
+    first = 0 if rigid is None else 1
+
+    if first == len(runs):
+        raise ValueError(
+            f"Group {group_id} has a finished rigid run, and the grid has no other run."
+        )
 
     name = f"odyn-sweep-{project or 'main'}-g{group_id}"
     command = [
@@ -764,40 +700,51 @@ def submit_mcor_sweep(
                 f"One run of the sweep of group {group_id} "
                 f"({group_paths(db, group_id)}), for {user}"
             ),
-            # Task 0 is the baseline, the array's tasks the piecewise runs
-            command=shlex.join(command) + ' --task "${SLURM_ARRAY_TASK_ID:-0}"',
+            command=shlex.join(command) + ' --task "${SLURM_ARRAY_TASK_ID}"',
             time=time or config.mcor_time,
         )
     )
 
-    logs = folder.resolve() / JOBS_FOLDER
-    baseline = _sbatch([str(script)], dry_run)
-    array = _sbatch(
-        [
-            f"--array=1-{len(runs)}",
-            f"--dependency=afterok:{baseline or '<baseline>'}",
-            f"--output={logs}/%x-%A_%a.out",
-            str(script),
-        ],
-        dry_run,
-    )
+    arguments = [
+        f"--array={first}-{len(runs) - 1}",
+        f"--output={folder.resolve() / JOBS_FOLDER}/%x-%A_%a.out",
+        str(script),
+    ]
 
-    if baseline is None or array is None:
+    # Nothing recorded: the sweep before stays as it is
+    if dry_run:
+        _sbatch(arguments, dry_run)
         print(script.read_text())
         return None
 
-    content |= {
-        "baseline_job": baseline,
-        "array_job": array,
-        "submitted_at": datetime.now().strftime(TIME_FORMAT),
+    content = {
+        "main_folder": str(Path(main_folder).resolve()),
+        "project": project,
+        "group_id": group_id,
+        "user": user,
+        "max_shift_um": list(grid.get("max_shift_um", [80, 80])),
+        "keep_patch_shifts": bool(grid.get("keep_patch_shifts", False)),
+        "runs": runs,
+        # The finished rigid run of the sweep before, as if run again here
+        **(
+            {}
+            if rigid is None
+            else {"reruns": {BASELINE_RUN: rigid}, "states": {rigid: "finished"}}
+        ),
     }
-    write_json(sweep, content)
+    write_json(sweep, content)  # before the jobs read it
+    array = _sbatch(arguments, dry_run)
+    write_json(
+        sweep,
+        content
+        | {"array_job": array, "submitted_at": datetime.now().strftime(TIME_FORMAT)},
+    )
     logger.info(
-        f"Submitted the sweep of group {group_id}: the baseline as job "
-        f"{baseline}, then {len(runs)} piecewise runs as job {array}."
+        f"Submitted the sweep of group {group_id}, {len(runs) - first} runs, as job "
+        f"{array}."
     )
 
-    return baseline, array
+    return array
 
 
 def sweep_runs(grid: dict[str, Any]) -> list[dict[str, Any]]:
@@ -870,30 +817,20 @@ def _short(values: list[float]) -> str:
 
 def run_mcor_sweep(sweep: str | Path, task: int) -> Path:
     """
-    What a sweep's job runs: run `task` of the sweep in `sweep` (0 is the
-    baseline), recorded as the sweep's user. Returns its folder.
+    What a sweep's job runs: run `task` of the sweep in `sweep` (see
+    `sweep_tasks`), recorded as the sweep's user. Returns its folder.
     """
     content = read_json(sweep)
     db = Database(
         content["main_folder"], project=content["project"], user=content["user"]
     )
-    group = db.groups[int(content["group_id"])]
-    common = {
-        "test_acqs": content["test_acqs"],
-        "max_shift_um": content["max_shift_um"],
-        "side_by_side": False,
-        # A sweep from before the setting took the test acquisitions and the
-        # reference over the whole experiment, so its other runs do too
-        "by_condition": bool(content.get("by_condition", False)),
-    }
+    settings = dict(sweep_tasks(content)[task])
+    run = settings.pop("run")
 
-    if task == 0:
-        return group.test_motion_correction(**common, run=BASELINE_RUN)
-
-    return group.test_motion_correction(
-        **common,
-        **content["runs"][task - 1],
+    return db.groups[int(content["group_id"])].test_motion_correction(
+        **settings,
+        run=run,
+        pw_rigid=bool(settings),  # the rigid run has only its name
+        max_shift_um=content["max_shift_um"],
         keep_patch_shifts=bool(content.get("keep_patch_shifts", False)),
-        pw_rigid=True,
-        reuse_reference=True,
     )

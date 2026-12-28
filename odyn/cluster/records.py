@@ -1,5 +1,5 @@
 """
-The records of the test motion corrections (`mcor/`, `sweeps/`) and of
+The records of the jobs of motion correction (`mcor/`, `sweeps/`) and of
 the QC decisions in the database: what was submitted, how each job
 stands, the latest pick, approval and rerun of each group, what an
 approved experiment keeps of its tests, and how far its segmentation is.
@@ -26,6 +26,7 @@ from .config import (
     ENDED,
     JOBS_FOLDER,
     MCOR_FOLDER,
+    PREPARE_STEP,
     SWEEPS_FOLDER,
     TIME_FORMAT,
     TickReport,
@@ -656,9 +657,9 @@ def mcor_tests(main_folder: str | Path, project: None | str = None) -> list[dict
 def mcor_sweep_runs(main_folder: str | Path, project: None | str = None) -> list[dict]:
     """
     Every run of the submitted sweeps (`sweeps/g<group_id>.json`), newest
-    sweep first and its baseline first, each with the sweep's `group_id`,
-    `user` and `submitted_at`, its `run`, `job_id` (`<array>_<task>` for
-    the piecewise runs), and `log` and `state` as `mcor_tests` has them.
+    sweep first and its rigid run first, each with the sweep's `group_id`,
+    `user` and `submitted_at`, its `run`, `job_id` (`<array>_<task>`), and
+    `log` and `state` as `mcor_tests` has them.
     """
     folder = cluster_folder(main_folder, project)
     in_queue = _slurm_jobs()
@@ -668,7 +669,7 @@ def mcor_sweep_runs(main_folder: str | Path, project: None | str = None) -> list
     for path in (folder / SWEEPS_FOLDER).glob("g*.json"):
         sweep = read_json(path)
 
-        if "baseline_job" in sweep:  # not a dry run
+        if "array_job" in sweep:  # its jobs submitted
             sweeps.append(sweep)
 
     runs = []
@@ -695,25 +696,83 @@ def mcor_sweep_runs(main_folder: str | Path, project: None | str = None) -> list
     return runs
 
 
+def sweep_tasks(sweep: dict) -> list[dict]:
+    """
+    The runs of a sweep record by task, the rigid run first (task 0, its
+    name alone). A sweep with a `baseline_job` lists only its piecewise
+    runs, from task 1: its rigid run was a job apart.
+    """
+    runs = list(sweep["runs"])
+
+    return [{"run": BASELINE_RUN}, *runs] if "baseline_job" in sweep else runs
+
+
 def sweep_jobs(sweep: dict) -> list[tuple[str, str]]:
     """
-    A submitted sweep's runs and their jobs, the baseline first: the job that
-    ran it last (`reruns`, see `submit_reruns`), else the first.
+    A submitted sweep's runs and their jobs, the rigid run first: the job
+    that ran it last (`reruns`, see `submit_reruns`), else the first.
     """
     reruns = sweep.get("reruns") or {}
-    jobs = [(BASELINE_RUN, str(sweep["baseline_job"]))] + [
+    jobs = [
         (run["run"], f"{sweep['array_job']}_{task}")
-        for task, run in enumerate(sweep["runs"], start=1)
+        for task, run in enumerate(sweep_tasks(sweep))
     ]
+
+    if "baseline_job" in sweep:  # its rigid run a job apart
+        jobs[0] = (BASELINE_RUN, str(sweep["baseline_job"]))
 
     return [(run, str(reruns.get(run, job_id))) for run, job_id in jobs]
 
 
+def step_jobs(
+    main_folder: str | Path, project: None | str, step: str
+) -> dict[int, dict]:
+    """
+    The last job of `step` (`PREPARE_STEP`) submitted for each group, by
+    group: its record (see `_step_records`), with its `log` and `state` as
+    `mcor_tests` has them.
+    """
+    folder = cluster_folder(main_folder, project)
+    records = _step_records(folder, step)
+    in_queue = _slurm_jobs() if records else None
+    logs = _job_logs(folder) if records else set()
+    jobs = {}
+
+    for group_id, path in records.items():
+        job = read_json(path)
+        log = f"odyn-{step}-{project or 'main'}-g{group_id}-{job['job_id']}.out"
+        job["log"] = folder / JOBS_FOLDER / log if log in logs else None
+        job["state"] = _job_state(
+            str(job["job_id"]), job["log"], in_queue, job.get("state")
+        )
+        jobs[group_id] = job
+
+    return jobs
+
+
+def _step_records(folder: Path, step: str) -> dict[int, Path]:
+    """
+    The record of the last job of `step` of each group in the cluster
+    `folder`: `mcor/<group_id>/<step>-<n>.json`, the highest `n`.
+    """
+    named = re.compile(rf"(\d+)/{re.escape(step)}-(\d+)\.json")
+    last: dict[int, tuple[int, Path]] = {}
+
+    for path in (folder / MCOR_FOLDER).glob(f"*/{step}-*.json"):
+        found = named.fullmatch(f"{path.parent.name}/{path.name}")
+
+        if found and int(found[2]) > last.get(int(found[1]), (0, path))[0]:
+            last[int(found[1])] = (int(found[2]), path)
+
+    return {group_id: path for group_id, (_, path) in sorted(last.items())}
+
+
 def record_job_states(main_folder: str | Path, project: None | str) -> int:
     """
-    Write each test job's state (as `mcor_tests` sees it here, with `squeue`)
-    into its record, so the app, which has no `squeue`, can tell a job that
-    stopped from one still running. Returns how many records changed.
+    Write each job's state (as `mcor_tests` sees it here, with `squeue`)
+    into its record (tests, sweeps, and the last Prepare of each group), so
+    the app, which has no `squeue`, can tell a job that stopped from one
+    still running. Returns how many records changed.
     """
     in_queue = _slurm_jobs()
 
@@ -739,7 +798,7 @@ def record_job_states(main_folder: str | Path, project: None | str) -> int:
     for path in (folder / SWEEPS_FOLDER).glob("g*.json"):
         sweep = read_json(path)
 
-        if "baseline_job" not in sweep:
+        if "array_job" not in sweep:
             continue
 
         name = f"odyn-sweep-{project or 'main'}-g{sweep['group_id']}"
@@ -753,6 +812,16 @@ def record_job_states(main_folder: str | Path, project: None | str) -> int:
 
         if sweep.get("states") != states:
             write_json(path, sweep | {"states": states})
+            changed += 1
+
+    for group_id, path in _step_records(folder, PREPARE_STEP).items():
+        job = read_json(path)
+        name = f"odyn-{PREPARE_STEP}-{project or 'main'}-g{group_id}"
+        log = logs / f"{name}-{job['job_id']}.out"
+        state = _job_state(str(job["job_id"]), log if log.is_file() else None, in_queue)
+
+        if job.get("state") != state:
+            write_json(path, job | {"state": state})
             changed += 1
 
     return changed

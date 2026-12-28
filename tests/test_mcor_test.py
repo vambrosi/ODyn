@@ -1,7 +1,8 @@
 """
-`Group.test_motion_correction`: a test on acquisitions spread over the
-experiment, and the report it leaves, with the stand-in for caiman of
-`conftest` (which copies each TIFF as its "corrected" movie).
+`Group.test_motion_correction`: a test on the acquisitions of Prepare, and
+the report it leaves, the whole correction, and their jobs on the cluster
+(the sweep of tests, the correction after a pick), with the stand-in for
+caiman of `conftest` (which copies each TIFF as its "corrected" movie).
 """
 
 import json
@@ -64,6 +65,24 @@ def a_loop(tmp_path, user="alice") -> tuple[Database, int]:
     return db, int(
         db.group_experiments.index[db.group_experiments["exp_id"] == exp_id][0]
     )
+
+
+def prepared(db, group_id) -> Path:
+    """
+    A `prepare.json` for `group_id`, and its reference, as
+    `Group.prepare_mcor` leaves them, for a submission (which only checks
+    that they are there).
+    """
+    group = db.groups[group_id]
+    reference = group._reference_path()
+    reference.parent.mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(reference, np.zeros((48, 40), np.float32))
+    path = group.mcor_test_folder() / "prepare.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    named = {"file": reference.relative_to(db.main_folder).as_posix()}
+    path.write_text(json.dumps({"group_id": group_id, "reference": named}))
+
+    return path
 
 
 def test_a_final_correction_goes_in_batches_with_one_reference(tmp_path, caiman):
@@ -397,9 +416,8 @@ def test_a_test_leaves_the_files_to_judge_it_by(tmp_path, caiman, monkeypatch):
         lambda *args, **kwargs: titles.append(args[-1]) or plot(*args, **kwargs),
     )
 
-    folder = db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, side_by_side=True
-    )
+    db.groups[group_id].prepare_mcor(test_acqs=4)
+    folder = db.groups[group_id].test_motion_correction(movie=False, side_by_side=True)
 
     name = f"20260304_m1_e1_g{group_id}"
     assert folder == db.files_folder / "cache" / "mcor-tests" / name
@@ -458,12 +476,12 @@ def test_a_test_leaves_the_files_to_judge_it_by(tmp_path, caiman, monkeypatch):
 def test_a_piecewise_run_has_its_own_folder_and_measures_the_patches(tmp_path, caiman):
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
-    base = group.test_motion_correction(test_acqs=4, movie=False)
+    group.prepare_mcor(test_acqs=4)
+    base = group.test_motion_correction(movie=False)
     reference = reference_of(base)
     caiman["template"] = None
 
     folder = group.test_motion_correction(
-        test_acqs=4,
         pw_rigid=True,
         strides_um=[24, 24],
         overlap_um=[12, 12],
@@ -471,7 +489,6 @@ def test_a_piecewise_run_has_its_own_folder_and_measures_the_patches(tmp_path, c
         run="s24_o12_d3",
         movie=False,
         keep_patch_shifts=True,
-        reuse_reference=True,
     )
 
     assert folder == base / "s24_o12_d3"
@@ -495,14 +512,12 @@ def test_a_piecewise_run_has_its_own_folder_and_measures_the_patches(tmp_path, c
 
     # Without asking, the patches are measured but not kept
     folder = group.test_motion_correction(
-        test_acqs=4,
         pw_rigid=True,
         strides_um=[24, 24],
         overlap_um=[12, 12],
         max_deviation_um=3,
         run="lean",
         movie=False,
-        reuse_reference=True,
     )
     shifts = np.load(folder / "shifts.npz")
     assert "patch_dy" not in shifts and shifts["shifts"].shape == (4 * 56, 2)
@@ -512,11 +527,11 @@ def test_a_piecewise_run_has_its_own_folder_and_measures_the_patches(tmp_path, c
 def test_a_filtered_run_filters_the_reference_too(tmp_path, caiman):
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
-    base = group.test_motion_correction(test_acqs=4, movie=False)
+    group.prepare_mcor(test_acqs=4)
+    base = group.test_motion_correction(movie=False)
     reference = reference_of(base)
 
     folder = group.test_motion_correction(
-        test_acqs=4,
         pw_rigid=True,
         strides_um=[24, 24],
         overlap_um=[12, 12],
@@ -525,7 +540,6 @@ def test_a_filtered_run_filters_the_reference_too(tmp_path, caiman):
         run="s24_o12_d3_g4",
         movie=False,
         side_by_side=False,
-        reuse_reference=True,
     )
 
     # caiman filters the frames itself; the reference it gets is filtered
@@ -567,24 +581,24 @@ def test_every_test_video_shares_the_raw_videos_frames_and_levels(
 
     monkeypatch.setattr(Group, "save_preview_movie", save_preview_movie)
 
-    first = group.test_motion_correction(test_acqs=2, run="r1")
-    group.test_motion_correction(test_acqs=2, run="r2")
-
-    # The raw video once, in raw/ of the experiment's tests; each test its own
+    # The raw video once, by Prepare, in raw/ of the tests of the experiment
+    group.prepare_mcor(test_acqs=2)
     raw = group.mcor_test_folder() / "raw"
-    assert [a["grid"] for a in asked] == [["raw"], ["test"], ["test"]]
-    assert asked[0]["save_folder"] == str(raw) and asked[0]["levels"] is None
-    assert [a["levels"] for a in asked[1:]] == [[100.0, 900.0]] * 2
+    assert asked[0]["grid"] == ["raw"] and asked[0]["save_folder"] == str(raw)
+    assert asked[0]["levels"] is None
+    del asked[:]
+
+    # Each test its own, of the same frames, in its black and white
+    first = group.test_motion_correction(run="r1")
+    group.test_motion_correction(run="r2")
+    assert [a["grid"] for a in asked] == [["test"], ["test"]]
+    assert [a["levels"] for a in asked] == [[100.0, 900.0]] * 2
     assert all(a["raw_of_test"] for a in asked)
-    assert [a["title"] for a in asked] == ["raw", "r1", "r2"]
+    assert [a["title"] for a in asked] == ["r1", "r2"]
     saved = json.loads((raw / "levels.json").read_text())
     assert saved["movie_levels"] == [100.0, 900.0] and len(saved["acq_ids"]) == 2
     metrics = json.loads((first / "metrics.json").read_text())
     assert metrics["movie_levels"] == [100.0, 900.0]
-
-    # Other acquisitions: the raw video is written again for them
-    group.test_motion_correction(test_acqs=4, run="r3")
-    assert [a["grid"] for a in asked[3:]] == [["raw"], ["test"]]
 
 
 def test_a_video_takes_the_levels_and_the_title_it_is_given(tmp_path):
@@ -684,7 +698,10 @@ def test_a_test_on_long_acquisitions_runs_on_segments_of_them(
         or write(*args, **kwargs),
     )
 
-    folder = group.test_motion_correction(test_acqs=4)
+    group.prepare_mcor(test_acqs=4)
+    raw_labels = labels[0]  # of the raw video of Prepare
+    del labels[:]
+    folder = group.test_motion_correction()
 
     # Six segments of 500 frames in each grab, and the test runs on two of
     # each, spread over it, read from copies of their frames
@@ -719,9 +736,11 @@ def test_a_test_on_long_acquisitions_runs_on_segments_of_them(
         segments
     )
 
-    # The reference: from the middle third of each grab
     call = db.latest_calls("run_motion_correction").iloc[0]
     assert call["input_segments"] == segments
+
+    # The reference, by Prepare: from the middle third of each grab
+    call = db.latest_calls("prepare_mcor").iloc[0]
     assert call["input_reference_segments"] == [
         [baseline, 1000, 500],
         [baseline, 1500, 500],
@@ -738,7 +757,7 @@ def test_a_test_on_long_acquisitions_runs_on_segments_of_them(
         f"acq {ket}  frames 501-1000",
         f"acq {ket}  frames 2001-2500",
     ]
-    assert labels[0] == labels[1] == [part for part in parts for _ in range(15)]
+    assert raw_labels == labels[0] == [part for part in parts for _ in range(15)]
     [video] = folder.glob("*_test.avi")
     frames = groups.read_frame_map(groups.frame_map_path(video))
     assert frames["acq_id"].tolist() == [baseline] * 30 + [ket] * 30
@@ -789,11 +808,12 @@ def test_a_segment_copy_is_named_for_its_frames():
 
 def test_a_grab_stopped_early_is_told_apart(tmp_path, caiman):
     db, group_id = two_grabs(tmp_path)
+    db.groups[group_id].prepare_mcor(test_acqs=4)
     path = tmp_path / "20260304/m1/e2/raw/KetXyl_00001.tif"
     tifffile.imwrite(path, tifffile.imread(path)[:2400])
 
     with pytest.raises(ValueError, match="has 2400 frames, not the 3000 its header"):
-        db.groups[group_id].test_motion_correction(test_acqs=4, movie=False)
+        db.groups[group_id].test_motion_correction(movie=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -844,7 +864,9 @@ def test_jobs_are_charged_to_the_account_set(tmp_path, slurm):
         assert lines.index("#SBATCH --qos=basic") < lines.index("set -euo pipefail")
 
 
-def test_a_test_is_a_job_of_its_own_for_who_added_the_loop(tmp_path, slurm):
+def test_a_whole_correction_is_a_job_of_its_own_for_who_added_the_loop(tmp_path, slurm):
+    from odyn.cluster import main
+
     _, group_id = a_loop(tmp_path, user="alice")
 
     job_id = submit_mcor_test(tmp_path, None, group_id)
@@ -854,16 +876,27 @@ def test_a_test_is_a_job_of_its_own_for_who_added_the_loop(tmp_path, slurm):
     script = (
         cluster_folder(tmp_path) / "jobs" / f"mcor-test-g{group_id}.sh"
     ).read_text()
-    assert "#SBATCH --gres=disk:128" in script
+    # Every acquisition: a longer job, with more scratch
+    assert "#SBATCH --gres=disk:200" in script
+    assert "#SBATCH --time=6:00:00" in script
     assert "--exclude" not in script  # unless asked
     assert 'CAIMAN_TEMP="/mnt/scratch/${SLURM_JOB_ID}"' in script
     assert "trap 'rm -rf \"$CAIMAN_TEMP\"' EXIT" in script
-    assert f"run-mcor-test --group {group_id} --user alice" in script
+    assert f"run-mcor-test --group {group_id} --user alice --whole" in script
+    # The log says which experiment, first
+    assert (
+        f"\necho 'Whole rigid motion correction of group {group_id} (20260304/m1/e1) "
+        "for alice'\n" in script
+    )
 
     sent = json.loads(
         (cluster_folder(tmp_path) / "mcor" / f"{group_id}.json").read_text()
     )
-    assert (sent["job_id"], sent["user"], sent["whole"]) == ("4242", "alice", False)
+    assert (sent["job_id"], sent["user"], sent["whole"]) == ("4242", "alice", True)
+
+    # A test alone is a run of a sweep
+    with pytest.raises(SystemExit):
+        main([str(tmp_path), "mcor-test", "--group", str(group_id)])
 
 
 def test_a_group_that_does_not_exist_is_refused_before_anything_is_written(
@@ -892,16 +925,12 @@ def test_a_whole_correction_goes_in_the_batches_set(tmp_path, monkeypatch):
         json.dumps({"whole_batch_acqs": 1})
     )
 
-    run_mcor_test(tmp_path, None, group_id, "alice", whole=True)
-    run_mcor_test(tmp_path, None, group_id, "alice")  # a test has no batches
+    run_mcor_test(tmp_path, None, group_id, "alice")
 
-    assert seen == [
-        {"whole": True, "batch_acqs": 1, "by_condition": True},
-        {"whole": False, "by_condition": True},
-    ]
+    assert seen == [{"whole": True, "batch_acqs": 1, "by_condition": True}]
 
 
-def test_the_job_records_the_test_as_the_owners(tmp_path, monkeypatch):
+def test_the_job_records_the_correction_as_the_owners(tmp_path, monkeypatch):
     from odyn.groups import Group
 
     _, group_id = a_loop(tmp_path, user="alice")
@@ -914,8 +943,7 @@ def test_the_job_records_the_test_as_the_owners(tmp_path, monkeypatch):
     )
 
     assert run_mcor_test(tmp_path, None, group_id, "alice") == tmp_path
-    assert run_mcor_test(tmp_path, None, group_id, "alice", whole=True) == tmp_path
-    assert seen == [(group_id, "alice", False), (group_id, "alice", True)]
+    assert seen == [(group_id, "alice", True)]
 
 
 # --------------------------------------------------------------------------- #
@@ -923,7 +951,6 @@ def test_the_job_records_the_test_as_the_owners(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 GRID = {
-    "test_acqs": 4,
     "max_shift_um": [20, 20],
     "runs": [
         {"strides_um": [128, 128], "overlap_um": [64, 64], "max_deviation_um": 6},
@@ -978,37 +1005,50 @@ def test_a_grid_that_cannot_run_is_refused(runs, message):
         sweep_runs({"runs": runs})
 
 
-def test_a_sweep_is_a_baseline_then_every_run_at_once(tmp_path, slurm):
-    _, group_id = a_loop(tmp_path, user="alice")
+def test_a_sweep_is_every_run_at_once_rigid_first(tmp_path, slurm):
+    db, group_id = a_loop(tmp_path, user="alice")
 
-    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == ("4242", "4242")
+    # Refused before Prepare
+    with pytest.raises(FileNotFoundError, match="not prepared"):
+        submit_mcor_sweep(tmp_path, None, group_id, GRID)
+    assert not slurm.exists()
 
-    baseline, array = [
+    prepared(db, group_id)
+    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "4242"
+
+    [array] = [
         line for line in slurm.read_text().splitlines() if line.startswith("sbatch")
     ]
-    assert "--array" not in baseline
-    assert "--array=1-3 --dependency=afterok:4242" in array
+    assert "--array=0-3 --output=" in array and "dependency" not in array
     assert "%x-%A_%a.out" in array
     assert "%" not in array.replace("%x-%A_%a", "")  # no throttle
 
     folder = cluster_folder(tmp_path)
     script = (folder / "jobs" / f"mcor-sweep-g{group_id}.sh").read_text()
     assert 'CAIMAN_TEMP="/mnt/scratch/${SLURM_JOB_ID}"' in script
-    assert '--task "${SLURM_ARRAY_TASK_ID:-0}"' in script
+    assert '--task "${SLURM_ARRAY_TASK_ID}"' in script
 
     sweep = json.loads((folder / "sweeps" / f"g{group_id}.json").read_text())
-    assert (sweep["user"], sweep["baseline_job"], sweep["array_job"]) == (
-        "alice",
-        "4242",
-        "4242",
-    )
-    assert sweep["runs"][0]["run"] == "s128_o64_d6"
+    assert (sweep["user"], sweep["array_job"]) == ("alice", "4242")
+    assert [run["run"] for run in sweep["runs"]] == [
+        "rigid",
+        "s128_o64_d6",
+        "s128x96_o32_d2.5",
+        "small",
+    ]
+
+    # Without a grid, the rigid run alone
+    assert submit_mcor_sweep(tmp_path, None, group_id, None) == "4242"
+    assert "--array=0-0 " in slurm.read_text().splitlines()[-1]
 
 
-def test_the_runs_take_the_baselines_reference_and_levels(tmp_path, slurm, monkeypatch):
+def test_every_run_of_a_sweep_is_a_test_on_what_prepare_left(
+    tmp_path, slurm, monkeypatch
+):
     from odyn.groups import Group
 
     db, group_id = a_loop(tmp_path, user="alice")
+    prepared(db, group_id)
     submit_mcor_sweep(tmp_path, None, group_id, GRID)
     sweep = cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json"
     asked = []
@@ -1021,36 +1061,76 @@ def test_the_runs_take_the_baselines_reference_and_levels(tmp_path, slurm, monke
     run_mcor_sweep(sweep, 0)
     run_mcor_sweep(sweep, 2)
 
+    # The rigid run as any other, its settings and nothing else
     (user, first), (_, second) = asked
     assert user == "alice"
-    assert first["run"] == "rigid" and "pw_rigid" not in first
-    assert "movie" not in first and "levels" not in first  # the raw video's
-    assert first["side_by_side"] is False
-    assert second["keep_patch_shifts"] is False
-    assert second["run"] == "s128x96_o32_d2.5"
-    assert second["pw_rigid"] is True and second["reuse_reference"] is True
-    assert second["strides_um"] == [128, 96]
-    assert "levels" not in second
-    assert (second["test_acqs"], second["max_shift_um"]) == (4, [20, 20])
-    assert first["by_condition"] is second["by_condition"] is True
+    assert first == {
+        "run": "rigid",
+        "pw_rigid": False,
+        "max_shift_um": [20, 20],
+        "keep_patch_shifts": False,
+    }
+    assert second == {
+        "run": "s128x96_o32_d2.5",
+        "pw_rigid": True,
+        "strides_um": [128, 96],
+        "overlap_um": [32, 32],
+        "max_deviation_um": 2.5,
+        "max_shift_um": [20, 20],
+        "keep_patch_shifts": False,
+    }
 
-    # Every run on the same acquisitions: as cluster.json said at submission
-    (tmp_path / ".odyn" / "cluster.json").write_text('{"by_condition": false}')
-    run_mcor_sweep(sweep, 1)
-    assert asked[-1][1]["by_condition"] is True
-
-    submit_mcor_sweep(tmp_path, None, group_id, GRID)
-    run_mcor_sweep(sweep, 1)
-    assert asked[-1][1]["by_condition"] is False
-
-    # A sweep written before the setting goes on as it started
-    (tmp_path / ".odyn" / "cluster.json").unlink()
-    submit_mcor_sweep(tmp_path, None, group_id, GRID)
+    # A sweep with its rigid run a job apart (`baseline_job`): tasks from 1
     content = json.loads(sweep.read_text())
-    assert content.pop("by_condition") is True
-    sweep.write_text(json.dumps(content))
-    run_mcor_sweep(sweep, 1)
-    assert asked[-1][1]["by_condition"] is False
+    content["runs"] = content["runs"][1:]
+    sweep.write_text(json.dumps(content | {"baseline_job": "20"}))
+    run_mcor_sweep(sweep, 0)
+    run_mcor_sweep(sweep, 2)
+    assert [kwargs["run"] for _, kwargs in asked[2:]] == ["rigid", "s128x96_o32_d2.5"]
+
+
+def test_a_sweep_by_hand_leaves_out_a_rigid_run_finished(tmp_path, slurm):
+    from odyn.cluster import mcor_sweep_runs
+
+    db, group_id = a_loop(tmp_path, user="alice")
+    prepared(db, group_id)
+    submit_mcor_sweep(tmp_path, None, group_id, None)
+    logs = cluster_folder(tmp_path) / "jobs"
+    name = f"odyn-sweep-main-g{group_id}"
+
+    # Not finished: run again with the grid
+    submit_mcor_sweep(tmp_path, None, group_id, GRID)
+    assert "--array=0-3 " in slurm.read_text().splitlines()[-1]
+
+    # Finished: only the others, and its run is still shown
+    (logs / f"{name}-4242_0.out").write_text("started\nfinished now\n")
+    slurm.write_text("")
+    (tmp_path / "queue.txt").write_text("")
+    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "4242"
+    assert "--array=1-3 " in slurm.read_text().splitlines()[-1]
+    runs = {run["run"]: run for run in mcor_sweep_runs(tmp_path)}
+    assert runs["rigid"]["state"] == "finished"
+    assert runs["rigid"]["job_id"] == "4242_0"
+    assert [run["job_id"] for name, run in runs.items() if name != "rigid"] == [
+        "4242_1",
+        "4242_2",
+        "4242_3",
+    ]
+
+    # The next sweep keeps it too; nothing to run without other runs
+    submit_mcor_sweep(tmp_path, None, group_id, GRID)
+    assert {run["run"]: run["job_id"] for run in mcor_sweep_runs(tmp_path)}[
+        "rigid"
+    ] == "4242_0"
+    with pytest.raises(ValueError, match="has a finished rigid run"):
+        submit_mcor_sweep(tmp_path, None, group_id, None)
+
+    # A dry run leaves the sweep before as it was
+    before = (cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json").read_text()
+    assert submit_mcor_sweep(tmp_path, None, group_id, GRID, dry_run=True) is None
+    assert (
+        cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json"
+    ).read_text() == before
 
 
 def a_whole_report(db, group_id, **settings) -> Path:
@@ -1144,7 +1224,7 @@ def test_the_tick_corrects_with_the_test_picked_once(tmp_path, slurm, monkeypatc
     )
 
     # Refused while the last whole correction runs: both write the same files
-    submit_mcor_test(tmp_path, None, group_id, user="alice", whole=True)
+    submit_mcor_test(tmp_path, None, group_id, user="alice")
     (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
     with pytest.raises(ValueError, match="has not finished yet"):
         pick_candidate(db, group_id, "s128_o64_d6", run)
@@ -1185,9 +1265,7 @@ def test_the_tick_corrects_with_the_test_picked_once(tmp_path, slurm, monkeypatc
         "odyn.groups.Group.test_motion_correction",
         lambda self, **kwargs: seen.update(kwargs) or tmp_path,
     )
-    run_mcor_test(
-        tmp_path, None, group_id, "bob", True, sent["settings"], sent["label"]
-    )
+    run_mcor_test(tmp_path, None, group_id, "bob", sent["settings"], sent["label"])
     assert seen == {
         "whole": True,
         **PIECEWISE,
@@ -1420,24 +1498,44 @@ def test_the_cellpose_candidates_come_from_the_mean_image(
 
 
 def test_the_tick_records_which_jobs_stopped_for_the_app(tmp_path, slurm, monkeypatch):
-    from odyn.cluster import mcor_tests, record_job_states
+    from odyn.cluster import (
+        PREPARE_STEP,
+        mcor_tests,
+        record_job_states,
+        step_jobs,
+        submit_prepare,
+    )
 
     db, group_id = a_loop(tmp_path)
-    submit_mcor_test(tmp_path, None, group_id, user="alice", whole=True)
+    submit_mcor_test(tmp_path, None, group_id, user="alice")
+    submit_prepare(tmp_path, None, group_id)
     logs = cluster_folder(tmp_path) / "jobs"
     (logs / f"odyn-mcor-main-g{group_id}-4242.out").write_text("started\nKilled\n")
+    (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("started\n")
 
     # Running, then ended without finishing, as squeue says on the cluster
     (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
-    assert record_job_states(tmp_path, None) == 1
+    assert record_job_states(tmp_path, None) == 2
     assert record_job_states(tmp_path, None) == 0  # nothing new
     (tmp_path / "queue.txt").write_text("")
-    assert record_job_states(tmp_path, None) == 1
+    assert record_job_states(tmp_path, None) == 2
     assert mcor_tests(tmp_path)[0]["state"] == "stopped"
+    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "stopped"
+
+    # Only the last Prepare of the group
+    submit_prepare(tmp_path, None, group_id)
+    (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("finished now\n")
+    assert record_job_states(tmp_path, None) == 1
+    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
+    first, second = (
+        json.loads((records / f"prepare-{n}.json").read_text()) for n in (1, 2)
+    )
+    assert (first["state"], second["state"]) == ("stopped", "finished")
 
     # Off the cluster (no squeue), the state recorded stands in
     monkeypatch.setenv("PATH", "")
     assert mcor_tests(tmp_path)[0]["state"] == "stopped"
+    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "finished"
     assert record_job_states(tmp_path, None) == 0
 
 
@@ -1456,7 +1554,6 @@ def test_stopped_jobs_run_again_once_with_their_settings(tmp_path, slurm):
         None,
         group_id,
         user="alice",
-        whole=True,
         settings=PIECEWISE,
         label="s128 (all)",
         pick_call_id=7,
@@ -1467,6 +1564,7 @@ def test_stopped_jobs_run_again_once_with_their_settings(tmp_path, slurm):
             {"strides_um": [64, 64], "overlap_um": [32, 32], "max_deviation_um": 3},
         ]
     }
+    prepared(db, group_id)
     submit_mcor_sweep(tmp_path, None, group_id, grid, user="alice")
     names = [run["run"] for run in sweep_runs(grid)]
 
@@ -1488,32 +1586,30 @@ def test_stopped_jobs_run_again_once_with_their_settings(tmp_path, slurm):
     assert sent["pick_call_id"] == 7 and "rerun_call_id" in sent
     assert submit() == []
 
-    # The sweep's baseline again: the runs waiting on it go with it, after it
-    db.groups[group_id].run_again(runs=["rigid"])
+    # Runs of the sweep, the rigid one among them: their tasks, at once
+    db.groups[group_id].run_again(runs=["rigid", names[1]])
     assert submit() == [
-        f"group {group_id}: sweep runs again submitted "
-        f"({', '.join(sorted(['rigid', *names]))})"
+        f"group {group_id}: sweep runs again submitted (rigid, {names[1]})"
     ]
     calls = slurm.read_text()
-    assert calls.count("sbatch") == before + 3
-    assert "scancel 4242" in calls  # the first array, waiting on nothing
-    assert "--array=1,2 --output=" in calls and "--dependency=afterok:4242" in calls
+    assert calls.count("sbatch") == before + 2
+    assert "--array=0,2 --output=" in calls.splitlines()[-1]
     runs = mcor_sweep_runs(tmp_path)
-    assert {run["job_id"] for run in runs} == {"4242", "4242_1", "4242_2"}
+    assert [run["job_id"] for run in runs] == ["4242_0", "4242_1", "4242_2"]
     assert submit() == []
 
-    # One run alone: no baseline, no dependency
-    db.groups[group_id].run_again(runs=[names[1]])
-    submit()
-    last = slurm.read_text().strip().splitlines()[-1]
-    assert "--array=2 " in last and "dependency" not in last
+    # A test alone, not a whole correction, is not run again
+    sent_path = folder / "mcor" / f"{group_id}.json"
+    sent_path.write_text(json.dumps(sent | {"whole": False}))
+    db.groups[group_id].run_again(runs=["correction"])
+    assert submit() == []
 
     with pytest.raises(ValueError, match="Name the runs"):
         db.groups[group_id].run_again(runs=[])
 
 
-def test_old_experiments_are_corrected_in_batches(tmp_path, slurm):
-    from odyn.cluster import ClusterConfig, mcor_backfill, sweep_grid_for
+def test_old_experiments_are_prepared_in_batches(tmp_path, slurm, monkeypatch):
+    from odyn.cluster import ClusterConfig, mcor_backfill, sweep_grid_for, tick
 
     # Three experiments never tested, by two people, through two objectives
     for seed, (mouse, objective, user) in enumerate(
@@ -1539,9 +1635,7 @@ def test_old_experiments_are_corrected_in_batches(tmp_path, slurm):
         )
 
     run = {"strides_um": [96, 96], "overlap_um": [48, 48], "max_deviation_um": 6}
-    grid = {"test_acqs": 2, "runs": [run]}
-    config = tmp_path / ".odyn" / "cluster.json"
-    config.write_text(json.dumps({"sweep_grid": {"20": grid}}))
+    grid = {"runs": [run]}
 
     # One grid for all, or one per objective
     assert sweep_grid_for(ClusterConfig(sweep_grid=grid), 10) == grid
@@ -1550,59 +1644,41 @@ def test_old_experiments_are_corrected_in_batches(tmp_path, slurm):
 
     # Said first; the 20x ones, oldest first, one at a time
     assert mcor_backfill(tmp_path, None, batch=1, objective=20, dry_run=True) == [
-        "20260701/m1/e1 (20x, group 1): would submit the whole correction and a sweep",
+        "20260701/m1/e1 (20x, group 1): would submit Prepare",
         "1 more waiting for the next batch",
     ]
     assert not slurm.exists()  # nothing submitted
 
-    done = mcor_backfill(tmp_path, None, batch=1, objective=20)
-    assert done == [
-        "20260701/m1/e1 (20x, group 1): whole correction job 4242, sweep jobs "
-        "4242 and 4242",
+    assert mcor_backfill(tmp_path, None, batch=1, objective=20) == [
+        "20260701/m1/e1 (20x, group 1): Prepare job 4242",
         "1 more waiting for the next batch",
     ]
-    sent = json.loads((cluster_folder(tmp_path) / "mcor" / "1.json").read_text())
-    assert sent["whole"] and sent["user"] == "alice"
-
-    # The next batch: what was sent is not again; no grid for 10x yet
-    assert mcor_backfill(tmp_path, None, batch=4) == [
-        "20260702/m2/e1 (10x, group 2): no sweep grid for 10x in cluster.json, "
-        "skipped",
-        "20260703/m3/e1 (20x, group 3): whole correction job 4242, sweep jobs "
-        "4242 and 4242",
-    ]
-    sent = json.loads((cluster_folder(tmp_path) / "mcor" / "3.json").read_text())
-    assert sent["user"] == "bob"
-    assert slurm.read_text().count("sbatch") == 6
-
-
-def test_old_experiments_get_a_test_when_new_ones_get_no_whole_correction(
-    tmp_path, slurm
-):
-    from odyn.cluster import mcor_backfill
-
-    _, group_id = a_loop(tmp_path)
-    run = {"strides_um": [96, 96], "overlap_um": [48, 48], "max_deviation_um": 6}
-    (tmp_path / ".odyn" / "cluster.json").write_text(
-        json.dumps(
-            {
-                "whole_new_experiments": False,
-                "sweep_grid": {"test_acqs": 2, "runs": [run]},
-            }
-        )
+    sent = json.loads(
+        (cluster_folder(tmp_path) / "mcor" / "1" / "prepare-1.json").read_text()
     )
+    assert sent["step"] == "prepare" and sent["user"] == "alice"
 
-    assert mcor_backfill(tmp_path, None, batch=1, dry_run=True) == [
-        f"20260304/m1/e1 (20x, group {group_id}): would submit a test and a sweep"
-    ]
-    assert mcor_backfill(tmp_path, None, batch=1) == [
-        f"20260304/m1/e1 (20x, group {group_id}): test job 4242, sweep jobs 4242 "
-        "and 4242"
+    # The next batch: what was sent is not again, nor an approved experiment
+    monkeypatch.setattr(
+        "odyn.cluster.mcor.latest_approvals", lambda db: {2: {"call_id": 1}}
+    )
+    assert mcor_backfill(tmp_path, None, batch=4) == [
+        "20260703/m3/e1 (20x, group 3): Prepare job 4242",
     ]
     sent = json.loads(
-        (cluster_folder(tmp_path) / "mcor" / f"{group_id}.json").read_text()
+        (cluster_folder(tmp_path) / "mcor" / "3" / "prepare-1.json").read_text()
     )
-    assert not sent["whole"]
+    assert sent["user"] == "bob"
+    assert slurm.read_text().count("sbatch") == 2
+    assert mcor_backfill(tmp_path, None, batch=4) == []
+
+    # Once Prepare finished, the tick sweeps it, as a new experiment
+    log = cluster_folder(tmp_path) / "jobs" / "odyn-prepare-main-g1-4242.out"
+    log.write_text("started\nfinished now\n")
+    prepared(db, 1)
+    assert tick(tmp_path).tests == [
+        "20260701/m1/e1: sweep submitted (group 1, job 4242)"
+    ]
 
 
 def test_an_approved_experiment_keeps_its_tests_numbers_only(tmp_path, caiman):
@@ -1613,15 +1689,14 @@ def test_an_approved_experiment_keeps_its_tests_numbers_only(tmp_path, caiman):
     tests = group.test_motion_correction(
         test_acqs=4, movie=False, whole=True, batch_acqs=4
     )
+    group.prepare_mcor(test_acqs=4)
     group.test_motion_correction(
-        test_acqs=4,
         movie=False,
         pw_rigid=True,
         strides_um=[24, 24],
         overlap_um=[12, 12],
         max_deviation_um=3,
         run="s24_o12_d3",
-        reuse_reference=True,
     )
     (tests / "big_video.avi").write_bytes(b"x" * 1000)
     db.groups[group_id].approve_mcor_files(exclude_acq_ids=[])

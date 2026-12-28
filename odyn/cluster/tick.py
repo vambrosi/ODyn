@@ -28,6 +28,7 @@ from .config import (
     JOBS_FOLDER,
     LOG_FILE,
     MCOR_FOLDER,
+    PREPARE_STEP,
     SEEN_FILE,
     SETTLE_S,
     SHARE_UMASK,
@@ -39,8 +40,8 @@ from .config import (
 from .mcor import (
     _sweep_sent,
     submit_mcor_sweep,
-    submit_mcor_test,
     submit_picks,
+    submit_prepare,
     submit_reruns,
     sweep_grid_for,
 )
@@ -51,6 +52,7 @@ from .records import (
     mcor_sweep_runs,
     mcor_tests,
     record_job_states,
+    step_jobs,
     test_name,
 )
 from .slurm import _charged_to, _sbatch, job_name, queued_ticks, stop_reason
@@ -67,11 +69,10 @@ def tick(
     """
     One round of the cluster's work: apply the waiting requests, add the
     submitted drafts whose recordings are complete (see
-    `odyn.drafts.submissions`), submit a test motion correction of each
-    experiment they added (unless `test_new_experiments` is off in `ClusterConfig`; a
-    whole one, which saves every acquisition, with `whole_new_experiments`)
-    and a sweep of it (with `sweep_grid`), submit a whole correction with each
-    test picked in the app (`submit_picks`), keep the numbers of the tests
+    `odyn.drafts.submissions`), submit Prepare of each experiment they
+    added and the sweep of each group once its Prepare finished
+    (`_submit_mcor`), submit a whole correction with each test picked in
+    the app (`submit_picks`), keep the numbers of the tests
     of experiments approved a while ago and delete the rest
     (`archive_approved`), process the sync files that
     arrived (or changed) since they were last processed, write the heartbeat
@@ -110,7 +111,7 @@ def tick(
 
     db = Database(main_folder, project=project)
 
-    _submit_tests(db, project, report, dry_run, config)
+    _submit_mcor(db, project, report, dry_run, config)
 
     submit_picks(db, project, report, dry_run)
     submit_reruns(db, project, report, dry_run)
@@ -167,7 +168,7 @@ def write_qc_view(db: Database) -> None:
         logger.warning(f"Could not write the QC view: {type(error).__name__}: {error}")
 
 
-def _submit_tests(
+def _submit_mcor(
     db: Database,
     project: None | str,
     report: TickReport,
@@ -175,62 +176,49 @@ def _submit_tests(
     config: ClusterConfig,
 ) -> None:
     """
-    Submit a test motion correction of each experiment the queue added untested
-    (a whole one, which corrects and saves every acquisition, with
-    `whole_new_experiments`), and a sweep of it with `sweep_grid`, once each.
+    Submit the next job of the motion correction of each group when its turn
+    comes, once: Prepare (`submit_prepare`) of each experiment the queue
+    added untested, and once Prepare of a group finished, its sweep with the
+    grid of its objective (`sweep_grid_for`; without one, the rigid run
+    alone).
     """
-    whole = config.whole_new_experiments
-    what = "whole test" if whole else "test"
     folder = cluster_folder(db.main_folder, project)
+    prepared = step_jobs(db.main_folder, project, PREPARE_STEP)
+    # Experiments tested before Prepare are for `mcor-backfill`
+    due = [
+        (group_id, where, PREPARE_STEP)
+        for group_id, where in _added_groups(db, project)
+        if group_id not in prepared
+        and not (folder / MCOR_FOLDER / f"{group_id}.json").exists()
+        and not _sweep_sent(folder, group_id)
+    ] + [
+        (group_id, job["path"], "sweep")
+        for group_id, job in prepared.items()
+        if job["state"] == "finished" and not _sweep_sent(folder, group_id)
+    ]
 
-    for group_id, where in _added_groups(db, project):
-        sent = folder / MCOR_FOLDER / f"{group_id}.json"
+    for group_id, where, what in due:
+        if dry_run:
+            report.tests.append(f"{where}: would submit {what} (group {group_id})")
+            continue
 
-        if config.test_new_experiments and not sent.exists():
-            if dry_run:
-                report.tests.append(
-                    f"{where}: would submit a {what} (group {group_id})"
-                )
+        try:
+            if what == PREPARE_STEP:
+                job_id = submit_prepare(db.main_folder, project, group_id)
             else:
-                try:
-                    job_id = submit_mcor_test(
-                        db.main_folder, project, group_id, whole=whole
-                    )
-                    report.tests.append(
-                        f"{where}: {what} submitted (group {group_id}, job {job_id})"
-                    )
-
-                except Exception as error:  # the next tick tries again
-                    report.errors.append(
-                        f"{where}: test of group {group_id}: "
-                        f"{type(error).__name__}: {error}"
-                    )
-
-        grid = sweep_grid_for(config, group_objective(db, group_id))
-
-        if grid and not _sweep_sent(folder, group_id):
-            if dry_run:
-                report.tests.append(f"{where}: would submit a sweep (group {group_id})")
-                continue
-
-            try:
-                jobs = submit_mcor_sweep(
-                    db.main_folder,
-                    project,
-                    group_id,
-                    grid,
-                    time=config.sweep_time,
-                )
-                report.tests.append(
-                    f"{where}: sweep submitted (group {group_id}, jobs "
-                    f"{' and '.join(str(job) for job in jobs or ())})"
+                grid = sweep_grid_for(config, group_objective(db, group_id))
+                job_id = submit_mcor_sweep(
+                    db.main_folder, project, group_id, grid, time=config.sweep_time
                 )
 
-            except Exception as error:  # the next tick tries again
-                report.errors.append(
-                    f"{where}: sweep of group {group_id}: "
-                    f"{type(error).__name__}: {error}"
-                )
+            report.tests.append(
+                f"{where}: {what} submitted (group {group_id}, job {job_id})"
+            )
+
+        except Exception as error:  # the next tick tries again
+            report.errors.append(
+                f"{where}: {what} of group {group_id}: {type(error).__name__}: {error}"
+            )
 
 
 def _added_groups(db: Database, project: None | str) -> list[tuple[int, str]]:
@@ -647,6 +635,8 @@ def status(
         if state.state == "failed":
             lines.append(red(f"  failed    {path.name}: {state.message}"))
 
+    prepared = list(step_jobs(main_folder, project, PREPARE_STEP).values())
+    lines += _job_lines("Prepare:", prepared, lambda _: PREPARE_STEP)
     tests = mcor_tests(main_folder, project)
     lines += _job_lines("Tests:", tests, lambda test: test_name(test))
     runs = mcor_sweep_runs(main_folder, project)

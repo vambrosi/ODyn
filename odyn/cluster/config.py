@@ -23,12 +23,12 @@ MCOR_FOLDER = "mcor"
 # The step of motion correction a job record in `mcor/<group_id>/` is of
 PREPARE_STEP = "prepare"
 SWEEPS_FOLDER = "sweeps"
-# The run of a sweep every other run is compared with, and takes the
-# reference and the movie levels from
+# The rigid run of a sweep (its task 0), which every other run is compared
+# with
 BASELINE_RUN = "rigid"
 
-# The name `Group.run_again` gives the experiment's own job (the cluster's
-# test, or the full correction), as opposed to a sweep's runs
+# The name `Group.run_again` gives the whole correction of the experiment,
+# as opposed to the runs of its sweep
 CORRECTION_RUN = "correction"
 
 # A sync file this recent may still be arriving (one copied by hand has no
@@ -62,11 +62,10 @@ class ClusterConfig:
     {"partition": "batch", "conda_env": "caiman", "every_minutes": 30}
     ```
 
-    On an account of its own, with no whole rigid correction of each new
-    experiment:
+    On an account of its own, saving long acquisitions one at a time:
     ```json
     {"partition": "basic", "account": "basic", "qos": "basic",
-     "whole_new_experiments": false, "whole_batch_acqs": 1}
+     "whole_batch_acqs": 1}
     ```
     """
 
@@ -79,22 +78,21 @@ class ClusterConfig:
     conda_sh: str = "$HOME/miniforge3/etc/profile.d/conda.sh"
     conda_env: str = "caiman"
     every_minutes: int = 30
-    # The tick submits a test motion correction of each experiment it adds,
-    # and `mcor-backfill` of each experiment never tested; with
-    # `whole_new_experiments`, one that corrects and saves every acquisition
-    # (the final rigid correction), reporting on the test acquisitions
+    # Read and not used, so that a `cluster.json` naming them still reads
     whole_new_experiments: bool = True
     test_new_experiments: bool = True
-    # With a grid (as `submit_mcor_sweep` takes it), the tick also submits a
-    # sweep of each experiment it adds, each run with `sweep_time` (default:
-    # `mcor_time`). The sizes depend on the objective, so it can be one grid
-    # per objective instead: {"20": grid, "10": grid} (see `sweep_grid_for`)
+    # The grid of the sweep the tick submits once Prepare of a group
+    # finished (as `submit_mcor_sweep` takes it; without one, the rigid run
+    # alone), each run with `sweep_time` (default: `mcor_time`). The sizes
+    # depend on the objective, so it can be one grid per objective instead:
+    # {"20": grid, "10": grid} (see `sweep_grid_for`)
     sweep_grid: None | dict = None
     sweep_time: None | str = None
-    # Tests and sweeps take their acquisitions, and the reference its
-    # frames, from every condition alike (the acquisition annotation
-    # `condition`, as before and after anesthesia): a share of each, spread
-    # over it. Experiments with one condition, or none, are not affected
+    # Prepare takes the test acquisitions, and the reference its frames,
+    # from every condition alike (the acquisition annotation `condition`, as
+    # before and after anesthesia): a share of each, spread over it, and so
+    # does a whole correction for its report. Experiments with one
+    # condition, or none, are not affected
     by_condition: bool = True
     # Days after an approval its tests are kept on the share, before the tick
     # keeps their numbers in `processed/mcor/report/` and deletes the rest

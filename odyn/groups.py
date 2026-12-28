@@ -2089,6 +2089,7 @@ class Group(CallRecorder):
         use_gui_parameters: bool = True,
         is_test: bool = True,
         test_acqs: int = TEST_ACQS,
+        test_segments: None | Sequence[Sequence[int]] = None,
         reference_acqs: int = REFERENCE_ACQS,
         border_nan: bool | str = "copy",
         nonneg_movie: bool = False,
@@ -2130,6 +2131,8 @@ class Group(CallRecorder):
         reads about as much whatever the files. The segments picked are
         copied to the caiman temporary folder, and the reference takes its
         frames from segments too.
+        - `test_segments`: the segments a test runs on instead, as
+        `[acq_id, first frame, frames]` (those of `prepare_mcor`)
         - `by_condition`: take the test acquisitions and the reference from
         every condition alike (the acquisition annotation `condition`): a
         share of each, spread over that condition. Acquisitions with no
@@ -2223,11 +2226,14 @@ class Group(CallRecorder):
         # A test runs on segments: whole acquisitions, and pieces of long
         # ones (see `odyn.registration.segments`)
         cut = self._segments()
-        chosen = (
-            [cut[i] for i in self._test_segments(test_acqs, by_condition)]
-            if is_test
-            else []
-        )
+        picked: list[int] = []
+
+        if is_test and test_segments is None:
+            picked = self._test_segments(test_acqs, by_condition)
+        elif is_test:
+            picked = self._segment_positions(test_segments)
+
+        chosen = [cut[i] for i in picked]
         positions = (
             [position for position, _, _ in chosen]
             if is_test
@@ -3369,7 +3375,6 @@ class Group(CallRecorder):
         movie_size: float = TEST_MOVIE_SIZE,
         side_by_side: bool = False,
         keep_patch_shifts: bool = False,
-        reuse_reference: bool = False,
         whole: bool = False,
         batch_acqs: int = FINAL_BATCH_ACQS,
         resume: bool = True,
@@ -3388,25 +3393,26 @@ class Group(CallRecorder):
         )
         ```
 
-        Runs `run_motion_correction` as a test on `test_acqs` acquisitions
-        spread over the experiment (segments of long ones, a report row each),
-        all aligned to the experiment's reference, then writes into
+        Runs `run_motion_correction` as a test on the test acquisitions of
+        the experiment (segments of long ones, a report row each), aligned to
+        its reference, both as `prepare_mcor` left them (`prepare.json`, which
+        a test needs first). Then writes into
         `cache/mcor-tests/<experiment>_g<group>/` (in the files folder; in a
         folder `run` inside it when given): a summary and a plot of the
         shifts, the settings and the numbers for the whole test, which name
-        the experiment's reference (one file, in its `processed/mcor/`; see
+        the reference (one file, in `processed/mcor/` of the experiment; see
         `odyn.mcor_report`), and its video. Returns the folder.
 
-        Every test of the experiment shows the same frames of the same
-        acquisitions, so their videos compare; the raw video of those frames is
-        written once, in `raw/` of the experiment's test folder, and every test
-        video takes its black and white (`raw/levels.json`).
+        Every test video shows the frames of the raw video of `prepare_mcor`
+        (in `raw/` of the test folder), in its black and white, so the videos
+        of the tests compare.
 
         The corrected movies themselves are caiman's temporary files, so they
         go with them; what is written here is what judging the test needs.
 
         **PARAMETERS**
-        - `test_acqs`: how many acquisitions (segments, for long ones)
+        - `test_acqs`: how many acquisitions a whole correction reports on (a
+        test runs on those of `prepare_mcor`)
         - `max_shift_um`: max allowed rigid shift
         - `pw_rigid`, `strides_um`, `overlap_um`, `max_deviation_um`:
         piecewise rigid and its patches (see `run_motion_correction`)
@@ -3415,48 +3421,54 @@ class Group(CallRecorder):
         sweep's), its folder and its label on the videos
         - `label`: the name shown on the videos and the plot instead; a whole
         correction with picked test settings is `<run> (all)`
-        - `movie`: write the test's video (and the raw one, if not there yet)
+        - `movie`: write the test video (for a whole correction, the raw one
+        too, if not there yet)
         - `levels`: the values shown as black and white in the video; by
-        default the raw video's (its 1st and 99.5th percentiles)
+        default those of the raw video (its 1st and 99.5th percentiles)
         - `movie_size`: the videos' size from the movies' (half by default,
         a quarter of the file, so the app can copy and play them quickly)
         - `side_by_side`: also write `side_by_side.tif`
         - `keep_patch_shifts`: also save every patch's shift in `shifts.npz`
         (piecewise rigid; hundreds of megabytes at small patches)
-        - `reuse_reference`: align to the reference an earlier run saved
         - `whole`: correct every acquisition and save them, as the final
         correction (`run_motion_correction(is_test=False)`), and write the
-        report and videos from the same `test_acqs` acquisitions as a test,
+        report and videos from `test_acqs` acquisitions spread as a test's,
         `batch_acqs` at a time (see `run_motion_correction`); with `resume`,
-        a whole correction stopped partway goes on from where it stopped
-        - `by_condition`: the test acquisitions and the reference from every
-        condition alike (see `run_motion_correction`)
+        a whole correction stopped partway goes on from where it stopped.
+        It needs no `prepare_mcor`, and builds the reference unless resuming
+        - `by_condition`: the acquisitions of a whole correction and its
+        reference from every condition alike (see `run_motion_correction`)
         """
         import caiman as cm
 
         from .mcor_report import write_report
 
         acquisitions = self.acquisitions
-        cut: list[tuple[int, int, int]] = []
+        segments = rows = None
 
-        # A whole correction reports on acquisitions; a test runs on segments
-        # (whole acquisitions, and pieces of long ones), and the positions in
-        # the report are where they are among those
+        # A whole correction reports on acquisitions; a test runs on the
+        # segments of `prepare_mcor` (whole acquisitions, and pieces of long
+        # ones), and the positions in the report are where they are among
+        # those
         if whole:
             positions = self._test_positions(test_acqs, by_condition)
             acq_ids = [int(i) for i in acquisitions.index[positions]]
         else:
-            positions = self._test_segments(test_acqs, by_condition)
-            cut = [self._segments()[i] for i in positions]
-            acq_ids = [int(acquisitions.index[position]) for position, _, _ in cut]
+            prepared = self._prepared()
+            acq_ids = [int(i) for i in prepared["acq_ids"]]
+            segments = prepared.get("segments")
+            counts = acquisitions["frame_count"]
+            rows = segments or [[i, 0, int(counts[i])] for i in acq_ids]
+            positions = self._segment_positions(rows)
+            levels = levels or prepared["raw"]["levels"]
 
-        segments = self._segment_rows(cut) if self._partial(cut) else None
         folder = self.mcor_test_folder(run)
 
         self.run_motion_correction(
             use_gui_parameters=False,
             is_test=not whole,
             test_acqs=test_acqs,
+            test_segments=rows,
             pw_rigid=pw_rigid,
             max_shift_um=max_shift_um,
             strides_um=strides_um,
@@ -3464,7 +3476,7 @@ class Group(CallRecorder):
             max_deviation_um=max_deviation_um,
             gsig_filt_um=gsig_filt_um,
             shifts_opencv=shifts_opencv,
-            reuse_reference=reuse_reference,
+            reuse_reference=not whole,
             report_positions=positions if whole else (),
             batch_acqs=batch_acqs,
             resume=resume,
@@ -3783,6 +3795,46 @@ class Group(CallRecorder):
             [int(ids[position]), int(first), int(frames)]
             for position, first, frames in chosen
         ]
+
+    def _segment_positions(self, rows: Sequence[Sequence[int]]) -> list[int]:
+        """
+        Which of `_segments` each of `rows` is (`[acq_id, first, frames]`).
+        """
+        every = self._segments()
+        where = {int(i): position for position, i in enumerate(self.acquisitions.index)}
+
+        try:
+            return [every.index((where[int(a)], int(f), int(n))) for a, f, n in rows]
+        except (KeyError, ValueError):
+            raise ValueError(
+                f"{self!r} has no segments {[list(row) for row in rows]}."
+            ) from None
+
+    def _prepared(self) -> dict:
+        """
+        What `prepare_mcor` wrote (`prepare.json`), which every test reads.
+        Raises `FileNotFoundError` when it did not run, or when the reference
+        it named is gone.
+        """
+        path = self.mcor_test_folder() / PREPARE_FILE
+
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{self!r} is not prepared for motion correction (no '{path}'). "
+                f"Run 'prepare_mcor' first, or 'prepare --group {self.group_id}' on "
+                "the cluster."
+            )
+
+        prepared = read_json(path)
+        reference = self.db.main_folder / prepared["reference"]["file"]
+
+        if not reference.is_file():
+            raise FileNotFoundError(
+                f"The reference of {self!r} is gone ({reference}). Run "
+                "'prepare_mcor' again."
+            )
+
+        return prepared
 
     def _conditions(
         self, acq_ids: None | Sequence[int] = None, *, by_condition: bool = True
@@ -4197,9 +4249,9 @@ class Group(CallRecorder):
     @record_call
     def run_again(self, *, runs: Sequence[str]) -> list[str]:
         """
-        Ask the cluster to run this group's stopped test jobs again: `runs`
-        names them, "correction" for the group's own job (the cluster's test,
-        or the full correction) and a sweep's runs by their names.
+        Ask the cluster to run this group's stopped jobs again: `runs` names
+        them, "correction" for its whole correction, and the runs of its
+        sweep by their names.
 
         **USAGE**
         ```python

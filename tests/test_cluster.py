@@ -240,7 +240,7 @@ def test_a_tick_that_crashes_says_so(tmp_path, monkeypatch, slurm):
 
     # A dry run records nothing
     (cluster_folder(tmp_path) / "tick.log").write_text("")
-    monkeypatch.setattr(sys.modules["odyn.cluster.tick"], "_submit_tests", crash)
+    monkeypatch.setattr(sys.modules["odyn.cluster.tick"], "_submit_mcor", crash)
     with pytest.raises(OSError):
         main([str(tmp_path), "tick", "--dry-run"])
     assert (cluster_folder(tmp_path) / "tick.log").read_text() == ""

@@ -63,7 +63,8 @@ def main(argv: None | list[str] = None) -> int:
 
     run = commands.add_parser(
         "tick",
-        help="apply requests, add submitted drafts, test them, process sync files",
+        help="apply requests, add submitted drafts, prepare and sweep them, process "
+        "sync files",
     )
     run.add_argument("--dry-run", action="store_true", help="only say what it would do")
     run.add_argument("--chain", action="store_true", help="then submit the next tick")
@@ -90,21 +91,22 @@ def main(argv: None | list[str] = None) -> int:
     prepared.add_argument("--user", required=True)
 
     test = commands.add_parser(
-        "mcor-test", help="submit a test motion correction of a group as a job"
+        "mcor-test", help="submit a whole rigid motion correction of a group as a job"
     )
     test.add_argument("--group", type=int, required=True)
     test.add_argument("--user", help="whose it is (default: who added the experiment)")
     test.add_argument(
         "--whole",
         action="store_true",
-        help="correct and save every acquisition (the final rigid correction)",
+        required=True,
+        help="correct and save every acquisition (tests are the runs of a sweep)",
     )
     test.add_argument("--dry-run", action="store_true", help="only show the job")
 
     job = commands.add_parser("run-mcor-test", help="what the mcor-test job runs")
     job.add_argument("--group", type=int, required=True)
     job.add_argument("--user", required=True)
-    job.add_argument("--whole", action="store_true")
+    job.add_argument("--whole", action="store_true", required=True)
     job.add_argument("--settings", type=json.loads, help="test settings, as JSON")
     job.add_argument("--label", help="name on the report")
 
@@ -123,7 +125,7 @@ def main(argv: None | list[str] = None) -> int:
 
     backfill = commands.add_parser(
         "mcor-backfill",
-        help="test and sweep the next experiments never tested",
+        help="submit Prepare for the next experiments without one",
     )
     backfill.add_argument("--batch", type=int, required=True, help="how many")
     backfill.add_argument("--objective", type=int, help="only those through it")
@@ -257,7 +259,6 @@ def main(argv: None | list[str] = None) -> int:
             args.project,
             args.group,
             user=args.user,
-            whole=args.whole,
             dry_run=args.dry_run,
         )
 
@@ -364,7 +365,6 @@ def main(argv: None | list[str] = None) -> int:
             args.project,
             args.group,
             args.user,
-            args.whole,
             args.settings,
             args.label,
         )

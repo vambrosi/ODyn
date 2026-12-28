@@ -278,14 +278,14 @@ def my_tests(
 ) -> pd.DataFrame:
     """
     The test motion corrections of `user`'s experiments (`everyone`: of every
-    user's), each with its `user`: who added the experiment (not who ran a
-    job of it since), the newest submitted first (as in `mine`, from
-    `my_recordings`): the cluster's test of each ("test") and the runs of
-    each sweep (the baseline first), with the job's state and, once a report
-    is there, a few of its numbers. `folder` is where the report is, `bytes`
-    what downloading it copies, `experiment_folder` where the experiment's
-    tests are; `local` is left for the app (`cache.state`). `listing` keeps
-    what was seen of each folder (see `Listing`).
+    user's), each with its `user`: who added the experiment (not who ran a job
+    of it since), the newest submitted first (as in `mine`, from
+    `my_recordings`): the runs of each sweep (the rigid run first) and the
+    whole corrections (or a test alone, "test"), with the job's state and,
+    once a report is there, a few of its numbers. `folder` is where the report
+    is, `bytes` what downloading it copies, `experiment_folder` where the
+    experiment's tests are; `local` is left for the app (`cache.state`).
+    `listing` keeps what was seen of each folder (see `Listing`).
     """
     listing = listing or Listing()
     # Whose an experiment's tests are: whoever added it (`mine`), never who

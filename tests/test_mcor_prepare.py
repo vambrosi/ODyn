@@ -8,6 +8,8 @@ import hashlib
 import json
 
 import numpy as np
+import pandas as pd
+import pytest
 import tifffile
 
 from odyn.cluster import cluster_folder, main, mcor_tests, submit_prepare
@@ -69,13 +71,77 @@ def test_prepare_writes_what_every_correction_starts_from(tmp_path, caiman):
     # A test then shows the same frames, in the same black and white, and
     # keeps the raw video
     before = raw.stat().st_mtime_ns
-    test = group.test_motion_correction(test_acqs=4, reuse_reference=True)
+    test = group.test_motion_correction()
     assert raw.stat().st_mtime_ns == before
     [video] = test.glob("*_test.avi")
     shown = read_frame_map(frame_map_path(video))
     assert shown.equals(read_frame_map(frame_map_path(raw)))
     metrics = json.loads((test / "metrics.json").read_text())
     assert metrics["movie_levels"] == prepared["raw"]["levels"]
+
+
+def test_a_test_refuses_without_prepare(tmp_path, caiman):
+    db, group_id = a_loop(tmp_path)
+    group = db.groups[group_id]
+
+    with pytest.raises(FileNotFoundError, match="not prepared for motion correction"):
+        group.test_motion_correction()
+
+    # Nothing run, nothing written
+    assert "batches" not in caiman
+    assert not group.mcor_test_folder().exists()
+    assert not group._reference_path().exists()
+
+    # Nor when the reference Prepare named is gone
+    group.prepare_mcor(test_acqs=4)
+    group._reference_path().unlink()
+    with pytest.raises(FileNotFoundError, match="The reference of .* is gone"):
+        group.test_motion_correction()
+
+
+def test_a_test_runs_on_what_prepare_left(tmp_path, caiman, monkeypatch):
+    from odyn.groups import Group
+
+    db, group_id = a_loop(tmp_path)
+    group = db.groups[group_id]
+    path = group.prepare_mcor(test_acqs=4)
+
+    # Other acquisitions, reference and levels than a test would choose
+    every = [int(i) for i in group.acquisitions.index]
+    chosen = [every[1], every[2], every[6]]
+    prepared = json.loads(path.read_text())
+    path.write_text(
+        json.dumps(
+            prepared | {"acq_ids": chosen, "raw": {**prepared["raw"], "levels": [3, 9]}}
+        )
+    )
+    reference = np.full((48, 40), 7, np.float32)
+    tifffile.imwrite(group._reference_path(), reference)
+    files = written(group)
+    asked = []
+    save = Group.save_preview_movie
+    monkeypatch.setattr(
+        Group,
+        "save_preview_movie",
+        lambda self, **kwargs: asked.append(kwargs) or save(self, **kwargs),
+    )
+
+    folder = group.test_motion_correction(run="r1")
+
+    # Those acquisitions, aligned to that reference, nothing built again
+    names = [p.name for p in tmp_path.glob("20260304/m1/e1/raw/*.tif")]
+    assert caiman["batches"] == [[sorted(names)[i] for i in (1, 2, 6)]]
+    np.testing.assert_array_equal(caiman["template"], reference)
+    assert "input_reference_acq_ids" not in db.latest_calls("run_motion_correction")
+    summary = pd.read_csv(folder / "summary.csv")
+    assert summary["acq_id"].tolist() == chosen
+    assert summary["position"].tolist() == [1, 2, 6]
+
+    # Its video alone, in the black and white of Prepare; raw/ as it was
+    assert [a["grid"] for a in asked] == [["test"]]
+    assert asked[0]["levels"] == [3, 9]
+    assert json.loads((folder / "metrics.json").read_text())["movie_levels"] == [3, 9]
+    assert {p: t for p, t in written(group).items() if folder not in p.parents} == files
 
 
 def test_prepare_again_keeps_what_is_there_and_writes_what_is_not(tmp_path, caiman):

@@ -1635,6 +1635,62 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert (top / "metrics.json").is_file()
 
 
+def test_qc_opens_an_experiment_tested_by_its_sweep_alone(window, tmp_path):
+    import gc
+    import json
+
+    from odyn.cluster import cluster_folder
+
+    db, group_id = a_tested_experiment(tmp_path / "data")
+    top = db.groups[group_id].mcor_test_folder()
+    del db
+    gc.collect()  # its database (a cycle with its groups) closes in this thread
+
+    # Nothing at the top of the test folder: the rigid run is task 0 of the
+    # sweep, as any other run
+    folder = cluster_folder(tmp_path / "data")
+    (folder / "mcor" / f"{group_id}.json").unlink()
+
+    for path in top.iterdir():
+        if path.is_file():
+            path.unlink()
+
+    sweep = folder / "sweeps" / f"g{group_id}.json"
+    content = json.loads(sweep.read_text())
+    del content["baseline_job"]
+    sweep.write_text(
+        json.dumps(content | {"runs": [{"run": "rigid"}, *content["runs"]]})
+    )
+    jobs = folder / "jobs"
+    (jobs / f"odyn-sweep-main-g{group_id}-20.out").rename(
+        jobs / f"odyn-sweep-main-g{group_id}-21_0.out"
+    )
+    (top / "rigid" / "Group_1_e1_raw_test.avi").unlink()
+    a_video(top / "rigid" / "Group_1_e1_test.avi")
+    a_video(top / "raw" / "Group_1_e1_raw.avi")
+
+    window.context.set_user("tester")
+    qc = window.qc
+    qc.reload()
+    settle(window.context)
+
+    rows = qc.experiments[["path", "status", "runs", "local copy"]].values.tolist()
+    assert rows == [["20260304/m1/e1", "ready to compare", "1 of 2 finished", "no"]]
+
+    qc.tests_view.selectRow(0)
+    qc.download.click()
+    wait_until(lambda: qc.downloads is None)
+    settle(window.context)
+    assert qc.experiments["local copy"].tolist() == ["yes"]
+
+    # The window: raw, then the rigid run
+    qc.tests_view.selectRow(0)
+    qc.compare.click()
+    mcor = next(iter(qc.windows.values()))
+    assert [tile.video.name for tile in mcor.grid.tiles] == ["raw", "rigid"]
+    assert mcor.grid.tiles[1].video.numbers.startswith("corr 0.800")
+
+
 def test_an_approved_experiment_opens_the_curation_of_its_rois(
     window, tmp_path, monkeypatch
 ):

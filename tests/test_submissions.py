@@ -5,6 +5,8 @@ refuses (`odyn.drafts.submissions`).
 
 import json
 
+import pytest
+
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -251,111 +253,100 @@ def test_take_back_puts_the_draft_among_this_computers_again(tmp_path):
     assert "submitted_by" not in back.data
 
 
-def test_the_tick_tests_each_loop_it_adds_once(tmp_path, slurm):
+def test_the_tick_prepares_each_loop_it_adds_once(tmp_path, slurm):
     a_day(tmp_path)
     add_now(next(iter(queued(tmp_path)))[0])
+    assert process_submissions(tmp_path) == ["20260101/m1: added as session 1"]
+
+    # Said first: a dry run submits nothing
+    assert tick(tmp_path, dry_run=True).tests == [
+        "20260101/m1/e1: would submit prepare (group 1)"
+    ]
+    assert not slurm.exists()
 
     report = tick(tmp_path)
 
-    assert report.submissions == ["20260101/m1: added as session 1"]
-    assert report.tests == ["20260101/m1/e1: whole test submitted (group 1, job 4242)"]
-    # By default the final rigid correction: every acquisition, a longer job
-    # with more scratch, the report on the test's
-    script = (cluster_folder(tmp_path) / "jobs" / "mcor-test-g1.sh").read_text()
-    assert "run-mcor-test --group 1 --user alice --whole" in script
+    assert report.tests == ["20260101/m1/e1: prepare submitted (group 1, job 4242)"]
+    script = (cluster_folder(tmp_path) / "jobs" / "prepare-g1.sh").read_text()
+    assert "run-prepare --group 1 --user alice" in script
     # The log says which experiment, first
     assert (
-        "\necho 'Whole rigid motion correction of group 1 (20260101/m1/e1) for alice'\n"
-        in script
+        "\necho 'Preparation for motion correction of group 1 (20260101/m1/e1) for "
+        "alice'\n" in script
     )
-    assert "#SBATCH --time=6:00:00" in script
-    assert "#SBATCH --gres=disk:200" in script
     assert "umask 0007" in script  # the lab's group can write what it makes
     scripts = (cluster_folder(tmp_path) / "jobs").glob("*.sh")
     assert all("umask 0007" in path.read_text() for path in scripts)
 
-    # Never twice
+    # Never twice, and no sweep before it finished
     assert tick(tmp_path).tests == []
     assert slurm.read_text().count("sbatch") == 1
 
     # status says where it is
     (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
-    assert "Tests:      1 submitted, 1 running" in status(tmp_path)
-    assert "  running   group 1 rigid (all) for alice, job 4242" in status(tmp_path)
+    assert "Prepare:    1 submitted, 1 running" in status(tmp_path)
+    assert "  running   group 1 prepare for alice, job 4242" in status(tmp_path)
 
     (tmp_path / "queue.txt").write_text("")
-    log = cluster_folder(tmp_path) / "jobs" / "odyn-mcor-main-g1-4242.out"
+    log = cluster_folder(tmp_path) / "jobs" / "odyn-prepare-main-g1-4242.out"
     log.write_text("started  ...\nTraceback ...\n")
-    assert "group 1 rigid (all) for alice, job 4242" in status(tmp_path)
-    assert ": see odyn-mcor-main-g1-4242.out" in status(tmp_path)
+    assert ": see odyn-prepare-main-g1-4242.out" in status(tmp_path)
+    assert tick(tmp_path).tests == []
 
-    # Why, when Slurm says it at the end
-    log.write_text(
-        "started  ...\n[...] error: *** JOB 4242 ON cnode-10-19 CANCELLED AT "
-        "2026-10-28T04:49:05 DUE TO TIME LIMIT ***\n"
-    )
-    assert ": time limit, see odyn-mcor-main-g1-4242.out" in status(tmp_path)
-
-    sent = cluster_folder(tmp_path) / "mcor" / "1.json"
+    sent = cluster_folder(tmp_path) / "mcor" / "1" / "prepare-1.json"
     assert json.loads(sent.read_text())["path"] == "20260101/m1/e1"
 
     log.write_text("started  ...\nfinished 2026-01-01T21:00:00\n")
-    assert "Tests:      1 submitted, 1 finished" in status(tmp_path)
+    assert "Prepare:    1 submitted, 1 finished" in status(tmp_path)
 
 
-def test_the_tick_can_submit_only_a_test(tmp_path, slurm):
-    a_day(tmp_path)
-    add_now(next(iter(queued(tmp_path)))[0])
-    (tmp_path / ".odyn" / "cluster.json").write_text('{"whole_new_experiments": false}')
+@pytest.mark.parametrize(
+    "objective, runs", [(20, ["rigid", "s96_o48_d6"]), (10, ["rigid"])]
+)
+def test_the_tick_sweeps_each_loop_once_prepared(tmp_path, slurm, objective, runs):
+    from test_mcor_test import prepared
 
-    report = tick(tmp_path)
-
-    assert report.tests == ["20260101/m1/e1: test submitted (group 1, job 4242)"]
-    script = (cluster_folder(tmp_path) / "jobs" / "mcor-test-g1.sh").read_text()
-    assert "--whole" not in script and "#SBATCH --time=4:00:00" in script
-
-
-def test_the_tick_sweeps_each_loop_it_adds_with_a_grid(tmp_path, slurm):
-    a_day(tmp_path)
+    a_day(tmp_path, objective=objective)
     add_now(next(iter(queued(tmp_path)))[0])
     grid = {
-        "test_acqs": 4,
         "runs": [
             {"strides_um": [96, 96], "overlap_um": [48, 48], "max_deviation_um": 6}
         ],
     }
     (tmp_path / ".odyn" / "cluster.json").write_text(
-        json.dumps({"sweep_grid": grid, "sweep_time": "8:00:00"})
+        json.dumps({"sweep_grid": {"20": grid}, "sweep_time": "8:00:00"})
     )
+    assert tick(tmp_path).tests == [
+        "20260101/m1/e1: prepare submitted (group 1, job 4242)"
+    ]
 
-    report = tick(tmp_path)
-    assert report.tests == [
-        "20260101/m1/e1: whole test submitted (group 1, job 4242)",
-        "20260101/m1/e1: sweep submitted (group 1, jobs 4242 and 4242)",
+    # Prepare finished: the sweep, with the grid of the objective (the rigid
+    # run alone without one); said first in a dry run
+    log = cluster_folder(tmp_path) / "jobs" / "odyn-prepare-main-g1-4242.out"
+    log.write_text("started  ...\nfinished now\n")
+    prepared(Database(tmp_path), 1)
+    assert tick(tmp_path, dry_run=True).tests == [
+        "20260101/m1/e1: would submit sweep (group 1)"
+    ]
+    assert slurm.read_text().count("sbatch") == 1
+
+    assert tick(tmp_path).tests == [
+        "20260101/m1/e1: sweep submitted (group 1, job 4242)"
     ]
     sweep = json.loads((cluster_folder(tmp_path) / "sweeps" / "g1.json").read_text())
-    assert [run["run"] for run in sweep["runs"]] == ["s96_o48_d6"]
+    assert [run["run"] for run in sweep["runs"]] == runs
     script = (cluster_folder(tmp_path) / "jobs" / "mcor-sweep-g1.sh").read_text()
     assert "#SBATCH --time=8:00:00" in script
 
-    # Never twice: one test, a baseline and an array
+    # Never twice: one Prepare and one array
     assert tick(tmp_path).tests == []
-    assert slurm.read_text().count("sbatch") == 3
+    assert slurm.read_text().count("sbatch") == 2
 
     # status lists the sweep's runs by name
-    (tmp_path / "queue.txt").write_text("4242_1 PENDING\n")
+    (tmp_path / "queue.txt").write_text(f"4242_[0-{len(runs) - 1}] PENDING\n")
     said = status(tmp_path)
-    assert "Sweeps:     2 runs" in said
-    assert "  pending   group 1 s96_o48_d6 for alice, job 4242_1" in said
-
-
-def test_the_tick_can_leave_the_tests_out(tmp_path, slurm):
-    a_day(tmp_path)
-    add_now(next(iter(queued(tmp_path)))[0])
-    (tmp_path / ".odyn" / "cluster.json").write_text('{"test_new_experiments": false}')
-
-    assert tick(tmp_path).tests == []
-    assert not (cluster_folder(tmp_path) / "mcor").exists()
+    assert f"Sweeps:     {len(runs)} runs" in said
+    assert f"  pending   group 1 {runs[-1]} for alice, job 4242_{len(runs) - 1}" in said
 
 
 def test_what_the_cluster_writes_stays_writable_by_the_lab(
