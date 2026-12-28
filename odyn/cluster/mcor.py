@@ -1,12 +1,12 @@
 """
-Submitting Prepare and the sweeps of test motion corrections (and what
-their jobs run), whole corrections after a pick, runs asked again, and the
-mean images and Cellpose candidates after an approval.
+Submitting the three steps of motion correction (and what their jobs run):
+Prepare, the sweep of test motion corrections, and the final correction
+after a pick; runs asked again, and the mean images and Cellpose
+candidates after an approval.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 
@@ -22,6 +22,7 @@ from .config import (
     BASELINE_RUN,
     CORRECTION_RUN,
     ClusterConfig,
+    FINAL_STEP,
     JOBS_FOLDER,
     MCOR_FOLDER,
     PREPARE_STEP,
@@ -31,6 +32,7 @@ from .config import (
     cluster_folder,
 )
 from .records import (
+    _step_records,
     experiment_owner,
     group_objective,
     group_paths,
@@ -40,7 +42,6 @@ from .records import (
     mcor_sweep_runs,
     step_jobs,
     sweep_tasks,
-    test_name,
 )
 from .slurm import _mcor_script, _odyn_command, _sbatch
 
@@ -144,40 +145,43 @@ def submit_reruns(
 ) -> None:
     """
     Submit again the jobs a `Group.run_again` call asked for, once each: the
-    whole correction of the experiment (`CORRECTION_RUN`, with its settings,
-    label and pick), and runs of its sweep. Each record keeps the call it
-    ran (`rerun_call_id`), so a call is never run twice.
+    last final correction of the experiment (`CORRECTION_RUN`, with its
+    pick; it goes on from where it stopped), and runs of its sweep. Each
+    record keeps the call it ran (`rerun_call_id`), so a call is never run
+    twice.
     """
     folder = cluster_folder(db.main_folder, project)
+    finals = step_jobs(db.main_folder, project, FINAL_STEP)
 
     for group_id, rerun in sorted(latest_reruns(db).items()):
         call_id, names = rerun["call_id"], set(rerun["runs"])
-        sent_path = folder / MCOR_FOLDER / f"{group_id}.json"
         sweep_path = folder / SWEEPS_FOLDER / f"g{group_id}.json"
+        last = finals.get(group_id)
 
         try:
-            if CORRECTION_RUN in names and sent_path.is_file():
-                sent = read_json(sent_path)
+            if (
+                CORRECTION_RUN in names
+                and last is not None
+                and last.get("rerun_call_id") != call_id
+            ):
+                what = f"group {group_id}: final correction with {last['run']} again"
 
-                # Only a whole correction: a test is a run of the sweep
-                if sent.get("rerun_call_id") != call_id and sent.get("whole"):
-                    what = f"group {group_id}: {test_name(sent)} again"
-
-                    if dry_run:
-                        report.tests.append(f"would submit {what}")
-                    else:
-                        job_id = submit_mcor_test(
-                            db.main_folder,
-                            project,
-                            group_id,
-                            user=sent["user"],
-                            settings=sent.get("settings") or None,
-                            label=sent.get("label"),
-                            pick_call_id=sent.get("pick_call_id"),
-                        )
-                        again = read_json(sent_path)
-                        write_json(sent_path, again | {"rerun_call_id": call_id})
-                        report.tests.append(f"{what} submitted (job {job_id})")
+                if dry_run:
+                    report.tests.append(f"would submit {what}")
+                else:
+                    job_id = submit_final(
+                        db.main_folder,
+                        project,
+                        group_id,
+                        {
+                            "call_id": last["pick_call_id"],
+                            "user": last["user"],
+                            "run": last["run"],
+                            "settings": last["settings"],
+                        },
+                        rerun_call_id=call_id,
+                    )
+                    report.tests.append(f"{what} submitted (job {job_id})")
 
             if names - {CORRECTION_RUN} and sweep_path.is_file():
                 sweep = read_json(sweep_path)
@@ -243,181 +247,114 @@ def submit_picks(
     db: Database, project: None | str, report: TickReport, dry_run: bool
 ) -> None:
     """
-    Submit a whole correction for the latest pick of each group
-    (`latest_picks`) that needs one and was not submitted yet, with the
-    picked settings, recorded as the user who picked them.
+    Submit the final correction (`submit_final`) of each group whose latest
+    pick (`latest_picks`) has none yet, with the picked settings, as the job
+    of the user who picked them. A final correction names the pick it runs
+    (`pick_call_id`), as a whole correction of `mcor/<group_id>.json` does;
+    a pick that kept the last whole correction (`correct` false) needs none.
     """
+    finals = step_jobs(db.main_folder, project, FINAL_STEP)
     folder = cluster_folder(db.main_folder, project) / MCOR_FOLDER
 
     for group_id, pick in sorted(latest_picks(db).items()):
-        if not pick["correct"]:
-            continue
-
         try:
-            sent = read_json(folder / f"{group_id}.json")
+            whole = read_json(folder / f"{group_id}.json")
         except (OSError, ValueError):
-            sent = {}
+            whole = {}
 
-        if sent.get("pick_call_id") == pick["call_id"]:
+        ran = [job.get("pick_call_id") for job in (finals.get(group_id, {}), whole)]
+
+        if not pick["correct"] or pick["call_id"] in ran:
             continue
 
-        what = f"{pick['run']} (all) of group {group_id}"
+        what = f"final correction of group {group_id} with {pick['run']}"
 
         if dry_run:
             report.tests.append(f"would submit {what}")
             continue
 
         try:
-            job_id = submit_mcor_test(
-                db.main_folder,
-                project,
-                group_id,
-                user=pick["user"],
-                settings=pick["settings"],
-                label=f"{pick['run']} (all)",
-                pick_call_id=pick["call_id"],
-            )
+            job_id = submit_final(db.main_folder, project, group_id, pick)
             report.tests.append(f"{what} submitted (job {job_id})")
 
         except Exception as error:  # the next tick tries again
             report.errors.append(f"{what}: {type(error).__name__}: {error}")
 
 
-def mcor_test_script(
+def submit_final(
     main_folder: str | Path,
     project: None | str,
     group_id: int,
-    user: str,
-    config: ClusterConfig,
-    settings: None | dict = None,
-    label: None | str = None,
-    path: str = "",
-) -> str:
-    """
-    The job script of one whole correction (see `submit_mcor_test`); `path`
-    is the experiment folder, said in its log.
-    """
-    settings = settings or {}
-    command = [
-        *_odyn_command(main_folder, project),
-        "run-mcor-test",
-        "--group",
-        str(group_id),
-        "--user",
-        user,
-        "--whole",
-        *(["--settings", json.dumps(settings)] if settings else []),
-        *(["--label", label] if label else []),
-    ]
-    pw_rigid = bool(settings.get("pw_rigid"))
-    where = f"group {group_id}" + (f" ({path})" if path else "")
-
-    return _mcor_script(
-        main_folder,
-        project,
-        config,
-        name=f"odyn-mcor-{project or 'main'}-g{group_id}",
-        about=(
-            f"Whole {'piecewise rigid' if pw_rigid else 'rigid'} motion correction "
-            f"of {where} for {user}"
-        ),
-        command=shlex.join(command),
-        time=config.whole_pw_time if pw_rigid else config.whole_time,
-        disk_gb=config.whole_disk_gb,
-    )
-
-
-def submit_mcor_test(
-    main_folder: str | Path,
-    project: None | str,
-    group_id: int,
+    pick: dict,
     *,
-    user: None | str = None,
-    settings: None | dict = None,
-    label: None | str = None,
-    pick_call_id: None | int = None,
+    rerun_call_id: None | int = None,
     dry_run: bool = False,
 ) -> None | str:
     """
-    Submit a whole correction of `group_id` (`Group.test_motion_correction`
-    with `whole`) as its own job, recorded as `user`'s: by default whoever
-    added the experiment. The job corrects and saves every acquisition (with
-    `whole_time`, or `whole_pw_time` for piecewise rigid, and
-    `whole_disk_gb`) and reports on the test acquisitions. `settings` are
-    the test settings (`CANDIDATE_SETTINGS`; rigid by default), `label` the
-    name on the report, and `pick_call_id` the `pick_mcor_candidate` call it
-    runs. Writes the script to `jobs/` and what was submitted to
-    `mcor/<group_id>.json`. Returns the job id (`None` in a dry run, which
-    only writes and shows the script).
+    Submit the final correction of `group_id`
+    (`Group.final_motion_correction`) as a job, with the settings of `pick`
+    (as `latest_picks` has it: its `call_id`, `run`, `settings`, and `user`,
+    whose job it is): with `whole_time`, or `whole_pw_time` for piecewise
+    rigid, and `whole_disk_gb` of scratch. Refused before
+    `Group.prepare_mcor` ran. Writes the script to `jobs/` and the job to
+    `mcor/<group_id>/final-<n>.json`, with the pick (`run`, `settings`,
+    `pick_call_id`) and, for a job run again, `rerun_call_id`. Returns the
+    job id (`None` in a dry run, which only writes and shows the script).
     """
     db = Database(main_folder, project=project)
-
-    if user is None:
-        user = experiment_owner(db, group_id)
-
-    path = group_paths(db, group_id)
+    db.groups[group_id]._prepared()  # raises before Prepare
     config = ClusterConfig.read(main_folder)
-    folder = cluster_folder(main_folder, project)
-    script = folder / JOBS_FOLDER / f"mcor-test-g{group_id}.sh"
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text(
-        mcor_test_script(
-            main_folder, project, group_id, user, config, settings, label, path=path
-        )
-    )
-    job_id = _sbatch([str(script)], dry_run)
-
-    if job_id is None:
-        print(script.read_text())
-        return None
-
-    write_json(
-        folder / MCOR_FOLDER / f"{group_id}.json",
-        {
-            "group_id": group_id,
-            "path": path,
-            "job_id": job_id,
-            "user": user,
-            "whole": True,
-            "settings": settings or {},
-            "label": label,
-            "pick_call_id": pick_call_id,
-            "submitted_at": datetime.now().strftime(TIME_FORMAT),
+    settings = candidate_settings(pick["settings"])
+    job_id = _submit_group_job(
+        main_folder,
+        project,
+        group_id,
+        user=pick["user"],
+        kind=FINAL_STEP,
+        what=f"final motion correction with {pick['run']}",
+        commands=("run-final",),
+        dry_run=dry_run,
+        resources={
+            "time": config.whole_pw_time if settings["pw_rigid"] else config.whole_time,
+            "disk_gb": config.whole_disk_gb,
         },
     )
-    logger.info(
-        f"Submitted the whole motion correction of group {group_id} as job {job_id}."
-    )
+
+    if job_id is not None:
+        _record_job(
+            db,
+            group_id,
+            FINAL_STEP,
+            job_id,
+            pick["user"],
+            run=pick["run"],
+            settings=settings,
+            pick_call_id=pick["call_id"],
+            **({} if rerun_call_id is None else {"rerun_call_id": rerun_call_id}),
+        )
 
     return job_id
 
 
-def run_mcor_test(
-    main_folder: str | Path,
-    project: None | str,
-    group_id: int,
-    user: str,
-    settings: None | dict = None,
-    label: None | str = None,
+def run_final(
+    main_folder: str | Path, project: None | str, group_id: int, user: str
 ) -> Path:
     """
-    What the job of `submit_mcor_test` runs: the whole correction,
-    `whole_batch_acqs` at a time when set, with `settings`
-    (`CANDIDATE_SETTINGS`), `label` and `by_condition`, recorded as `user`.
-    Returns the test folder.
+    What the job of `submit_final` runs: `Group.final_motion_correction`
+    with the pick of the last final correction recorded for `group_id`,
+    `whole_batch_acqs` at a time when set, recorded as `user`. Returns
+    `full/` of its test folder.
     """
     db = Database(main_folder, project=project, user=user)
     config = ClusterConfig.read(main_folder)
-    given = candidate_settings(settings) if settings else {}
-    given["by_condition"] = config.by_condition
-
-    if label:
-        given["label"] = label
+    folder = cluster_folder(main_folder, project)
+    job = read_json(_step_records(folder, FINAL_STEP)[group_id])
+    given = {**job["settings"], "label": f"{job['run']} (all)"}
 
     if config.whole_batch_acqs:
         given["batch_acqs"] = int(config.whole_batch_acqs)
 
-    return db.groups[group_id].test_motion_correction(whole=True, **given)
+    return db.groups[group_id].final_motion_correction(**given)
 
 
 def submit_prepare(
@@ -461,37 +398,37 @@ def submit_prepare(
     )
 
     if job_id is not None:
-        write_json(
-            _new_job_record(main_folder, project, group_id, PREPARE_STEP),
-            {
-                "step": PREPARE_STEP,
-                "group_id": group_id,
-                "path": group_paths(db, group_id),
-                "job_id": job_id,
-                "user": user,
-                "submitted_at": datetime.now().strftime(TIME_FORMAT),
-                "state": "pending",
-            },
-        )
+        _record_job(db, group_id, PREPARE_STEP, job_id, user)
 
     return job_id
 
 
-def _new_job_record(
-    main_folder: str | Path, project: None | str, group_id: int, step: str
-) -> Path:
+def _record_job(
+    db: Database, group_id: int, step: str, job_id: str, user: str, **more: Any
+) -> None:
     """
-    Where the next job of `step` of `group_id` is recorded:
-    `mcor/<group_id>/<step>-<n>.json`, with `n` one more than the last.
+    Record job `job_id` of `step` of `group_id`, for `user`, with `more`:
+    in `mcor/<group_id>/<step>-<n>.json`, `n` one more than the last.
     """
-    folder = cluster_folder(main_folder, project) / MCOR_FOLDER / str(group_id)
+    folder = cluster_folder(db.main_folder, db.project) / MCOR_FOLDER / str(group_id)
     sent = [
         int(found[1])
         for path in folder.glob(f"{step}-*.json")
         if (found := re.fullmatch(rf"{re.escape(step)}-(\d+)\.json", path.name))
     ]
-
-    return folder / f"{step}-{max(sent, default=0) + 1}.json"
+    write_json(
+        folder / f"{step}-{max(sent, default=0) + 1}.json",
+        {
+            "step": step,
+            "group_id": group_id,
+            "path": group_paths(db, group_id),
+            "job_id": job_id,
+            "user": user,
+            "submitted_at": datetime.now().strftime(TIME_FORMAT),
+            "state": "pending",
+            **more,
+        },
+    )
 
 
 def run_prepare(

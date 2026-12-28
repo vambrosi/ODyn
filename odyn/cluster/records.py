@@ -24,6 +24,7 @@ from ..utils import CallFlag
 from .config import (
     BASELINE_RUN,
     ENDED,
+    FINAL_STEP,
     JOBS_FOLDER,
     MCOR_FOLDER,
     PREPARE_STEP,
@@ -64,7 +65,9 @@ def group_objective(db: Database, group_id: int) -> None | int:
 def latest_picks(db: Database) -> dict[int, dict]:
     """
     The latest `pick_mcor_candidate` call of each group: `call_id`, `user`,
-    `run`, `settings` and `correct` (whether it needs a whole correction).
+    `run`, `settings` and `correct`: whether it needs a final correction
+    (false for a pick that kept the last whole correction, recorded as
+    `{"correct": false}`).
     """
     calls = db.calls
 
@@ -89,7 +92,7 @@ def latest_picks(db: Database) -> dict[int, dict]:
                 "user": str(call["user"]),
                 "run": str(output.get("run")),
                 "settings": dict(inputs.get("settings") or {}),
-                "correct": bool(output.get("correct")),
+                "correct": bool(output.get("correct", True)),
             }
 
     return picks
@@ -334,9 +337,8 @@ def archive_tests(group, approval: dict, pick: None | dict = None) -> Path:
     Copy what is worth keeping of `group`'s tests into `report/` beside its
     reference (`processed/mcor/` of its first experiment): the full run's
     report (`FULL_REPORT_FILES`), each test's numbers (`TEST_REPORT_FILES`,
-    in `tests/<run>/`; the whole correction's in `tests/final/`) and
-    `approval.json` (who approved what, when, and from which pick). Each
-    copy is checked by size. Returns the folder.
+    in `tests/<run>/`) and `approval.json` (who approved what, when, and
+    from which pick). Each copy is checked by size. Returns the folder.
     """
     from ..groups import FULL_FOLDER
 
@@ -346,16 +348,18 @@ def archive_tests(group, approval: dict, pick: None | dict = None) -> Path:
     copies: list[tuple[Path, Path]] = [
         (tests / FULL_FOLDER / name, folder / name) for name in FULL_REPORT_FILES
     ]
-    runs = [("final", tests)] + [
-        (run.name, run)
+    runs = [
+        run
         for run in sorted(tests.iterdir())
         if run.is_dir()
         and run.name != FULL_FOLDER  # copied above, as the full run's
         and (run / "metrics.json").is_file()
     ]
 
-    for name, run in runs:
-        copies += [(run / f, folder / "tests" / name / f) for f in TEST_REPORT_FILES]
+    for run in runs:
+        copies += [
+            (run / f, folder / "tests" / run.name / f) for f in TEST_REPORT_FILES
+        ]
 
     for source, target in copies:
         if not source.is_file():
@@ -398,28 +402,33 @@ def pick_candidate(
     run: str,
     folder: str | Path,
     set_aside: Sequence[str] = (),
-) -> bool:
+) -> None:
     """
     Pick test `run` (report in `folder`) to correct every acquisition of
     `group_id`, recorded as the `db` user (`Group.pick_mcor_candidate`). The
-    next tick submits the whole correction (`submit_picks`). Returns whether
-    one is needed. Refused while the last whole correction of the group is
-    still running, since both would write the same files. `set_aside` are
-    the runs set aside before it, first to last (`Group.pick_mcor_candidate`).
+    next tick submits the final correction (`submit_picks`). Refused while
+    the last final correction of the group (or its whole correction of
+    `mcor/<group_id>.json`) is still running, since both would write the
+    same files. `set_aside` are the runs set aside before it, first to last
+    (`Group.pick_mcor_candidate`).
     """
+    final = step_jobs(db.main_folder, db.project, FINAL_STEP).get(group_id)
     sent = cluster_folder(db.main_folder, db.project) / MCOR_FOLDER / f"{group_id}.json"
-
-    if sent.is_file():
-        last = next(
+    whole = (
+        next(
             (
                 test
                 for test in mcor_tests(db.main_folder, db.project)
-                if int(test["group_id"]) == group_id
+                if int(test["group_id"]) == group_id and test.get("whole")
             ),
             None,
         )
+        if sent.is_file()
+        else None
+    )
 
-        if last is not None and last.get("whole") and last["state"] not in ENDED:
+    for last in (final, whole):
+        if last is not None and last["state"] not in ENDED:
             raise ValueError(
                 f"The last motion correction of every acquisition of group {group_id} "
                 f"(job {last['job_id']}) has not finished yet; pick again once it has."
@@ -432,30 +441,9 @@ def pick_candidate(
     except (OSError, ValueError) as error:
         raise ValueError(f"No settings of {run} to pick ({error}).") from None
 
-    return db.groups[group_id].pick_mcor_candidate(
+    db.groups[group_id].pick_mcor_candidate(
         run=run, settings=candidate_settings(settings), set_aside=list(set_aside)
     )
-
-
-def pick_repeats(folder: str | Path, top: str | Path) -> tuple[bool, bool]:
-    """
-    Whether picking the test in `folder` repeats the settings of the last
-    whole correction, whose report is in `top` (the experiment's test folder,
-    on the share or its copy here), and whether that last one was rigid (or
-    none was run). Its files are kept then, not corrected again.
-    """
-
-    def settings(where: Path) -> dict:
-        try:
-            return read_json(Path(where) / "metrics.json").get("settings") or {}
-        except (OSError, ValueError):
-            return {}
-
-    picked = candidate_settings(settings(folder))
-    whole = settings(top)
-    last = candidate_settings(whole) if whole.get("whole") else None
-
-    return last == picked, last is None or not last.get("pw_rigid")
 
 
 def latest_reruns(db: Database) -> dict[int, dict]:
@@ -728,9 +716,9 @@ def step_jobs(
     main_folder: str | Path, project: None | str, step: str
 ) -> dict[int, dict]:
     """
-    The last job of `step` (`PREPARE_STEP`) submitted for each group, by
-    group: its record (see `_step_records`), with its `log` and `state` as
-    `mcor_tests` has them.
+    The last job of `step` (`PREPARE_STEP`, `FINAL_STEP`) submitted for each
+    group, by group: its record (see `_step_records`), with its `log` and
+    `state` as `mcor_tests` has them.
     """
     folder = cluster_folder(main_folder, project)
     records = _step_records(folder, step)
@@ -770,9 +758,10 @@ def _step_records(folder: Path, step: str) -> dict[int, Path]:
 def record_job_states(main_folder: str | Path, project: None | str) -> int:
     """
     Write each job's state (as `mcor_tests` sees it here, with `squeue`)
-    into its record (tests, sweeps, and the last Prepare of each group), so
-    the app, which has no `squeue`, can tell a job that stopped from one
-    still running. Returns how many records changed.
+    into its record (tests, sweeps, and the last Prepare and final
+    correction of each group), so the app, which has no `squeue`, can tell
+    a job that stopped from one still running. Returns how many records
+    changed.
     """
     in_queue = _slurm_jobs()
 
@@ -814,15 +803,18 @@ def record_job_states(main_folder: str | Path, project: None | str) -> int:
             write_json(path, sweep | {"states": states})
             changed += 1
 
-    for group_id, path in _step_records(folder, PREPARE_STEP).items():
-        job = read_json(path)
-        name = f"odyn-{PREPARE_STEP}-{project or 'main'}-g{group_id}"
-        log = logs / f"{name}-{job['job_id']}.out"
-        state = _job_state(str(job["job_id"]), log if log.is_file() else None, in_queue)
+    for step in (PREPARE_STEP, FINAL_STEP):
+        for group_id, path in _step_records(folder, step).items():
+            job = read_json(path)
+            name = f"odyn-{step}-{project or 'main'}-g{group_id}"
+            log = logs / f"{name}-{job['job_id']}.out"
+            state = _job_state(
+                str(job["job_id"]), log if log.is_file() else None, in_queue
+            )
 
-        if job.get("state") != state:
-            write_json(path, job | {"state": state})
-            changed += 1
+            if job.get("state") != state:
+                write_json(path, job | {"state": state})
+                changed += 1
 
     return changed
 

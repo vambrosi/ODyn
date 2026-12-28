@@ -20,14 +20,15 @@ LOG_FILE = "tick.log"
 STOP_FILE = "STOP"
 SEEN_FILE = "seen.json"
 MCOR_FOLDER = "mcor"
-# The step of motion correction a job record in `mcor/<group_id>/` is of
+# The steps of motion correction a job record in `mcor/<group_id>/` is of
 PREPARE_STEP = "prepare"
+FINAL_STEP = "final"
 SWEEPS_FOLDER = "sweeps"
 # The rigid run of a sweep (its task 0), which every other run is compared
 # with
 BASELINE_RUN = "rigid"
 
-# The name `Group.run_again` gives the whole correction of the experiment,
+# The name `Group.run_again` gives the final correction of the experiment,
 # as opposed to the runs of its sweep
 CORRECTION_RUN = "correction"
 
@@ -90,9 +91,8 @@ class ClusterConfig:
     sweep_time: None | str = None
     # Prepare takes the test acquisitions, and the reference its frames,
     # from every condition alike (the acquisition annotation `condition`, as
-    # before and after anesthesia): a share of each, spread over it, and so
-    # does a whole correction for its report. Experiments with one
-    # condition, or none, are not affected
+    # before and after anesthesia): a share of each, spread over it.
+    # Experiments with one condition, or none, are not affected
     by_condition: bool = True
     # Days after an approval its tests are kept on the share, before the tick
     # keeps their numbers in `processed/mcor/report/` and deletes the rest
@@ -104,16 +104,16 @@ class ClusterConfig:
     mcor_memory: str = "96G"
     mcor_time: str = "4:00:00"
     mcor_disk_gb: int = 128  # the node's scratch disk, for caiman's temporary files
-    # A whole correction: longer, and more scratch (a batch of 40 acquisitions
-    # and the 24 the report reads, about 2.5 GB each at 1200 x 1200 px)
+    # The final correction: longer, and more scratch (a batch of 40
+    # acquisitions, about 2.5 GB each at 1200 x 1200 px)
     whole_time: str = "6:00:00"
     whole_pw_time: str = "12:00:00"  # piecewise rigid, slower
     whole_disk_gb: int = 200
-    # How many acquisitions a whole correction corrects and saves at a time
-    # (`Group.test_motion_correction`, 40 by default). A job that stops goes
-    # on from the last batch saved, so fewer per batch lose less to a time
-    # limit; long acquisitions (grabs of thousands of frames) want 1. A
-    # correction stopped partway starts over when this changes
+    # How many acquisitions the final correction corrects and saves at a
+    # time (`Group.final_motion_correction`, 40 by default). A job that
+    # stops goes on from the last batch saved, so fewer per batch lose less
+    # to a time limit, and long acquisitions (grabs of thousands of frames)
+    # want 1. A correction stopped partway starts over when this changes
     whole_batch_acqs: None | int = None
     scratch: str = "/mnt/scratch"
     # The first step of motion correction (`submit_prepare`) reads the raw

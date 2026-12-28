@@ -5,10 +5,10 @@ Tests, Final check), a page each, and the tools of the page on a bar at the
 right, each with its shortcut (in its tooltip).
 
 The full run (`full/`) has every acquisition raw (from
-`Group.prepare_mcor`) and as corrected and saved (by the whole correction),
-at half size, read from the files as they play (too long to hold), with the
-acquisition shown and the plots over every frame. Two steps show it, on the
-same page:
+`Group.prepare_mcor`) and those the raw check kept as corrected and saved
+(by `Group.final_motion_correction`), at half size, read from the files as
+they play (too long to hold), with the acquisition shown and the plots over
+every frame. Two steps show it, on the same page:
 
 **Raw check** shows the raw video alone, which is there before any
 correction. E excludes the acquisition shown; Finished raw check, at the
@@ -16,10 +16,10 @@ foot of the bar, claims the list (the cluster records it as
 `Group.check_raw`) and goes on to the tests. The window opens on it until
 the raw check is done.
 
-**Final check** shows raw | corrected, once the picked correction is saved
-(a pick of the settings the full run already used goes straight there).
-The same list of exclusions, still open to change, goes with Approve
-(`Group.approve_mcor_files`).
+**Final check** shows raw | corrected, once the picked correction is saved:
+the frames of the corrected video alone, so the acquisitions the raw check
+excluded are in neither. Its exclusions add to those of the raw check, and
+both go with Approve (`Group.approve_mcor_files`).
 
 **Tests** shows the raw video and every finished run's test video side by
 side, playing in step (`player`), each with its numbers, and Pick
@@ -209,6 +209,26 @@ def details_line(run: Run) -> str:
     return f"{run.name}: {', '.join(parts)}" if parts else run.name
 
 
+def _frames_of(
+    frames: None | pd.DataFrame, others: None | pd.DataFrame
+) -> None | np.ndarray:
+    """
+    Which of the frames of a video (`frames`, its frame map) another video
+    has too (`others`, its frame map), in order, or `None` for all of them
+    (or when either map is missing).
+    """
+    if frames is None or others is None:
+        return None
+
+    keys = ["acq_id", "frame_in_acq"]
+    found = frames[keys].merge(
+        others[keys].drop_duplicates(), how="left", indicator=True
+    )
+    shown = np.flatnonzero(found["_merge"].to_numpy() == "both")
+
+    return None if len(shown) == len(frames) else shown
+
+
 def frame_positions(
     frames: None | pd.DataFrame, data: dict[str, np.ndarray]
 ) -> None | np.ndarray:
@@ -303,7 +323,8 @@ class McorWindow(QWidget):
         # Where the experiment's corrected files and reference are, on the share
         self.saved_folder = saved_folder
         self.step = TESTS_STEP
-        self.full_videos: list[Video] = []  # raw, and corrected once there
+        # Raw for the raw check, then raw and corrected for the final check
+        self.full_videos: list[Video] = []
         self.full_shown: None | int = None  # the step the full grid is set for
         self.excluded = [int(acq_id) for acq_id in excluded]  # in order
         self.runs: dict[str, Run] = {}  # each tile's run, by the tile's name
@@ -542,14 +563,29 @@ class McorWindow(QWidget):
         self.full_videos = [
             Video("raw", raw, candidate=False, color=RAW_COLOR, stream=True)
         ]
+        frames = read_frame_map(frame_map_path(raw))
+        self.frame_maps = {RAW_STEP: frames}
 
+        # The final check: the raw frames the corrected video has too
         if corrected is not None:
-            self.full_videos.append(
-                Video("corrected", corrected, color=run_color(0), stream=True)
+            shown = _frames_of(frames, read_frame_map(frame_map_path(corrected)))
+            self.full_videos += [
+                Video(
+                    "raw",
+                    raw,
+                    candidate=False,
+                    color=RAW_COLOR,
+                    stream=True,
+                    shown=shown,
+                ),
+                Video("corrected", corrected, color=run_color(0), stream=True),
+            ]
+            self.frame_maps[FINAL_STEP] = (
+                frames if shown is None else frames.iloc[shown].reset_index(drop=True)
             )
 
         self.full_shown = None
-        self.full_frames = read_frame_map(frame_map_path(raw))
+        self.full_frames = frames
         data = read_summary(folder)
         self.full_data = data
         self.full_x = None
@@ -563,7 +599,6 @@ class McorWindow(QWidget):
             self.full_plots.set_series([Series("corrected", run_color(0), data)])
             self.full_plots.show_runs(["corrected"])
             self.full_missing.setText("")
-            self.full_x = frame_positions(self.full_frames, data)
 
         if self.final_ready and corrected is not None:
             self.show_step(FINAL_STEP)
@@ -736,7 +771,12 @@ class McorWindow(QWidget):
 
         if step != TESTS_STEP and step != self.full_shown:
             self.full_shown = step
-            videos = self.full_videos[:1] if step == RAW_STEP else self.full_videos
+            videos = self.full_videos[:1] if step == RAW_STEP else self.full_videos[1:]
+            self.full_frames = self.frame_maps[step]
+            data = self.full_data
+            self.full_x = (
+                None if data is None else frame_positions(self.full_frames, data)
+            )
             self.full_grid.set_videos(videos, columns=len(videos))
             self.history = [
                 e for e in self.history if e[0] != "hide" or e[1] is not self.full_grid

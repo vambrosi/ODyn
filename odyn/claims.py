@@ -7,7 +7,7 @@ ROIs curated, their traces checked) is one small file,
 if none is there (`claim`): a second person deciding the same step of the
 same experiment learns at once who did it first. The tick then records each
 claim in the database as the person who made it (with
-`cluster.apply_claims`), starts what follows (a whole correction after a
+`cluster.apply_claims`), starts what follows (a final correction after a
 pick, the traces of ROIs), and files it in `claims/done/`. A claim the tick
 refuses stays, with the reason, for its author to see on the QC page;
 deciding that step again replaces it.

@@ -123,16 +123,18 @@ class FrameStream:
     """
     A video's frames read from its file as they are shown, for videos too
     long to hold in memory (a full run's: thousands of frames). Indexed and
-    measured as the array `read_frames` returns; playing on reads the next
+    measured as the array `read_frames` returns, or as the frames `shown`
+    of it (their indices in the file, in order); playing on reads the next
     frame, a jump seeks (each frame of an MJPG video stands alone, so it is
     quick).
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, shown: None | Sequence[int] = None):
         import cv2
 
         self.capture = cv2.VideoCapture(str(path))
         self.count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.shown = None if shown is None else np.asarray(shown, int)
         self.next = 0
 
         if not self.capture.isOpened() or self.count <= 0:
@@ -140,10 +142,13 @@ class FrameStream:
             raise OSError(f"No frames could be read from '{path}'.")
 
     def __len__(self) -> int:
-        return self.count
+        return self.count if self.shown is None else len(self.shown)
 
     def __getitem__(self, index: int) -> np.ndarray:
         import cv2
+
+        if self.shown is not None:
+            index = int(self.shown[index])
 
         if index != self.next:
             self.capture.set(cv2.CAP_PROP_POS_FRAMES, index)
@@ -167,7 +172,9 @@ class FrameStream:
 class Video:
     """
     A video to show: its name, a line of numbers, and its file, read whole
-    into memory, or as shown (`stream`, for long ones).
+    into memory, or as shown (`stream`, for long ones). A streamed video
+    plays the frames `shown` of its file (their indices, in order; all by
+    default).
     """
 
     name: str
@@ -176,6 +183,7 @@ class Video:
     candidate: bool = True  # can be picked (not the raw video)
     color: None | QColor = None  # its color in the plots, as a square by its name
     stream: bool = False
+    shown: None | Sequence[int] = field(default=None, repr=False)
     frames: None | np.ndarray | FrameStream = field(default=None, repr=False)
 
 
@@ -200,7 +208,9 @@ class FrameReader(QThread):
 
             try:
                 video.frames = (
-                    FrameStream(video.path) if video.stream else read_frames(video.path)
+                    FrameStream(video.path, video.shown)
+                    if video.stream
+                    else read_frames(video.path)
                 )
             except OSError as error:
                 self.failed.emit(index, str(error))
@@ -974,9 +984,11 @@ class VideoGrid(QWidget):
             tile.setVisible(tile in shown or tile in self.aside)
 
     def close_streams(self) -> None:
+        """Close the files of the streamed videos, opened again once shown."""
         for tile in self.tiles:
             if isinstance(tile.video.frames, FrameStream):
                 tile.video.frames.close()
+                tile.video.frames = None
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self.pause()

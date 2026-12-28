@@ -713,6 +713,66 @@ def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
     window.close()
 
 
+def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
+    from odyn.app.mcor_window import McorWindow
+    from odyn.groups import frame_map_path, write_frame_map
+    from odyn.mcor_report import write_shifts_summary
+
+    # Raw: acquisitions 4, 9 and 12; corrected: 4 and 12, as the raw check
+    # excluded 9
+    full = tmp_path / "full"
+    raw = a_video(full / "G_e1_raw.avi", frames=9)
+    corrected = a_video(full / "G_e1_mcor.avi", frames=6)
+    write_frame_map(frame_map_path(raw), [4] * 3 + [9] * 3 + [12] * 3, [0, 1, 2] * 3)
+    write_frame_map(frame_map_path(corrected), [4] * 3 + [12] * 3, [0, 1, 2] * 2)
+    write_shifts_summary(
+        full / "shifts_summary.npz", np.zeros((20, 2)), None, [], [], [4, 12], [10] * 2
+    )
+    approved = []
+    window = McorWindow(
+        "e1",
+        tmp_path,
+        [],
+        print,
+        excluded=[9],
+        approve=approved.append,
+        final_ready=True,
+        raw_checked=True,
+    )
+    window.show()
+    grid = window.full_grid
+    loaded(grid)
+
+    # Raw | corrected, the frames of the acquisitions corrected in both
+    assert window.final_action.isChecked()
+    assert [tile.video.name for tile in grid.tiles] == ["raw", "corrected"]
+    assert grid.frame_count == 6
+    grid.seek(3)
+    assert window.full_info.text().startswith("Acquisition 12 (2 of 2)")
+    shown = [int(tile.video.frames[3].mean()) for tile in grid.tiles]
+    assert abs(shown[0] - 140) < 5 and abs(shown[1] - 80) < 5  # frames 6 and 3
+    assert window.full_plots.marker == 10
+
+    # Its exclusions add to those of the raw check; Approve gives both
+    window.exclude_action.trigger()
+    assert window.excluded_label.text() == "Excluded: 9, 12"
+    window.approve_action.trigger()
+    assert approved == [[9, 12]]
+
+    # The raw check still shows every raw frame, as often as asked
+    for _ in range(2):
+        window.raw_action.trigger()
+        loaded(grid)
+        assert [tile.video.name for tile in grid.tiles] == ["raw"]
+        assert grid.frame_count == 9
+        assert abs(int(grid.tiles[0].video.frames[3].mean()) - 80) < 5
+        window.final_action.trigger()
+        loaded(grid)
+        assert grid.frame_count == 6
+
+    window.close()
+
+
 def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     from PySide6.QtGui import QDesktopServices
 

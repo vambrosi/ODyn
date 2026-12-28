@@ -28,6 +28,7 @@ import pandas as pd
 
 from .cluster import (
     CORRECTION_RUN,
+    FINAL_STEP,
     ClusterConfig,
     cluster_folder,
     crashed,
@@ -38,6 +39,7 @@ from .cluster import (
     mcor_tests,
     pending_requests,
     segmentation_states,
+    step_jobs,
 )
 from .database import SyncFlag
 from .groups import FULL_FOLDER, RAW_PREVIEW_FOLDER, mcor_test_folder
@@ -281,7 +283,8 @@ def my_tests(
     user's), each with its `user`: who added the experiment (not who ran a job
     of it since), the newest submitted first (as in `mine`, from
     `my_recordings`): the runs of each sweep (the rigid run first) and the
-    whole corrections (or a test alone, "test"), with the job's state and,
+    final corrections (their report in `full/`; or a whole correction or a
+    test alone of `mcor/<group_id>.json`), with the job's state and,
     once a report is there, a few of its numbers. `folder` is where the report
     is, `bytes` what downloading it copies, `experiment_folder` where the
     experiment's tests are; `local` is left for the app (`cache.state`).
@@ -296,9 +299,21 @@ def my_tests(
         for (kind, row_id), who in mine["user"].items()
         if kind == "experiment"
     }
-    jobs = [
-        {**test, "run": None} for test in mcor_tests(db.main_folder, db.project)
-    ] + mcor_sweep_runs(db.main_folder, db.project)
+    finals = step_jobs(db.main_folder, db.project, FINAL_STEP).values()
+    jobs = (
+        [{**test, "run": None} for test in mcor_tests(db.main_folder, db.project)]
+        + [
+            {
+                **job,
+                "run": None,
+                "label": f"{job['run']} (all)",
+                "whole": True,
+                "folder": FULL_FOLDER,
+            }
+            for job in finals
+        ]
+        + mcor_sweep_runs(db.main_folder, db.project)
+    )
     jobs.sort(key=lambda job: job["submitted_at"], reverse=True)  # stable
     submitted = {
         int(row_id): when
@@ -328,7 +343,7 @@ def my_tests(
             tops[group_id] = mcor_test_folder(db, group_id, acquisitions)
 
         top = tops[group_id]
-        folder = top / job["run"] if job["run"] else top
+        folder = top / (job["run"] or job.get("folder", ""))
         times = [submitted[i] for i in exp_ids if i in submitted]
         row = {
             "submitted_at": max(times) if times else None,

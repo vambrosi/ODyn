@@ -24,6 +24,7 @@ from ..shared import FAILED_FOLDER, read_json, write_json
 from ..utils import get_user, logger
 from .config import (
     ClusterConfig,
+    FINAL_STEP,
     HEARTBEAT_FILE,
     JOBS_FOLDER,
     LOG_FILE,
@@ -71,7 +72,7 @@ def tick(
     submitted drafts whose recordings are complete (see
     `odyn.drafts.submissions`), submit Prepare of each experiment they
     added and the sweep of each group once its Prepare finished
-    (`_submit_mcor`), submit a whole correction with each test picked in
+    (`_submit_mcor`), submit the final correction of each test picked in
     the app (`submit_picks`), keep the numbers of the tests
     of experiments approved a while ago and delete the rest
     (`archive_approved`), process the sync files that
@@ -637,6 +638,8 @@ def status(
 
     prepared = list(step_jobs(main_folder, project, PREPARE_STEP).values())
     lines += _job_lines("Prepare:", prepared, lambda _: PREPARE_STEP)
+    finals = list(step_jobs(main_folder, project, FINAL_STEP).values())
+    lines += _job_lines("Final:", finals, lambda job: f"{job['run']} (all)")
     tests = mcor_tests(main_folder, project)
     lines += _job_lines("Tests:", tests, lambda test: test_name(test))
     runs = mcor_sweep_runs(main_folder, project)

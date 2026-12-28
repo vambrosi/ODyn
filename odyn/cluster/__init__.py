@@ -8,7 +8,8 @@ and a short `tick` on the cluster applies it. A tick also adds the submitted
 drafts whose recordings finished copying (`odyn.drafts.submissions`),
 submits the first step of motion correction of each experiment it added
 (`submit_prepare`) and, once that finished, its sweep of test motion
-corrections (`submit_mcor_sweep`), records the QC decisions made in the app
+corrections (`submit_mcor_sweep`), and a final correction for each test
+picked in the app (`submit_final`), records the QC decisions made in the app
 (after an approval, it submits the mean images and Cellpose candidates of
 the group as one job, `submit_cellpose`, and after ROIs their traces,
 `submit_traces`), processes the sync files that arrived since their
@@ -30,10 +31,11 @@ record them (`odyn.claims`), and `claims/done/` the recorded ones;
 as each test or sweep job ends;
 - `seen.json` is what each sync folder looked like when a tick last tried it;
 - `jobs/` holds the job scripts and their output;
-- `mcor/` has a file per group whose whole correction was submitted
-(`<group_id>.json`: the job, who it is for, when), and a folder per group
-with a record of each job of a step of its motion correction
-(`<group_id>/prepare-<n>.json`: the job, who it is for, when, its state);
+- `mcor/` has a folder per group with a record of each job of a step of its
+motion correction (`<group_id>/prepare-<n>.json` and `final-<n>.json`: the
+job, who it is for, when, its state, and for a final correction the pick it
+runs), and a file per group whose whole correction or test was submitted
+(`<group_id>.json`, read and never written);
 - `sweeps/` has a file per group whose sweep of test motion corrections was
 submitted (`g<group_id>.json`: its runs and jobs, see `submit_mcor_sweep`);
 - `STOP` stops the chain (the running tick does not submit the next one).
@@ -49,7 +51,6 @@ python -m odyn.cluster <main_folder> stop
 python -m odyn.cluster <main_folder> status
 python -m odyn.cluster <main_folder> request process_sync exp_id=12
 python -m odyn.cluster <main_folder> prepare --group 7 [--dry-run]
-python -m odyn.cluster <main_folder> mcor-test --group 7 --whole [--dry-run]
 python -m odyn.cluster <main_folder> mcor-sweep --group 7 --grid grid.json
 python -m odyn.cluster <main_folder> mcor-backfill --batch 4 [--objective 20]
 python -m odyn.cluster <main_folder> full-previews --group 7 --user ana
@@ -64,9 +65,9 @@ python -m odyn.cluster <main_folder> traces --stale [--submit]
 ```
 `prepare` submits the first step of motion correction of a group as a job
 (`Group.prepare_mcor`: its test acquisitions, reference and raw videos),
-which every test of a sweep (`mcor-sweep`) needs; `mcor-backfill` submits
-it for the next experiments without one, and the tick then sweeps them.
-`mcor-test --whole` corrects and saves every acquisition of a group.
+which every test of a sweep (`mcor-sweep`) and the final correction need;
+`mcor-backfill` submits it for the next experiments without one, and the
+tick then sweeps them. A final correction follows a pick in the app.
 `full-previews` writes the full run's videos of a group corrected before
 they were written (`Group.save_full_previews`), and `full-report` the
 report on every acquisition (`Group.full_report`; `--missing` lists the
@@ -89,7 +90,7 @@ listed instead of running here.
 The code, by part: `config` (folders and settings), `slurm` (jobs and
 their states), `messages` (requests and claims), `records` (the test and
 sweep records, and the decisions in the database), `mcor` (submitting
-Prepare, sweeps and whole corrections), `tick` (the tick, its
+Prepare, sweeps and final corrections), `tick` (the tick, its
 chain and `status`) and `cli` (the command line). The names below come
 from here, whichever part holds them.
 
@@ -107,6 +108,7 @@ from .config import (
     CORRECTION_RUN,
     ClusterConfig,
     ENDED,
+    FINAL_STEP,
     PREPARE_STEP,
     SHARE_UMASK,
     TIME_FORMAT,
@@ -127,7 +129,6 @@ from .records import (
     mcor_sweep_runs,
     mcor_tests,
     pick_candidate,
-    pick_repeats,
     record_job_states,
     record_rois,
     segmentation_states,
@@ -135,12 +136,12 @@ from .records import (
 )
 from .mcor import (
     mcor_backfill,
+    run_final,
     run_mcor_sweep,
-    run_mcor_test,
     run_prepare,
     submit_cellpose,
+    submit_final,
     submit_mcor_sweep,
-    submit_mcor_test,
     submit_picks,
     submit_prepare,
     submit_reruns,
@@ -165,6 +166,7 @@ __all__ = [
     "CORRECTION_RUN",
     "ClusterConfig",
     "ENDED",
+    "FINAL_STEP",
     "PREPARE_STEP",
     "SHARE_UMASK",
     "TIME_FORMAT",
@@ -188,12 +190,11 @@ __all__ = [
     "mcor_tests",
     "pending_requests",
     "pick_candidate",
-    "pick_repeats",
     "record_crash",
     "record_job_states",
     "record_rois",
+    "run_final",
     "run_mcor_sweep",
-    "run_mcor_test",
     "run_prepare",
     "segmentation_states",
     "send_request",
@@ -202,8 +203,8 @@ __all__ = [
     "step_jobs",
     "stop_chain",
     "submit_cellpose",
+    "submit_final",
     "submit_mcor_sweep",
-    "submit_mcor_test",
     "submit_prepare",
     "submit_picks",
     "submit_reruns",

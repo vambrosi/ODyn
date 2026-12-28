@@ -56,7 +56,7 @@ from PySide6.QtCore import QElapsedTimer, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
 from ..claims import STEPS, ClaimTaken, claim, pending_claims
-from ..cluster import ENDED, pick_repeats, send_request
+from ..cluster import ENDED, send_request
 from ..groups import FULL_FOLDER
 from ..utils import get_user
 from ..qc import (
@@ -221,7 +221,7 @@ def my_experiments(
     `folder`, where its tests are; `folders`, those with files to download
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
     `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the cluster test first; not the whole corrections.
+    share), the cluster test first; not the final corrections.
     """
     listing = listing or Listing()
     rows = []
@@ -242,7 +242,7 @@ def my_experiments(
         pick = (picks or {}).get(int(group_id))
 
         if pick is not None:
-            status = _picked_status(pick, runs[runs["folder"] == str(top)])
+            status = _picked_status(pick, runs[runs["whole"].astype(bool)])
 
         approved = (approvals or {}).get(int(group_id), {}).get("call_id")
 
@@ -256,8 +256,8 @@ def my_experiments(
                 **{key: _value(run[key]) for key in TEST_NUMBERS},
             )
             for _, run in done.iterrows()
-            # A whole correction repeats a test (rigid (all) is rigid): the
-            # full run and the final check show it
+            # A final correction repeats a test (rigid (all) is rigid): the
+            # final check shows it
             if not run["whole"]
         ]
         finished.sort(key=lambda run: run.folder != top)  # stable
@@ -297,7 +297,7 @@ def my_experiments(
                 "stopped": [
                     (str(run["job"]), str(run["run"])) for _, run in stopped.iterrows()
                 ],
-                # A whole correction not over: picking again waits for it
+                # A final correction not over: picking again waits for it
                 "correcting": bool(
                     (runs["whole"].astype(bool) & ~runs["state"].isin(ENDED)).any()
                 ),
@@ -345,11 +345,11 @@ def _value(value):
 def _picked_status(pick: dict, whole: pd.DataFrame) -> str:
     """
     The experiment status once a test was picked: correcting with it (the
-    whole correction job in `whole`, or not submitted yet), stopped, or
+    final correction job in `whole`, or not submitted yet), stopped, or
     ready for the final check.
     """
     if not pick["correct"]:
-        return FINAL_CHECK  # the last whole correction used these settings
+        return FINAL_CHECK  # a pick that kept the last whole correction
 
     ran = whole[whole["pick_call_id"] == pick["call_id"]]
 
@@ -1665,66 +1665,38 @@ class QcPane(QWidget):
             )
             return
 
-        main, base = self.main_folder, self.context.cache_base
+        if not self.context.confirm(
+            "Pick candidate",
+            f"Are you sure you want to pick {run}?\n\nEvery acquisition the raw "
+            "check kept is corrected with it, replacing any corrected files.",
+            "Pick",
+            parent=window,
+        ):
+            return
 
-        def ask():
-            # The copies here when there are, else the share: two small files
-            here = [cache.local_folder(main, where, base) for where in (folder, key)]
-            there = [Path(folder), Path(key)]
-
-            return pick_repeats(*(here if here[0].is_dir() else there))
-
-        def asked(result):
-            repeats, rigid = result
-            then = (
-                "This will proceed to the final check."
-                if repeats
-                else f"This will overwrite the {'rigid' if rigid else 'last'} "
-                "run files."
+        def picked():
+            self.context.status.emit(
+                f"{row['path']} will be corrected with {run} at the next cluster run"
             )
-
-            if not self.context.confirm(
+            box = QMessageBox(
+                QMessageBox.Icon.Information,
                 "Pick candidate",
-                f"Are you sure you want to pick {run}?\n\n{then}",
-                "Pick",
+                f"Sent to the cluster: {row['path']}, corrected with "
+                f"{run}'s settings.\n\nCheck back later for the final check.",
                 parent=window,
-            ):
-                return
-
-            def picked():
-                if repeats:  # already corrected so: on to the final check
-                    self.context.status.emit(
-                        f"The last correction of {row['path']} already used "
-                        f"{run}'s settings"
-                    )
-                    window.final_check()
-                    return
-
-                self.context.status.emit(
-                    f"{row['path']} will be corrected with {run} at the next "
-                    "cluster run"
-                )
-                box = QMessageBox(
-                    QMessageBox.Icon.Information,
-                    "Pick candidate",
-                    f"Sent to the cluster: {row['path']}, corrected with "
-                    f"{run}'s settings.\n\nCheck back later for the final check.",
-                    parent=window,
-                )
-                box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-                box.open()
-
-            self._claim(
-                row,
-                "pick",
-                picked,
-                window,
-                run=run,
-                folder=Path(folder).relative_to(main).as_posix(),
-                set_aside=list(aside),
             )
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            box.open()
 
-        self._background(ask, asked)
+        self._claim(
+            row,
+            "pick",
+            picked,
+            window,
+            run=run,
+            folder=Path(folder).relative_to(self.main_folder).as_posix(),
+            set_aside=list(aside),
+        )
 
     def _claim(self, row, step: str, done, window=None, **details) -> None:
         """

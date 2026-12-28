@@ -103,7 +103,7 @@ FULL_SIZE = 0.5  # the full run's videos, from the movies' size
 DEFAULT_OVERLAP_UM = [96.0, 96.0]
 DEFAULT_MAX_SHIFT_UM = [80.0, 80.0]
 
-# The test settings a whole correction uses once a test is picked: the
+# The test settings the final correction uses once a test is picked: the
 # `test_motion_correction` arguments, as in the test `metrics.json`
 CANDIDATE_SETTINGS = (
     "pw_rigid",
@@ -1676,6 +1676,7 @@ class Group(CallRecorder):
         downsample_type: str = "skip",
         raw_of_test: bool = False,
         parts: None | Sequence[Sequence[int]] = None,
+        frame_map: None | pd.DataFrame = None,
         save_folder: str = r"./movies",
         frame_rate: float = 30,
         q_min: float = 1.0,
@@ -1707,6 +1708,9 @@ class Group(CallRecorder):
         `[acq_id, first frame, frames]` (a part that is all of its acquisition
         is read whole, as a test reads it), so the video shows the frames of
         a test video
+        - `frame_map`: "raw" or "mcor" movies of these frames only, in order
+        (`acq_id` and `frame_in_acq`, as `read_frame_map` reads them), so the
+        video shows the frames of another; read as "skip"
 
         **ALERT:** "average" reads every frame and averages them down, which
         looks less noisy but smooths away residual motion. "skip" (the default)
@@ -1759,8 +1763,12 @@ class Group(CallRecorder):
                 f"but instead got {downsample_type!r}."
             )
 
-        if parts is not None and (raw_of_test or MovieType.TEST.value in grid):
-            raise ValueError("'parts' are of raw or mcor movies, not of a test.")
+        if (parts is not None or frame_map is not None) and (
+            raw_of_test or MovieType.TEST.value in grid
+        ):
+            raise ValueError(
+                "'parts' and 'frame_map' are of raw or mcor movies, not of a test."
+            )
 
         movie_types = tuple(MovieType(name) for name in grid)
 
@@ -1779,7 +1787,12 @@ class Group(CallRecorder):
 
         movie, frame_acq, frame_in_acq, frame_labels, frames_in = (
             self._load_preview_movie(
-                movie_types, downsample_ratio, downsample_type, raw_of_test, parts
+                movie_types,
+                downsample_ratio,
+                downsample_type,
+                raw_of_test,
+                parts,
+                frame_map,
             )
         )
 
@@ -1958,10 +1971,12 @@ class Group(CallRecorder):
         downsample_type: str,
         raw_of_test: bool = False,
         parts: None | Sequence[Sequence[int]] = None,
+        frame_map: None | pd.DataFrame = None,
     ) -> tuple[cm.movie, np.ndarray, np.ndarray, list[str], int]:
         """
         Load and downsample the movies for `movie_types`, side by side (of
-        `raw_of_test` and `parts` as `save_preview_movie` takes them).
+        `raw_of_test`, `parts` and `frame_map` as `save_preview_movie` takes
+        them).
 
         Frames go along time and the types along width, so a two-type grid is
         one movie with the panels next to each other.
@@ -1986,6 +2001,16 @@ class Group(CallRecorder):
         within: list[np.ndarray] = []
         named: list[list[str]] = []
         frames_in = 0
+        counts = self.acquisitions["frame_count"]
+        kept: dict[int, np.ndarray] = {}
+
+        # The whole file of each acquisition of the frame map, and its frames
+        if frame_map is not None:
+            for acq_id, rows in frame_map.groupby("acq_id", sort=False):
+                kept[int(acq_id)] = rows["frame_in_acq"].to_numpy(int)
+
+            parts = [[acq_id, 0, int(counts[acq_id])] for acq_id in kept]
+
         paths_by_type = self._movie_paths(movie_types, raw_of_test, parts)
 
         for movie_type in movie_types:
@@ -2010,11 +2035,14 @@ class Group(CallRecorder):
                 # the first of them
                 start = 0 if count is None else int(cast(int, first))
 
-                if downsample_type == "skip":
+                if frame_map is not None or downsample_type == "skip":
                     # This should be equal for all acquisitions in the movie.
                     # We recompute every time, though, to always match what the
                     # "else" path would produce.
-                    if count is None:
+                    if frame_map is not None:
+                        frames_to_keep = kept[acq_id]
+                        total = int(counts[acq_id])
+                    elif count is None:
                         frames_to_keep, total = _frames_to_keep(path, downsample_ratio)
                     else:
                         frames_to_keep = _spread_frames(count, downsample_ratio)
@@ -2101,8 +2129,8 @@ class Group(CallRecorder):
         strides_um: list[float] = DEFAULT_STRIDES_UM,
         gsig_filt_um: None | float = None,
         reuse_reference: bool = False,
+        acq_ids: None | Sequence[int] = None,
         batch_acqs: int = FINAL_BATCH_ACQS,
-        report_positions: Sequence[int] = (),
         resume: bool = True,
         by_condition: bool = True,
     ) -> None:
@@ -2150,14 +2178,12 @@ class Group(CallRecorder):
         - `reuse_reference`: align to the reference saved by an earlier run,
         when there is one, instead of building it again (runs that should be
         compared, like a sweep's, then share the same one)
+        - `acq_ids`: the acquisitions a final correction corrects (every one
+        by default)
         - `batch_acqs`: a final correction corrects and saves this many
         acquisitions at a time, so caiman's temporary files (float32 copies
         of the movies) fit the scratch disk; with a reference this changes
         nothing in the result
-        - `report_positions`: in a final correction, the acquisitions (by
-        position) a report is written from afterwards: their temporary files
-        are kept, and their files and every frame's shift are left in
-        `report_parts` (see `test_motion_correction(whole=True)`)
         - `resume`: a final correction stopped partway (a job time limit,
         say) goes on from the batch after the last one saved, when it runs
         again with the same settings and reference. Each batch, once saved,
@@ -2234,10 +2260,11 @@ class Group(CallRecorder):
             picked = self._segment_positions(test_segments)
 
         chosen = [cut[i] for i in picked]
+        every = [int(i) for i in self.acquisitions.index]
         positions = (
             [position for position, _, _ in chosen]
             if is_test
-            else list(range(len(self.acquisitions)))
+            else [every.index(int(i)) for i in (every if acq_ids is None else acq_ids)]
         )
         acquisitions_slice = self.acquisitions.iloc[positions]
 
@@ -2344,7 +2371,6 @@ class Group(CallRecorder):
         # on every file would have, or rounding makes them differ slightly.
         min_mov = None
         self.clipped_values = self.saved_values = 0
-        kept = set(report_positions)
 
         # Every frame's shift and match with the reference, for the full run
         # page (`_write_full_summary`); the matches are measured as each
@@ -2362,17 +2388,9 @@ class Group(CallRecorder):
             int(acq_id): position
             for position, acq_id in enumerate(self.acquisitions.index)
         }
-        self.report_parts: dict[str, list] = {
-            "raw": [],
-            "mmap": [],
-            "shifts": [],
-            "patch_dy": [],
-            "patch_dx": [],
-        }
 
         # A final correction stopped partway goes on from where it stopped
         done = 0
-        self.resumed_files: set[Path] = set()
 
         if not is_test and template is not None:
             done = self._start_progress(
@@ -2425,17 +2443,12 @@ class Group(CallRecorder):
                 self.mc_reference_file = None if template is None else saved
 
                 if not is_test:
-                    mmaps = list(self.mc.mmap_file)
                     marks = self._part_marks()
-                    self._keep_for_report(positions_in, acquisitions_slice, kept)
                     self._keep_full_shifts(positions_in, acquisitions_slice)
                     self._save_mcor_files(
                         [acquisitions_slice.index[i] for i in positions_in],
-                        mmaps,
+                        list(self.mc.mmap_file),
                         paths,
-                        keep={
-                            mmaps[k] for k, i in enumerate(positions_in) if i in kept
-                        },
                     )
 
                     if template is not None:
@@ -2517,8 +2530,8 @@ class Group(CallRecorder):
         """
         Pick up what an earlier run of the same correction (`key`: settings,
         reference, acquisitions, batch size) saved, when `resume`, and return
-        how many batches it saved: their numbers are put back in `full_parts`
-        and `report_parts`. Finished too, so a run again after a job stopped
+        how many batches it saved: their numbers are put back in
+        `full_parts`. Finished too, so a run again after a job stopped
         past the last batch (or to write the videos again) does not correct
         everything again. Otherwise start over: a new progress file, no parts.
         Kept when finished, as a record.
@@ -2582,7 +2595,6 @@ class Group(CallRecorder):
 
         return {
             **{f"full:{k}": len(v) for k, v in self.full_parts.items()},
-            **{f"report:{k}": len(v) for k, v in self.report_parts.items()},
             "full_report_rows": 0 if report is None else len(report.rows),
         }
 
@@ -2608,13 +2620,6 @@ class Group(CallRecorder):
                 )
                 arrays[f"full_lengths:{k}"] = np.asarray([len(v) for v in new])
 
-        for k in ("shifts", "patch_dy", "patch_dx"):
-            new = self.report_parts[k][marks.get(f"report:{k}", 0) :]
-
-            if new:
-                arrays[f"report:{k}"] = np.concatenate(new)
-                arrays[f"report_lengths:{k}"] = np.asarray([len(v) for v in new])
-
         # The report on every acquisition, as it stands after this batch
         report = getattr(self, "_full_report", None)
         rows = []
@@ -2627,21 +2632,12 @@ class Group(CallRecorder):
         folder.mkdir(parents=True, exist_ok=True)
         file = folder / f"batch_{number:03d}.npz"
         np.savez(file, **arrays)
-
-        # The report reads these acquisitions' corrected files as saved
-        start = marks.get("report:raw", 0)
-        raw = [Path(p) for p in self.report_parts["raw"][start:]]
-        main = self.db.main_folder
         self.progress["done"].append(
             {
                 "batch": number,
                 "parts": file.name,
                 "acq_ids": [
                     int(i) for i in self.full_parts["acq_ids"][-len(positions_in) :]
-                ],
-                "report_raw": [p.relative_to(main).as_posix() for p in raw],
-                "report_mcor": [
-                    _mcor_path(p).relative_to(main).as_posix() for p in raw
                 ],
                 "report_rows": rows,
                 "saved_at": _now(),
@@ -2675,24 +2671,15 @@ class Group(CallRecorder):
         for key, values in arrays.items():
             kind, _, name = key.partition(":")
 
-            if kind == "full":
-                if name in ("acq_ids", "frame_counts"):
-                    self.full_parts.setdefault(name, []).extend(int(v) for v in values)
-                else:
-                    self.full_parts.setdefault(name, []).extend(
-                        split(values, arrays[f"full_lengths:{name}"])
-                    )
-            elif kind == "report":
-                self.report_parts[name].extend(
-                    split(values, arrays[f"report_lengths:{name}"])
-                )
+            if kind != "full":
+                continue
 
-        main = self.db.main_folder
-        self.report_parts["raw"].extend(main / p for p in batch["report_raw"])
-        # caiman's temporary files went with the job: the saved files instead
-        saved = [main / p for p in batch["report_mcor"]]
-        self.report_parts["mmap"].extend(str(p) for p in saved)
-        self.resumed_files.update(saved)
+            if name in ("acq_ids", "frame_counts"):
+                self.full_parts.setdefault(name, []).extend(int(v) for v in values)
+            else:
+                self.full_parts.setdefault(name, []).extend(
+                    split(values, arrays[f"full_lengths:{name}"])
+                )
 
     def _write_full_report(self, settings: None | dict = None) -> list[Path]:
         """
@@ -2727,9 +2714,9 @@ class Group(CallRecorder):
     @record_call
     def full_report(self) -> Path:
         """
-        The report on every acquisition of the saved final correction, as a
-        whole correction writes it now (see `mcor_report.FullReport`), for one
-        corrected before: in `full/` of the test folder.
+        The report on every acquisition of the saved final correction, as
+        `final_motion_correction` writes it (see `mcor_report.FullReport`),
+        for one corrected before: in `full/` of the test folder.
 
         **USAGE**
         ```python
@@ -3051,10 +3038,10 @@ class Group(CallRecorder):
         group.save_full_previews()
         ```
 
-        Run by the whole correction; for an experiment corrected before, run
-        it alone (no plots then: their numbers are measured while correcting).
-        `label` names the corrected video's panel (the run it was corrected
-        with).
+        For an experiment corrected before `final_motion_correction` wrote
+        its video (no plots then: their numbers are measured while
+        correcting). `label` names the corrected video's panel (the run it
+        was corrected with).
         """
         folder = str(self.mcor_test_folder() / FULL_FOLDER)
         raw = self.save_preview_movie(
@@ -3072,56 +3059,16 @@ class Group(CallRecorder):
 
         return [raw, corrected]
 
-    def _keep_for_report(
-        self, positions_in: list[int], acquisitions: pd.DataFrame, kept: set[int]
-    ) -> None:
-        """
-        From the batch caiman just corrected (`positions_in`, in `acquisitions`),
-        add to `report_parts` the acquisitions in `kept`: their raw and
-        temporary files and each of their frames' shift (and every patch's).
-        """
-        if not kept & set(positions_in):
-            return
-
-        frames = [int(acquisitions["frame_count"].iloc[i]) for i in positions_in]
-        edges = np.concatenate([[0], np.cumsum(frames)])
-
-        if self.mc.pw_rigid:
-            patch_dy = np.asarray(self.mc.y_shifts_els, float)
-            patch_dx = np.asarray(self.mc.x_shifts_els, float)
-            shifts = np.stack(
-                [np.median(patch_dy, axis=1), np.median(patch_dx, axis=1)], axis=1
-            )
-        else:
-            patch_dy = patch_dx = None
-            shifts = np.asarray(self.mc.shifts_rig, float)
-
-        parts = self.report_parts
-
-        for k, position in enumerate(positions_in):
-            if position not in kept:
-                continue
-
-            frame = slice(edges[k], edges[k + 1])
-            parts["raw"].append(Path(self.mc.fname[k]))
-            parts["mmap"].append(self.mc.mmap_file[k])
-            parts["shifts"].append(shifts[frame])
-
-            if patch_dy is not None and patch_dx is not None:
-                parts["patch_dy"].append(patch_dy[frame])
-                parts["patch_dx"].append(patch_dx[frame])
-
     def _save_mcor_files(
         self,
         acq_ids: Sequence,
         mmap_paths: Sequence[str],
         raw_paths: Sequence[Path],
-        keep: set[str] = frozenset(),
     ) -> None:
         """
         Save a final correction's movies as TIFFs in `processed/mcor` beside
         each acquisition's `raw` folder, record them in `mcor_files`, and delete
-        caiman's temporary files (but those in `keep`, which a report reads).
+        caiman's temporary files.
 
         Saved as the raw files are, int16, each frame clipped to its raw
         frame's range first, as NoRMCorre does (`as_raw`). How many values
@@ -3214,8 +3161,7 @@ class Group(CallRecorder):
                 )
 
             # Saved and recorded: caiman's copy is not needed any more
-            if mmap_path not in keep:
-                Path(mmap_path).unlink(missing_ok=True)
+            Path(mmap_path).unlink(missing_ok=True)
 
         # Reset mcor DataFrames
         self._tables.pop("mcor_files", None)
@@ -3298,7 +3244,7 @@ class Group(CallRecorder):
             limit = um_to_pixels(self._max_shift_um(max_shift_um), self._um_per_px())
             self._reference_template(reference_acqs, limit, by_condition)
 
-        raw_levels = self._raw_preview(acq_ids, movie_size, segments, from_raw=True)
+        raw_levels = self._raw_preview(acq_ids, movie_size, segments)
 
         # The raw video of every acquisition, with its black and white (from
         # the call that wrote it, for one written before `prepare.json`)
@@ -3360,7 +3306,6 @@ class Group(CallRecorder):
     def test_motion_correction(
         self,
         *,
-        test_acqs: int = TEST_ACQS,
         max_shift_um: list[float] = DEFAULT_MAX_SHIFT_UM,
         pw_rigid: bool = False,
         strides_um: list[float] = DEFAULT_STRIDES_UM,
@@ -3375,10 +3320,6 @@ class Group(CallRecorder):
         movie_size: float = TEST_MOVIE_SIZE,
         side_by_side: bool = False,
         keep_patch_shifts: bool = False,
-        whole: bool = False,
-        batch_acqs: int = FINAL_BATCH_ACQS,
-        resume: bool = True,
-        by_condition: bool = True,
     ) -> Path:
         """
         A test motion correction, and the files to judge it by
@@ -3411,18 +3352,14 @@ class Group(CallRecorder):
         go with them; what is written here is what judging the test needs.
 
         **PARAMETERS**
-        - `test_acqs`: how many acquisitions a whole correction reports on (a
-        test runs on those of `prepare_mcor`)
         - `max_shift_um`: max allowed rigid shift
         - `pw_rigid`, `strides_um`, `overlap_um`, `max_deviation_um`:
         piecewise rigid and its patches (see `run_motion_correction`)
         - `gsig_filt_um`, `shifts_opencv`: see `run_motion_correction`
         - `run`: the name of this test among others of the experiment (a
         sweep's), its folder and its label on the videos
-        - `label`: the name shown on the videos and the plot instead; a whole
-        correction with picked test settings is `<run> (all)`
-        - `movie`: write the test video (for a whole correction, the raw one
-        too, if not there yet)
+        - `label`: the name shown on the videos and the plot instead
+        - `movie`: write the test video
         - `levels`: the values shown as black and white in the video; by
         default those of the raw video (its 1st and 99.5th percentiles)
         - `movie_size`: the videos' size from the movies' (half by default,
@@ -3430,44 +3367,25 @@ class Group(CallRecorder):
         - `side_by_side`: also write `side_by_side.tif`
         - `keep_patch_shifts`: also save every patch's shift in `shifts.npz`
         (piecewise rigid; hundreds of megabytes at small patches)
-        - `whole`: correct every acquisition and save them, as the final
-        correction (`run_motion_correction(is_test=False)`), and write the
-        report and videos from `test_acqs` acquisitions spread as a test's,
-        `batch_acqs` at a time (see `run_motion_correction`); with `resume`,
-        a whole correction stopped partway goes on from where it stopped.
-        It needs no `prepare_mcor`, and builds the reference unless resuming
-        - `by_condition`: the acquisitions of a whole correction and its
-        reference from every condition alike (see `run_motion_correction`)
         """
         import caiman as cm
 
         from .mcor_report import write_report
 
-        acquisitions = self.acquisitions
-        segments = rows = None
-
-        # A whole correction reports on acquisitions; a test runs on the
-        # segments of `prepare_mcor` (whole acquisitions, and pieces of long
-        # ones), and the positions in the report are where they are among
-        # those
-        if whole:
-            positions = self._test_positions(test_acqs, by_condition)
-            acq_ids = [int(i) for i in acquisitions.index[positions]]
-        else:
-            prepared = self._prepared()
-            acq_ids = [int(i) for i in prepared["acq_ids"]]
-            segments = prepared.get("segments")
-            counts = acquisitions["frame_count"]
-            rows = segments or [[i, 0, int(counts[i])] for i in acq_ids]
-            positions = self._segment_positions(rows)
-            levels = levels or prepared["raw"]["levels"]
-
+        # The segments of `prepare_mcor` (whole acquisitions, and pieces of
+        # long ones), and where they are among every segment
+        prepared = self._prepared()
+        acq_ids = [int(i) for i in prepared["acq_ids"]]
+        segments = prepared.get("segments")
+        counts = self.acquisitions["frame_count"]
+        rows = segments or [[i, 0, int(counts[i])] for i in acq_ids]
+        positions = self._segment_positions(rows)
+        levels = levels or prepared["raw"]["levels"]
         folder = self.mcor_test_folder(run)
 
         self.run_motion_correction(
             use_gui_parameters=False,
-            is_test=not whole,
-            test_acqs=test_acqs,
+            is_test=True,
             test_segments=rows,
             pw_rigid=pw_rigid,
             max_shift_um=max_shift_um,
@@ -3476,17 +3394,12 @@ class Group(CallRecorder):
             max_deviation_um=max_deviation_um,
             gsig_filt_um=gsig_filt_um,
             shifts_opencv=shifts_opencv,
-            reuse_reference=not whole,
-            report_positions=positions if whole else (),
-            batch_acqs=batch_acqs,
-            resume=resume,
-            by_condition=by_condition,
+            reuse_reference=True,
         )
 
         settings = {
             "run": run,
             "label": label,
-            "whole": whole,
             "pw_rigid": pw_rigid,
             "max_shift_um": list(max_shift_um),
             "max_shifts_px": [int(v) for v in self.mc.max_shifts],
@@ -3509,33 +3422,21 @@ class Group(CallRecorder):
                 "max_deviation_px": float(self.mc.max_deviation_rigid),
             }
 
-        if whole:
-            # The report's acquisitions, kept from the batches
-            parts = self.report_parts
-            raw_files, mmap_files = parts["raw"], parts["mmap"]
-            shifts = np.concatenate(parts["shifts"])
-            patches = (
-                (np.concatenate(parts["patch_dy"]), np.concatenate(parts["patch_dx"]))
-                if pw_rigid
-                else None
-            )
-            self.test_mmap_paths = [Path(p) for p in mmap_files]
+        raw_files, mmap_files = self.mc.fname, list(self.mc.mmap_file)
 
         # Piecewise rigid given a template skips caiman's rigid pass, so it
         # has no `shifts_rig`: each frame's shift is the median of its patches'
-        elif pw_rigid:
-            raw_files, mmap_files = self.mc.fname, list(self.mc.mmap_file)
+        if pw_rigid:
             patches = (
                 np.asarray(self.mc.y_shifts_els, float),
                 np.asarray(self.mc.x_shifts_els, float),
             )
             shifts = np.stack([np.median(p, axis=1) for p in patches], axis=1)
         else:
-            raw_files, mmap_files = self.mc.fname, list(self.mc.mmap_file)
             patches = None
             shifts = np.asarray(self.mc.shifts_rig)
 
-        title = label or run or ("rigid (all)" if whole else "test")
+        title = label or run or "test"
         where = ", ".join(str(path) for path in self.experiments["exp_path"])
         saved = getattr(self, "mc_reference_file", None)
         reference = (
@@ -3567,7 +3468,6 @@ class Group(CallRecorder):
         )
 
         if movie:
-            levels = levels or self._raw_preview(acq_ids, movie_size, segments)
             paths.append(
                 self.save_preview_movie(
                     grid=["test"],
@@ -3579,18 +3479,6 @@ class Group(CallRecorder):
                 )
             )
             _add_to_json(folder / "metrics.json", {"movie_levels": list(levels)})
-
-        if whole:
-            # The final TIFFs are saved: the report's copies can go (not the
-            # final files a resumed run read instead)
-            resumed = getattr(self, "resumed_files", set())
-
-            for path in self.test_mmap_paths:
-                if path not in resumed:
-                    path.unlink(missing_ok=True)
-
-            if movie:
-                paths += self.save_full_previews(label=title)
 
         for path in paths:
             self.add_output_file(path)
@@ -3605,21 +3493,120 @@ class Group(CallRecorder):
 
         return folder
 
+    @record_call
+    def final_motion_correction(
+        self,
+        *,
+        max_shift_um: list[float] = DEFAULT_MAX_SHIFT_UM,
+        pw_rigid: bool = False,
+        strides_um: list[float] = DEFAULT_STRIDES_UM,
+        overlap_um: list[float] = DEFAULT_OVERLAP_UM,
+        max_deviation_um: float = DEFAULT_MAX_DEVIATION_UM,
+        gsig_filt_um: None | float = None,
+        shifts_opencv: bool = False,
+        label: None | str = None,
+        batch_acqs: int = FINAL_BATCH_ACQS,
+        resume: bool = True,
+    ) -> Path:
+        """
+        The final motion correction, saved
+
+        **USAGE**
+        ```python
+        group = db.groups[some_index]
+        folder = group.final_motion_correction(
+            pw_rigid=True, strides_um=[128, 128], overlap_um=[64, 64],
+            max_deviation_um=6, label="s128_o64_d6 (all)",
+        )
+        ```
+
+        Corrects every acquisition but those the latest raw check left out
+        (`check_raw`; every one before a raw check), aligned to the
+        reference of `prepare_mcor` (`prepare.json`, which it needs first),
+        and saves them as TIFFs in `processed/mcor/` beside each `raw/`
+        folder (`mcor_files`). Then writes into `full/` of the test folder
+        (`mcor_test_folder`) the report on every acquisition corrected (see
+        `mcor_report.FullReport`), the shift of each of their frames, and
+        their corrected video: the frames and the black and white of the raw
+        video of `prepare_mcor` there, for these acquisitions only. Writes
+        nothing else in the test folder. Returns `full/`.
+
+        **PARAMETERS**
+        - `max_shift_um`, `pw_rigid`, `strides_um`, `overlap_um`,
+        `max_deviation_um`, `gsig_filt_um`, `shifts_opencv`: the settings of
+        the picked test (see `test_motion_correction`)
+        - `label`: the name shown on the video (`<run> (all)` for a pick)
+        - `batch_acqs`: how many acquisitions are corrected and saved at a
+        time (see `run_motion_correction`)
+        - `resume`: a correction stopped partway goes on from where it
+        stopped (see `run_motion_correction`); `False` starts over
+        """
+        prepared = self._prepared()
+        checked = self.latest_output("Group.check_raw") or {}
+        excluded = sorted(int(acq_id) for acq_id in checked.get("excluded", []))
+        acq_ids = [int(i) for i in self.acquisitions.index if int(i) not in excluded]
+
+        if excluded:
+            logger.info(f"Left out by the raw check: {excluded}")
+
+        self.run_motion_correction(
+            use_gui_parameters=False,
+            is_test=False,
+            acq_ids=acq_ids,
+            pw_rigid=pw_rigid,
+            max_shift_um=max_shift_um,
+            strides_um=strides_um,
+            overlap_um=overlap_um,
+            max_deviation_um=max_deviation_um,
+            gsig_filt_um=gsig_filt_um,
+            shifts_opencv=shifts_opencv,
+            reuse_reference=True,
+            batch_acqs=batch_acqs,
+            resume=resume,
+        )
+
+        # The frames of the raw video of `prepare_mcor`, of the acquisitions
+        # corrected, so the final check plays the two side by side
+        full = prepared["full"]
+        frame_map = self.mcor_test_folder() / full["frame_map"]
+        frames = read_frame_map(frame_map)
+
+        if frames is None:
+            raise FileNotFoundError(
+                f"{self!r} has no frame map of its raw video ('{frame_map}'). Run "
+                "'prepare_mcor' again."
+            )
+
+        self.save_preview_movie(
+            grid=["mcor"],
+            frame_map=frames[frames["acq_id"].isin(acq_ids)],
+            save_folder=str(frame_map.parent),
+            levels=full["levels"],
+            title=label or "corrected",
+            size=full["size"],
+        )
+        main = self.db.main_folder
+        self.set_output(
+            {
+                "folder": frame_map.parent.relative_to(main).as_posix(),
+                "excluded": excluded,
+            }
+        )
+
+        return frame_map.parent
+
     def _raw_preview(
         self,
         acq_ids: list[int],
         size: float,
         segments: None | list[list[int]] = None,
-        *,
-        from_raw: bool = False,
     ) -> list[float]:
         """
         The raw video of the acquisitions of a test (`acq_ids`, the frames
         every test video shows; `segments`, the parts of long ones, as
         `[acq_id, first frame, frames]`) in `raw/` of the experiment test
-        folder, written unless there for the same frames, and its black and
-        white, which every test video uses. Read from the files of the test
-        this object ran, or with `from_raw` from the raw files.
+        folder, written from the raw files unless there for the same frames,
+        and its black and white, which every test video uses.
         """
         folder = self.mcor_test_folder() / RAW_PREVIEW_FOLDER
         saved = folder / RAW_LEVELS_FILE
@@ -3640,12 +3627,7 @@ class Group(CallRecorder):
         counts = self.acquisitions["frame_count"]
         path = self.save_preview_movie(
             grid=["raw"],
-            raw_of_test=not from_raw,
-            parts=(
-                (segments or [[i, 0, int(counts[i])] for i in acq_ids])
-                if from_raw
-                else None
-            ),
+            parts=segments or [[i, 0, int(counts[i])] for i in acq_ids],
             save_folder=str(folder),
             levels=None,  # its own 1st and 99.5th percentiles
             title="raw",
@@ -3812,9 +3794,10 @@ class Group(CallRecorder):
 
     def _prepared(self) -> dict:
         """
-        What `prepare_mcor` wrote (`prepare.json`), which every test reads.
-        Raises `FileNotFoundError` when it did not run, or when the reference
-        it named is gone.
+        What `prepare_mcor` wrote (`prepare.json`), which every test and the
+        final correction read. Raises `FileNotFoundError` when it did not
+        run, or when the reference it named is gone, and `ValueError` when
+        that reference changed since (its SHA-1 differs).
         """
         path = self.mcor_test_folder() / PREPARE_FILE
 
@@ -3831,6 +3814,13 @@ class Group(CallRecorder):
         if not reference.is_file():
             raise FileNotFoundError(
                 f"The reference of {self!r} is gone ({reference}). Run "
+                "'prepare_mcor' again."
+            )
+
+        if _sha1(reference) != prepared["reference"].get("sha1"):
+            raise ValueError(
+                f"The reference of {self!r} ({reference}) is not the one "
+                f"'prepare_mcor' saved. Delete it and '{path}', then run "
                 "'prepare_mcor' again."
             )
 
@@ -3862,21 +3852,11 @@ class Group(CallRecorder):
 
         return [None if pd.isna(value) else str(value) for value in values]
 
-    def _test_positions(self, wanted: int, by_condition: bool = True) -> list[int]:
-        """
-        The positions of the `wanted` acquisitions a whole correction reports
-        on, spread over the experiment (over each condition alike with
-        `by_condition`, see `odyn.registration.spread_by_condition`), as
-        `_test_segments` picks segments.
-        """
-        from .registration import spread_by_condition
-
-        return spread_by_condition(self._conditions(by_condition=by_condition), wanted)
-
     def _test_segments(self, wanted: int, by_condition: bool = True) -> list[int]:
         """
-        Which of `_segments` a test runs on, as `_test_positions` picks
-        acquisitions (the same ones, when no acquisition is cut).
+        Which of `_segments` a test runs on: `wanted` of them, spread over
+        the experiment (over each condition alike with `by_condition`, see
+        `odyn.registration.spread_by_condition`).
         """
         from .registration import spread_by_condition
 
@@ -4188,12 +4168,11 @@ class Group(CallRecorder):
     @record_call
     def pick_mcor_candidate(
         self, *, run: str, settings: dict, set_aside: Sequence[str] = ()
-    ) -> bool:
+    ) -> None:
         """
         Pick the `settings` of test `run` to motion correct every acquisition
-        in the group (`test_motion_correction` arguments, see
-        `CANDIDATE_SETTINGS`), and say whether that requires a new whole
-        motion correction.
+        in the group (`final_motion_correction` arguments, see
+        `CANDIDATE_SETTINGS`).
 
         **USAGE**
         ```python
@@ -4207,10 +4186,8 @@ class Group(CallRecorder):
         `set_aside` are the runs set aside while comparing, first to last: a
         ranking from worst to best, kept with the pick.
 
-        Only records who picked what: the cluster tick submits the motion
-        correction job (`cluster.submit_picks`), which overwrites the files
-        saved, unless the last full motion correction had the same settings
-        (`False` then, and `{"correct": false}` as the call output).
+        Only records who picked what: the cluster tick submits the final
+        correction (`cluster.submit_picks`), which overwrites the files saved.
         """
         unknown = sorted(set(settings) - set(CANDIDATE_SETTINGS))
 
@@ -4220,38 +4197,15 @@ class Group(CallRecorder):
                 f"{', '.join(CANDIDATE_SETTINGS)}."
             )
 
-        last = self.last_whole_settings()
-        correct = last is None or last != candidate_settings(settings)
-
-        if correct:
-            logger.info(f"{run} picked: every acquisition is corrected with it next")
-        else:
-            logger.info(f"{run} picked: the last whole correction already used it")
-
-        self.set_output({"run": run, "correct": correct})
-
-        return correct
-
-    def last_whole_settings(self) -> None | dict:
-        """
-        The settings (`CANDIDATE_SETTINGS`) of the last whole correction, read
-        from its report, or `None` without one.
-        """
-        path = self.mcor_test_folder() / "metrics.json"
-
-        try:
-            settings = read_json(path).get("settings") or {}
-        except (OSError, ValueError):
-            return None
-
-        return candidate_settings(settings) if settings.get("whole") else None
+        logger.info(f"{run} picked: every acquisition is corrected with it next")
+        self.set_output({"run": run})
 
     @record_call
     def run_again(self, *, runs: Sequence[str]) -> list[str]:
         """
         Ask the cluster to run this group's stopped jobs again: `runs` names
-        them, "correction" for its whole correction, and the runs of its
-        sweep by their names.
+        them, "correction" for its final correction (which goes on from where
+        it stopped), and the runs of its sweep by their names.
 
         **USAGE**
         ```python
@@ -4332,7 +4286,8 @@ class Group(CallRecorder):
         ```
 
         **PARAMETERS**
-        - `exclude_acq_ids`: acquisitions to leave out
+        - `exclude_acq_ids`: acquisitions to leave out, besides those the
+        latest raw check left out (`raw_exclusions`), which are left out too
 
         **IMPORTANT**
         - This call overwrites past calls, so ALL `acq_ids` in this group
@@ -4354,14 +4309,17 @@ class Group(CallRecorder):
         excluded = {int(acq_id) for acq_id in exclude_acq_ids}
 
         # Raises if there are exclusions that are not actually part of this
-        # group mcors, since this usually implies a mistake upstream.
-        missing = sorted(excluded - set(acq_ids))
+        # group, since this usually implies a mistake upstream.
+        missing = sorted(excluded - {int(i) for i in self.acquisitions.index})
 
         if missing:
             raise ValueError(
-                f"{missing} are not acquisitions with mcor files in {self!r}. "
+                f"{missing} are not acquisitions of {self!r}. "
                 f"'approved' flag was not changed for any file."
             )
+
+        # What the final correction leaves out
+        excluded |= set(self.raw_exclusions() or [])
 
         self._check_mcor_group(acq_ids)
 
@@ -5564,8 +5522,9 @@ def _draw_scale_bar(
 
 def candidate_settings(settings: dict) -> dict:
     """
-    The test settings a whole correction uses (`CANDIDATE_SETTINGS`), from
-    the test `metrics.json` settings, as `test_motion_correction` takes them.
+    The test settings the final correction uses (`CANDIDATE_SETTINGS`), from
+    the test `metrics.json` settings, as `final_motion_correction` takes
+    them.
     A rigid test has no patch settings, so none are kept.
     """
     picked = {

@@ -124,7 +124,7 @@ def apply_claims(main_folder: Path, project: None | str, report: TickReport) -> 
     """
     Record each QC decision claimed in the app (`odyn.claims`), oldest first,
     as the person who made it, then file it in `claims/done/`. A decision
-    that no longer applies (a pick while the last whole correction still
+    that no longer applies (a pick while the last final correction still
     runs, say) stays, with why, for its author to see. An approval then
     submits the mean images and Cellpose candidates of its group
     (`submit_cellpose`), and ROIs their traces (`submit_traces`).

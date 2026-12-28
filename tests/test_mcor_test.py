@@ -1,8 +1,8 @@
 """
 `Group.test_motion_correction`: a test on the acquisitions of Prepare, and
-the report it leaves, the whole correction, and their jobs on the cluster
-(the sweep of tests, the correction after a pick), with the stand-in for
-caiman of `conftest` (which copies each TIFF as its "corrected" movie).
+the report it leaves, `run_motion_correction` and the files it saves, and
+the jobs on the cluster (the sweep of tests), with the stand-in for caiman
+of `conftest` (which copies each TIFF as its "corrected" movie).
 """
 
 import json
@@ -20,9 +20,8 @@ from odyn import Database
 from odyn.cluster import (
     cluster_folder,
     run_mcor_sweep,
-    run_mcor_test,
     submit_mcor_sweep,
-    submit_mcor_test,
+    submit_prepare,
     sweep_runs,
 )
 from odyn.registration import spread_acquisitions
@@ -71,15 +70,20 @@ def prepared(db, group_id) -> Path:
     """
     A `prepare.json` for `group_id`, and its reference, as
     `Group.prepare_mcor` leaves them, for a submission (which only checks
-    that they are there).
+    that they are there and match).
     """
+    import hashlib
+
     group = db.groups[group_id]
     reference = group._reference_path()
     reference.parent.mkdir(parents=True, exist_ok=True)
     tifffile.imwrite(reference, np.zeros((48, 40), np.float32))
     path = group.mcor_test_folder() / "prepare.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    named = {"file": reference.relative_to(db.main_folder).as_posix()}
+    named = {
+        "file": reference.relative_to(db.main_folder).as_posix(),
+        "sha1": hashlib.sha1(reference.read_bytes()).hexdigest(),
+    }
     path.write_text(json.dumps({"group_id": group_id, "reference": named}))
 
     return path
@@ -114,206 +118,6 @@ def test_a_final_correction_goes_in_batches_with_one_reference(tmp_path, caiman)
             " WHERE method_name = 'Group.run_motion_correction'"
         ).fetchone()[0]
     assert json.loads(used)["batch_acqs"] == 3
-
-
-def test_a_whole_test_saves_every_acquisition_and_reports_on_the_test_ones(
-    tmp_path, caiman
-):
-    db, group_id = a_loop(tmp_path)
-    group = db.groups[group_id]
-
-    folder = group.test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=3
-    )
-
-    # Every acquisition corrected (in batches) and saved as the final
-    assert [len(names) for names in caiman["batches"]] == [3, 3, 2]
-    assert len(db.groups[group_id].mcor_files) == 8
-
-    # The report is a test's: on the spread acquisitions, in the test folder
-    assert folder == group.mcor_test_folder()
-    summary = pd.read_csv(folder / "summary.csv")
-    assert summary["position"].tolist() == spread_acquisitions(8, 4)
-    assert summary["dy_median"].tolist() == [0.5] * 4
-    shifts = np.load(folder / "shifts.npz")
-    assert shifts["shifts"].shape == (4 * 56, 2)
-    metrics = json.loads((folder / "metrics.json").read_text())
-    assert metrics["settings"]["whole"] is True
-
-    # And nothing of caiman's is left behind
-    assert not list((tmp_path / "caiman-temp").glob("*.npy"))
-
-    # The full run's numbers: every frame of every acquisition, shifts and
-    # matches with the reference, raw and corrected
-    full = np.load(folder / "full" / "shifts_summary.npz")
-    assert full["frame_counts"].tolist() == [56] * 8
-    assert len(full["acq_ids"]) == 8
-    assert len(full["dy"]) == len(full["corr"]) == len(full["raw_corr"]) == 8 * 56
-    assert "dy_p10" not in full  # rigid
-
-    # The report on every acquisition, as a test's on a few: flow and all
-    every = pd.read_csv(folder / "full" / "summary.csv")
-    assert every["position"].tolist() == list(range(8))
-    assert every["dy_median"].tolist() == [0.5] * 8
-    assert every["test_flow_p90_px"].notna().all()
-    assert (every["test_corr_with_ref"] >= every["raw_corr_with_ref"] - 1e-3).all()
-    checked = json.loads((folder / "full" / "metrics.json").read_text())
-    assert checked["acquisitions"] == 8
-    assert checked["flow_worst_acq_id"] in every["acq_id"].tolist()
-    assert tifffile.imread(folder / "full" / "flow_average.tif").shape == (48, 40)
-
-    # Written again from the saved files (for a correction from before):
-    # the same numbers, and listed until then
-    from odyn.cluster import groups_without_full_report
-
-    assert groups_without_full_report(db) == []
-    (folder / "full" / "summary.csv").unlink()
-    assert [g for g, _ in groups_without_full_report(db)] == [group_id]
-    assert db.groups[group_id].full_report() == folder / "full"
-    again = pd.read_csv(folder / "full" / "summary.csv")
-    pd.testing.assert_frame_equal(again, every, atol=1e-3)
-
-
-def test_a_whole_correction_stopped_partway_goes_on_from_there(tmp_path, caiman):
-    db, group_id = a_loop(tmp_path)
-    group = db.groups[group_id]
-    motion = sys.modules["caiman.motion_correction"].MotionCorrect
-    correct = motion.motion_correct
-    calls = []
-
-    def stopped_at_the_second(self, **kwargs):
-        calls.append(1)
-
-        if len(calls) == 2:  # the job's time limit, say
-            raise RuntimeError("time limit")
-
-        return correct(self, **kwargs)
-
-    motion.motion_correct = stopped_at_the_second
-
-    with pytest.raises(RuntimeError, match="time limit"):
-        group.test_motion_correction(test_acqs=4, movie=False, whole=True, batch_acqs=3)
-
-    # The first batch saved and written down, by the reference
-    progress_file = group._progress_path()
-    assert progress_file.name == f"progress_group_{group_id}.json"
-    assert progress_file.parent == group._reference_path().parent
-    progress = json.loads(progress_file.read_text())
-    assert [b["batch"] for b in progress["done"]] == [1]
-    assert not progress["finished"] and progress["batches"] == 3
-    assert len(db.groups[group_id].mcor_files) == 3
-
-    # Again, the same: only the batches left, and every number as if whole
-    motion.motion_correct = correct
-    caiman["batches"].clear()
-    folder = db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=3
-    )
-
-    assert [len(names) for names in caiman["batches"]] == [3, 2]
-    assert len(db.groups[group_id].mcor_files) == 8
-    summary = pd.read_csv(folder / "summary.csv")
-    assert summary["position"].tolist() == spread_acquisitions(8, 4)
-    assert summary["dy_median"].tolist() == [0.5] * 4
-    full = np.load(folder / "full" / "shifts_summary.npz")
-    assert full["frame_counts"].tolist() == [56] * 8
-    assert len(full["dy"]) == len(full["corr"]) == 8 * 56
-    every = pd.read_csv(folder / "full" / "summary.csv")
-    assert every["position"].tolist() == list(range(8))
-    assert (
-        json.loads((folder / "full" / "metrics.json").read_text())["acquisitions"] == 8
-    )
-    progress = json.loads(progress_file.read_text())
-    assert [b["batch"] for b in progress["done"]] == [1, 2, 3]
-    assert progress["finished"] and len(progress["call_ids"]) == 2
-    with db._locked() as con:
-        used = con.execute(
-            "SELECT parameters_used FROM method_calls WHERE method_name ="
-            " 'Group.run_motion_correction' ORDER BY method_call_id DESC"
-        ).fetchone()[0]
-    assert json.loads(used)["resumed_after_batch"] == 1
-
-    # The final files the report read instead of caiman's are kept
-    files = db.groups[group_id].mcor_files["mcor_path"]
-    assert all((tmp_path / path).is_file() for path in files)
-
-    # Finished: a run again (a job stopped while writing the videos, say)
-    # corrects nothing again, and writes the same reports
-    caiman["batches"].clear()
-    (folder / "summary.csv").unlink()
-    (folder / "full" / "summary.csv").unlink()
-    again = db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=3
-    )
-    assert caiman["batches"] == []
-    assert pd.read_csv(again / "summary.csv").equals(summary)
-    assert pd.read_csv(again / "full" / "summary.csv").equals(every)
-    progress = json.loads(progress_file.read_text())
-    assert progress["finished"] and len(progress["call_ids"]) == 3
-    assert len(db.groups[group_id].mcor_files) == 8
-
-    # Without its parts (deleted with the test folder), it starts over
-    for part in (folder / "full" / "parts").glob("batch_*.npz"):
-        part.unlink()
-    db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=3
-    )
-    assert [len(names) for names in caiman["batches"]] == [3, 3, 2]
-
-    # Other settings start over, even from a run stopped partway
-    motion.motion_correct = stopped_at_the_second
-    calls.clear()
-    with pytest.raises(RuntimeError):
-        db.groups[group_id].test_motion_correction(
-            test_acqs=4, movie=False, whole=True, batch_acqs=3, resume=False
-        )
-    motion.motion_correct = correct
-    caiman["batches"].clear()
-    db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=4
-    )
-    assert [len(names) for names in caiman["batches"]] == [4, 4]
-
-    # And asked to: resume=False
-    motion.motion_correct = stopped_at_the_second
-    calls.clear()
-    with pytest.raises(RuntimeError):
-        db.groups[group_id].test_motion_correction(
-            test_acqs=4, movie=False, whole=True, batch_acqs=3
-        )
-    motion.motion_correct = correct
-    caiman["batches"].clear()
-    db.groups[group_id].test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=3, resume=False
-    )
-    assert [len(names) for names in caiman["batches"]] == [3, 3, 2]
-
-
-def group_folder(db, group_id):
-    return db.groups[group_id].mcor_test_folder()
-
-
-def test_a_whole_piecewise_test_reports_its_patches(tmp_path, caiman):
-    db, group_id = a_loop(tmp_path)
-
-    folder = db.groups[group_id].test_motion_correction(
-        test_acqs=4,
-        movie=False,
-        whole=True,
-        batch_acqs=5,
-        pw_rigid=True,
-        strides_um=[24, 24],
-        overlap_um=[12, 12],
-        max_deviation_um=3,
-        run="pw",
-    )
-
-    metrics = json.loads((folder / "metrics.json").read_text())
-    assert metrics["patch_jitter_median_px"] == 0.5
-    full = np.load(group_folder(db, group_id) / "full" / "shifts_summary.npz")
-    assert len(full["dy_p10"]) == len(full["dy"]) == 8 * 56
-    summary = pd.read_csv(folder / "summary.csv")
-    assert summary["dy_median"].tolist() == [0.75] * 4
 
 
 def test_a_final_correction_is_saved_as_the_raw_files_are(tmp_path, caiman):
@@ -782,14 +586,12 @@ def test_a_test_on_long_acquisitions_runs_on_segments_of_them(
     group.delete_temp_files()
     assert not list(temp.glob("*.tif"))
 
-    # A whole correction is on acquisitions still, one file each
+    # The final correction is on acquisitions still, one file each
     caiman["batches"].clear()
-    whole = group.test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=1
-    )
+    full = group.final_motion_correction(batch_acqs=1)
     assert caiman["batches"] == [["Baseline_00001.tif"], ["KetXyl_00001.tif"]]
-    assert pd.read_csv(whole / "summary.csv")["position"].tolist() == [0, 1]
-    assert "first_frames" not in np.load(whole / "shifts_summary.npz")
+    assert pd.read_csv(full / "summary.csv")["position"].tolist() == [0, 1]
+    assert "first_frames" not in np.load(full / "shifts_summary.npz")
 
 
 def test_a_segment_copy_is_named_for_its_frames():
@@ -828,11 +630,9 @@ def test_jobs_keep_off_the_nodes_excluded(tmp_path, slurm):
         json.dumps({"exclude_nodes": slow})
     )
 
-    submit_mcor_test(tmp_path, None, group_id)
+    submit_prepare(tmp_path, None, group_id)
 
-    script = (
-        cluster_folder(tmp_path) / "jobs" / f"mcor-test-g{group_id}.sh"
-    ).read_text()
+    script = (cluster_folder(tmp_path) / "jobs" / f"prepare-g{group_id}.sh").read_text()
     lines = script.splitlines()
     assert f"#SBATCH --exclude={slow}" in lines
     # With the other options, before the first command
@@ -843,17 +643,17 @@ def test_jobs_are_charged_to_the_account_set(tmp_path, slurm):
     from odyn.cluster import ClusterConfig, tick_script
 
     _, group_id = a_loop(tmp_path)
-    script_of = cluster_folder(tmp_path) / "jobs" / f"mcor-test-g{group_id}.sh"
+    script_of = cluster_folder(tmp_path) / "jobs" / f"prepare-g{group_id}.sh"
 
     # Left to Slurm by default
-    submit_mcor_test(tmp_path, None, group_id)
+    submit_prepare(tmp_path, None, group_id)
     assert "--account" not in script_of.read_text()
     assert "--qos" not in script_of.read_text()
 
     (tmp_path / ".odyn" / "cluster.json").write_text(
         json.dumps({"partition": "basic", "account": "basic", "qos": "basic"})
     )
-    submit_mcor_test(tmp_path, None, group_id)
+    submit_prepare(tmp_path, None, group_id)
     chained = tick_script(tmp_path, None, ClusterConfig.read(tmp_path))
 
     # Every job, ticks too, with the other options before the first command
@@ -864,86 +664,16 @@ def test_jobs_are_charged_to_the_account_set(tmp_path, slurm):
         assert lines.index("#SBATCH --qos=basic") < lines.index("set -euo pipefail")
 
 
-def test_a_whole_correction_is_a_job_of_its_own_for_who_added_the_loop(tmp_path, slurm):
-    from odyn.cluster import main
-
-    _, group_id = a_loop(tmp_path, user="alice")
-
-    job_id = submit_mcor_test(tmp_path, None, group_id)
-
-    assert job_id == "4242"
-    assert "sbatch --parsable" in slurm.read_text()
-    script = (
-        cluster_folder(tmp_path) / "jobs" / f"mcor-test-g{group_id}.sh"
-    ).read_text()
-    # Every acquisition: a longer job, with more scratch
-    assert "#SBATCH --gres=disk:200" in script
-    assert "#SBATCH --time=6:00:00" in script
-    assert "--exclude" not in script  # unless asked
-    assert 'CAIMAN_TEMP="/mnt/scratch/${SLURM_JOB_ID}"' in script
-    assert "trap 'rm -rf \"$CAIMAN_TEMP\"' EXIT" in script
-    assert f"run-mcor-test --group {group_id} --user alice --whole" in script
-    # The log says which experiment, first
-    assert (
-        f"\necho 'Whole rigid motion correction of group {group_id} (20260304/m1/e1) "
-        "for alice'\n" in script
-    )
-
-    sent = json.loads(
-        (cluster_folder(tmp_path) / "mcor" / f"{group_id}.json").read_text()
-    )
-    assert (sent["job_id"], sent["user"], sent["whole"]) == ("4242", "alice", True)
-
-    # A test alone is a run of a sweep
-    with pytest.raises(SystemExit):
-        main([str(tmp_path), "mcor-test", "--group", str(group_id)])
-
-
 def test_a_group_that_does_not_exist_is_refused_before_anything_is_written(
     tmp_path, slurm
 ):
     a_loop(tmp_path)
 
     with pytest.raises(ValueError, match="no group 999"):
-        submit_mcor_test(tmp_path, None, 999)
+        submit_prepare(tmp_path, None, 999)
 
     assert not (cluster_folder(tmp_path) / "jobs").exists()
     assert "sbatch" not in (slurm.read_text() if slurm.exists() else "")
-
-
-def test_a_whole_correction_goes_in_the_batches_set(tmp_path, monkeypatch):
-    from odyn.groups import Group
-
-    _, group_id = a_loop(tmp_path)
-    seen = []
-    monkeypatch.setattr(
-        Group,
-        "test_motion_correction",
-        lambda self, **given: seen.append(given) or tmp_path,
-    )
-    (tmp_path / ".odyn" / "cluster.json").write_text(
-        json.dumps({"whole_batch_acqs": 1})
-    )
-
-    run_mcor_test(tmp_path, None, group_id, "alice")
-
-    assert seen == [{"whole": True, "batch_acqs": 1, "by_condition": True}]
-
-
-def test_the_job_records_the_correction_as_the_owners(tmp_path, monkeypatch):
-    from odyn.groups import Group
-
-    _, group_id = a_loop(tmp_path, user="alice")
-    seen = []
-    monkeypatch.setattr(
-        Group,
-        "test_motion_correction",
-        lambda self, whole, **_: seen.append((self.group_id, self.db.user, whole))
-        or tmp_path,
-    )
-
-    assert run_mcor_test(tmp_path, None, group_id, "alice") == tmp_path
-    assert seen == [(group_id, "alice", True)]
 
 
 # --------------------------------------------------------------------------- #
@@ -1133,147 +863,6 @@ def test_a_sweep_by_hand_leaves_out_a_rigid_run_finished(tmp_path, slurm):
     ).read_text() == before
 
 
-def a_whole_report(db, group_id, **settings) -> Path:
-    """The report of a whole correction of `group_id`, with `settings`."""
-    folder = db.groups[group_id].mcor_test_folder()
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "metrics.json").write_text(
-        json.dumps({"settings": {"run": None, "whole": True, **settings}})
-    )
-
-    return folder
-
-
-RIGID = {"pw_rigid": False, "max_shift_um": [80.0, 80.0], "shifts_opencv": False}
-PIECEWISE = {
-    **RIGID,
-    "pw_rigid": True,
-    "strides_um": [128.0, 128.0],
-    "overlap_um": [64.0, 64.0],
-    "max_deviation_um": 6.0,
-}
-
-
-def test_a_picked_test_is_recorded_and_only_corrected_when_new(tmp_path):
-    from odyn.groups import candidate_settings
-
-    db, group_id = a_loop(tmp_path)
-    group = db.groups[group_id]
-
-    # A test's report has more than the settings picked; a rigid one's
-    # patches do not count
-    assert (
-        candidate_settings(
-            {**RIGID, "run": "rigid", "max_shifts_px": [9, 9], "strides_um": [1, 1]}
-        )
-        == RIGID
-    )
-
-    # Nothing corrected whole yet: picking takes a correction
-    assert group.pick_mcor_candidate(run="rigid", settings=RIGID) is True
-
-    # The last whole correction had the same settings: nothing to redo
-    a_whole_report(db, group_id, **RIGID, max_shifts_px=[9, 9])
-    assert group.pick_mcor_candidate(run="rigid", settings=RIGID) is False
-    assert group.pick_mcor_candidate(run="s128", settings=PIECEWISE) is True
-
-    calls = db.latest_calls("pick_mcor_candidate")
-    assert calls["user"].tolist() == ["alice"] * 3
-    assert calls["output_correct"].tolist() == [True, False, True]
-
-    with pytest.raises(ValueError, match="Unknown settings run"):
-        group.pick_mcor_candidate(run="x", settings={"run": "x"})
-
-
-def test_the_window_knows_if_a_pick_repeats_the_last_whole_run(tmp_path):
-    from odyn.cluster import pick_repeats
-
-    db, group_id = a_loop(tmp_path)
-    top = db.groups[group_id].mcor_test_folder()  # the last whole report
-    folders = {}
-
-    for run, settings in (("rigid", RIGID), ("s128", PIECEWISE)):
-        folders[run] = tmp_path / run
-        folders[run].mkdir()
-        (folders[run] / "metrics.json").write_text(
-            json.dumps({"settings": {"run": run, **settings}})
-        )
-
-    # Nothing whole yet: a pick corrects (said as over the rigid run)
-    assert pick_repeats(folders["rigid"], top) == (False, True)
-
-    # The rigid full run: picking rigid again goes on to the final check
-    a_whole_report(db, group_id, **RIGID)
-    assert pick_repeats(folders["rigid"], top) == (True, True)
-    assert pick_repeats(folders["s128"], top) == (False, True)
-
-    # After a piecewise one: rigid overwrites its files
-    a_whole_report(db, group_id, **PIECEWISE)
-    assert pick_repeats(folders["rigid"], top) == (False, False)
-
-
-def test_the_tick_corrects_with_the_test_picked_once(tmp_path, slurm, monkeypatch):
-    from odyn.cluster import TickReport, pick_candidate, submit_picks
-
-    db, group_id = a_loop(tmp_path)
-    a_whole_report(db, group_id, **RIGID)
-    run = db.groups[group_id].mcor_test_folder("s128_o64_d6")
-    run.mkdir()
-    (run / "metrics.json").write_text(
-        json.dumps({"settings": {"run": "s128_o64_d6", **PIECEWISE}})
-    )
-
-    # Refused while the last whole correction runs: both write the same files
-    submit_mcor_test(tmp_path, None, group_id, user="alice")
-    (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
-    with pytest.raises(ValueError, match="has not finished yet"):
-        pick_candidate(db, group_id, "s128_o64_d6", run)
-
-    (tmp_path / "queue.txt").write_text("")
-    log = cluster_folder(tmp_path) / "jobs" / f"odyn-mcor-main-g{group_id}-4242.out"
-    log.write_text("started  ...\nfinished now\n")
-    picker = Database(tmp_path, user="bob")
-    assert pick_candidate(picker, group_id, "s128_o64_d6", run) is True
-
-    def submitted():
-        report = TickReport(started_at="now", dry_run=False)
-        submit_picks(Database(tmp_path), None, report, dry_run=False)
-        return report.tests
-
-    # Submitted as who picked it, piecewise, with the longer time
-    assert submitted() == [
-        f"s128_o64_d6 (all) of group {group_id} submitted (job 4242)"
-    ]
-    script = (
-        cluster_folder(tmp_path) / "jobs" / f"mcor-test-g{group_id}.sh"
-    ).read_text()
-    assert f"--group {group_id} --user bob --whole --settings" in script
-    assert "--label 's128_o64_d6 (all)'" in script
-    assert "#SBATCH --time=12:00:00" in script
-    sent = json.loads(
-        (cluster_folder(tmp_path) / "mcor" / f"{group_id}.json").read_text()
-    )
-    assert sent["settings"] == PIECEWISE and sent["label"] == "s128_o64_d6 (all)"
-
-    # Never twice
-    assert submitted() == []
-    assert slurm.read_text().count("sbatch") == 2
-
-    # The job runs the test whole with those settings
-    seen = {}
-    monkeypatch.setattr(
-        "odyn.groups.Group.test_motion_correction",
-        lambda self, **kwargs: seen.update(kwargs) or tmp_path,
-    )
-    run_mcor_test(tmp_path, None, group_id, "bob", sent["settings"], sent["label"])
-    assert seen == {
-        "whole": True,
-        **PIECEWISE,
-        "label": "s128_o64_d6 (all)",
-        "by_condition": True,
-    }
-
-
 def test_a_video_frame_map_says_where_each_frame_is_from(tmp_path):
     from odyn.groups import frame_map_path, read_frame_map, write_frame_map
 
@@ -1403,7 +992,9 @@ def test_the_mean_images_are_each_acquisitions_mean_and_their_average(tmp_path, 
     assert groups_without_mean_images(db) == []
 
     # Then the approved ones, in acquisition order, beside the reference
+    # (the approval leaves out what the raw check left out too)
     group.approve_mcor_files(exclude_acq_ids=[acq_ids[0]])
+    approved = acq_ids[1:2] + acq_ids[3:]
     group = db.groups[group_id]
     assert group.save_mean_images() == [mean_path, means_path]
     assert mean_path.parent == group._reference_path().parent
@@ -1411,16 +1002,16 @@ def test_the_mean_images_are_each_acquisitions_mean_and_their_average(tmp_path, 
     expected = np.stack(
         [
             tifffile.imread(tmp_path / str(files.loc[a, "mcor_path"])).mean(axis=0)
-            for a in acq_ids[1:]
+            for a in approved
         ]
     )
     means = tifffile.imread(means_path)
-    assert means.dtype == np.float32 and means.shape == (7, 48, 40)
+    assert means.dtype == np.float32 and means.shape == (6, 48, 40)
     np.testing.assert_allclose(means, expected, rtol=1e-6)
     average = tifffile.imread(mean_path)
     np.testing.assert_allclose(average, expected.mean(axis=0), rtol=1e-6)
     output = group.latest_output("Group.save_mean_images")
-    assert output["acq_ids"] == acq_ids[1:]
+    assert output["acq_ids"] == approved
     assert output["mean"] == mean_path.relative_to(tmp_path).as_posix()
     assert not list(mean_path.parent.glob(".*.partial"))
 
@@ -1497,117 +1088,6 @@ def test_the_cellpose_candidates_come_from_the_mean_image(
     assert calls.iloc[0]["input_model"] == "cpsam"
 
 
-def test_the_tick_records_which_jobs_stopped_for_the_app(tmp_path, slurm, monkeypatch):
-    from odyn.cluster import (
-        PREPARE_STEP,
-        mcor_tests,
-        record_job_states,
-        step_jobs,
-        submit_prepare,
-    )
-
-    db, group_id = a_loop(tmp_path)
-    submit_mcor_test(tmp_path, None, group_id, user="alice")
-    submit_prepare(tmp_path, None, group_id)
-    logs = cluster_folder(tmp_path) / "jobs"
-    (logs / f"odyn-mcor-main-g{group_id}-4242.out").write_text("started\nKilled\n")
-    (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("started\n")
-
-    # Running, then ended without finishing, as squeue says on the cluster
-    (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
-    assert record_job_states(tmp_path, None) == 2
-    assert record_job_states(tmp_path, None) == 0  # nothing new
-    (tmp_path / "queue.txt").write_text("")
-    assert record_job_states(tmp_path, None) == 2
-    assert mcor_tests(tmp_path)[0]["state"] == "stopped"
-    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "stopped"
-
-    # Only the last Prepare of the group
-    submit_prepare(tmp_path, None, group_id)
-    (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("finished now\n")
-    assert record_job_states(tmp_path, None) == 1
-    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
-    first, second = (
-        json.loads((records / f"prepare-{n}.json").read_text()) for n in (1, 2)
-    )
-    assert (first["state"], second["state"]) == ("stopped", "finished")
-
-    # Off the cluster (no squeue), the state recorded stands in
-    monkeypatch.setenv("PATH", "")
-    assert mcor_tests(tmp_path)[0]["state"] == "stopped"
-    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "finished"
-    assert record_job_states(tmp_path, None) == 0
-
-
-def test_stopped_jobs_run_again_once_with_their_settings(tmp_path, slurm):
-    from odyn.cluster import (
-        TickReport,
-        mcor_sweep_runs,
-        sweep_runs,
-        submit_reruns,
-    )
-
-    db, group_id = a_loop(tmp_path)
-    folder = cluster_folder(tmp_path)
-    submit_mcor_test(
-        tmp_path,
-        None,
-        group_id,
-        user="alice",
-        settings=PIECEWISE,
-        label="s128 (all)",
-        pick_call_id=7,
-    )
-    grid = {
-        "runs": [
-            {"strides_um": [128, 128], "overlap_um": [64, 64], "max_deviation_um": 6},
-            {"strides_um": [64, 64], "overlap_um": [32, 32], "max_deviation_um": 3},
-        ]
-    }
-    prepared(db, group_id)
-    submit_mcor_sweep(tmp_path, None, group_id, grid, user="alice")
-    names = [run["run"] for run in sweep_runs(grid)]
-
-    def submit():
-        report = TickReport(started_at="now", dry_run=False)
-        submit_reruns(Database(tmp_path), None, report, dry_run=False)
-        assert report.errors == []
-        return report.tests
-
-    # Nothing asked: nothing submitted
-    before = slurm.read_text().count("sbatch")
-    assert submit() == []
-
-    # The correction again, as it was; once
-    db.groups[group_id].run_again(runs=["correction"])
-    assert submit() == [f"group {group_id}: s128 (all) again submitted (job 4242)"]
-    sent = json.loads((folder / "mcor" / f"{group_id}.json").read_text())
-    assert sent["settings"] == PIECEWISE and sent["label"] == "s128 (all)"
-    assert sent["pick_call_id"] == 7 and "rerun_call_id" in sent
-    assert submit() == []
-
-    # Runs of the sweep, the rigid one among them: their tasks, at once
-    db.groups[group_id].run_again(runs=["rigid", names[1]])
-    assert submit() == [
-        f"group {group_id}: sweep runs again submitted (rigid, {names[1]})"
-    ]
-    calls = slurm.read_text()
-    assert calls.count("sbatch") == before + 2
-    assert "--array=0,2 --output=" in calls.splitlines()[-1]
-    runs = mcor_sweep_runs(tmp_path)
-    assert [run["job_id"] for run in runs] == ["4242_0", "4242_1", "4242_2"]
-    assert submit() == []
-
-    # A test alone, not a whole correction, is not run again
-    sent_path = folder / "mcor" / f"{group_id}.json"
-    sent_path.write_text(json.dumps(sent | {"whole": False}))
-    db.groups[group_id].run_again(runs=["correction"])
-    assert submit() == []
-
-    with pytest.raises(ValueError, match="Name the runs"):
-        db.groups[group_id].run_again(runs=[])
-
-
 def test_old_experiments_are_prepared_in_batches(tmp_path, slurm, monkeypatch):
     from odyn.cluster import ClusterConfig, mcor_backfill, sweep_grid_for, tick
 
@@ -1679,66 +1159,3 @@ def test_old_experiments_are_prepared_in_batches(tmp_path, slurm, monkeypatch):
     assert tick(tmp_path).tests == [
         "20260701/m1/e1: sweep submitted (group 1, job 4242)"
     ]
-
-
-def test_an_approved_experiment_keeps_its_tests_numbers_only(tmp_path, caiman):
-    from odyn.cluster import TickReport, archive_approved
-
-    db, group_id = a_loop(tmp_path)
-    group = db.groups[group_id]
-    tests = group.test_motion_correction(
-        test_acqs=4, movie=False, whole=True, batch_acqs=4
-    )
-    group.prepare_mcor(test_acqs=4)
-    group.test_motion_correction(
-        movie=False,
-        pw_rigid=True,
-        strides_um=[24, 24],
-        overlap_um=[12, 12],
-        max_deviation_um=3,
-        run="s24_o12_d3",
-    )
-    (tests / "big_video.avi").write_bytes(b"x" * 1000)
-    db.groups[group_id].approve_mcor_files(exclude_acq_ids=[])
-
-    def archive(days):
-        report = TickReport(started_at="now", dry_run=False)
-        archive_approved(Database(tmp_path), report, False, days)
-        return report
-
-    # Kept a week after the approval, in case it was a mistake
-    assert archive(7).tests == [] and tests.is_dir()
-
-    # Picked again since: being checked again, kept, until approved again
-    db.groups[group_id].pick_mcor_candidate(run="rigid", settings=RIGID)
-    assert archive(0).tests == [] and tests.is_dir()
-    db.groups[group_id].approve_mcor_files(exclude_acq_ids=[])
-
-    report = archive(0)
-    assert report.errors == []
-    assert report.tests[0].startswith(f"group {group_id} (20260304/m1/e1)")
-    assert not tests.exists()
-
-    # Beside the reference: the full run's numbers, each test's, the approval
-    kept = group._reference_path().parent / "report"
-    assert sorted(p.name for p in kept.iterdir()) == [
-        "approval.json",
-        "flow_average.tif",
-        "flow_worst.tif",
-        "metrics.json",
-        "shifts_summary.npz",
-        "summary.csv",
-        "tests",
-    ]
-    assert sorted(p.name for p in (kept / "tests").iterdir()) == [
-        "final",
-        "s24_o12_d3",
-    ]
-    assert len(pd.read_csv(kept / "summary.csv")) == 8
-    approval = json.loads((kept / "approval.json").read_text())
-    assert approval["approved_by"] == "alice" and approval["excluded_acq_ids"] == []
-    assert len(approval["reference_sha1"]) == 40
-    assert group._progress_path().is_file()  # the record of the batches stays
-
-    # Nothing left to do
-    assert archive(0).tests == []

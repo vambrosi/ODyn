@@ -17,11 +17,10 @@ from ..shared import read_json
 from .config import SHARE_UMASK
 from .mcor import (
     mcor_backfill,
+    run_final,
     run_mcor_sweep,
-    run_mcor_test,
     run_prepare,
     submit_mcor_sweep,
-    submit_mcor_test,
     submit_prepare,
     submit_traces,
 )
@@ -63,8 +62,8 @@ def main(argv: None | list[str] = None) -> int:
 
     run = commands.add_parser(
         "tick",
-        help="apply requests, add submitted drafts, prepare and sweep them, process "
-        "sync files",
+        help="apply requests, add submitted drafts, prepare and sweep them, correct "
+        "the picks, process sync files",
     )
     run.add_argument("--dry-run", action="store_true", help="only say what it would do")
     run.add_argument("--chain", action="store_true", help="then submit the next tick")
@@ -90,25 +89,11 @@ def main(argv: None | list[str] = None) -> int:
     prepared.add_argument("--group", type=int, required=True)
     prepared.add_argument("--user", required=True)
 
-    test = commands.add_parser(
-        "mcor-test", help="submit a whole rigid motion correction of a group as a job"
+    final = commands.add_parser(
+        "run-final", help="what the job of a final correction runs"
     )
-    test.add_argument("--group", type=int, required=True)
-    test.add_argument("--user", help="whose it is (default: who added the experiment)")
-    test.add_argument(
-        "--whole",
-        action="store_true",
-        required=True,
-        help="correct and save every acquisition (tests are the runs of a sweep)",
-    )
-    test.add_argument("--dry-run", action="store_true", help="only show the job")
-
-    job = commands.add_parser("run-mcor-test", help="what the mcor-test job runs")
-    job.add_argument("--group", type=int, required=True)
-    job.add_argument("--user", required=True)
-    job.add_argument("--whole", action="store_true", required=True)
-    job.add_argument("--settings", type=json.loads, help="test settings, as JSON")
-    job.add_argument("--label", help="name on the report")
+    final.add_argument("--group", type=int, required=True)
+    final.add_argument("--user", required=True)
 
     sweep = commands.add_parser(
         "mcor-sweep", help="submit a sweep of test motion corrections of a group"
@@ -253,15 +238,6 @@ def main(argv: None | list[str] = None) -> int:
         path = run_prepare(args.main_folder, args.project, args.group, args.user)
         print(f"Wrote {path}")
 
-    elif args.command == "mcor-test":
-        submit_mcor_test(
-            args.main_folder,
-            args.project,
-            args.group,
-            user=args.user,
-            dry_run=args.dry_run,
-        )
-
     elif args.command == "mcor-sweep":
         submit_mcor_sweep(
             args.main_folder,
@@ -359,15 +335,8 @@ def main(argv: None | list[str] = None) -> int:
         folder = run_mcor_sweep(args.sweep, args.task)
         print(f"Wrote {folder}")
 
-    elif args.command == "run-mcor-test":
-        folder = run_mcor_test(
-            args.main_folder,
-            args.project,
-            args.group,
-            args.user,
-            args.settings,
-            args.label,
-        )
+    elif args.command == "run-final":
+        folder = run_final(args.main_folder, args.project, args.group, args.user)
         print(f"Wrote {folder}")
 
     elif args.command == "request":

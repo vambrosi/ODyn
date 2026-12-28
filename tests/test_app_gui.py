@@ -1518,6 +1518,42 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     assert "rigid (all)" not in [run.name for run in row["finished"]]
     assert str(top) in row["folders"]  # its files: the full run's
 
+    # The final correction of a pick: its report in full/, the status from
+    # its job, and picking again waits for it
+    final = cluster_folder(tmp_path) / "mcor" / str(group_id) / "final-1.json"
+    final.parent.mkdir()
+    final.write_text(
+        json.dumps(
+            {
+                "step": "final",
+                "group_id": group_id,
+                "job_id": "30",
+                "user": "bob",
+                "submitted_at": "2026-10-14 09:00:00",
+                "state": "running",
+                "run": "s128",
+                "settings": {"pw_rigid": False},
+                "pick_call_id": 5,
+            }
+        )
+    )
+    tests = my_tests(db, "tester", my_recordings(db, "tester"))
+    row = tests[tests["run"] == "s128 (all)"].iloc[0]
+    assert row["folder"] == str(top / "full") and row["whole"]
+    assert (row["user"], row["job"], row["pick_call_id"]) == ("tester", "correction", 5)
+    pick = {"call_id": 5, "run": "s128", "correct": True}
+    row = my_experiments(
+        tests, db.main_folder, tmp_path / "base", {group_id: pick}
+    ).iloc[0]
+    assert row["status"] == "correcting with s128" and row["correcting"]
+    jobs = cluster_folder(tmp_path) / "jobs"
+    (jobs / f"odyn-final-main-g{group_id}-30.out").write_text("...\nfinished now\n")
+    tests = my_tests(db, "tester", my_recordings(db, "tester"))
+    row = my_experiments(
+        tests, db.main_folder, tmp_path / "base", {group_id: pick}
+    ).iloc[0]
+    assert row["status"] == "ready for final check" and not row["correcting"]
+
 
 def pd_isna(value) -> bool:
     import pandas as pd
@@ -1951,7 +1987,8 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     message, action, parent = asked[-1]
     assert message == (
         "Are you sure you want to pick rigid?\n\n"
-        "This will overwrite the rigid run files."
+        "Every acquisition the raw check kept is corrected with it, replacing any "
+        "corrected files."
     )
     assert action == "Pick" and parent is mcor
 

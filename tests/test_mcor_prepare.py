@@ -98,6 +98,11 @@ def test_a_test_refuses_without_prepare(tmp_path, caiman):
     with pytest.raises(FileNotFoundError, match="The reference of .* is gone"):
         group.test_motion_correction()
 
+    # Nor when it changed since
+    tifffile.imwrite(group._reference_path(), np.ones((48, 40), np.float32))
+    with pytest.raises(ValueError, match="is not the one 'prepare_mcor' saved"):
+        group.test_motion_correction()
+
 
 def test_a_test_runs_on_what_prepare_left(tmp_path, caiman, monkeypatch):
     from odyn.groups import Group
@@ -109,14 +114,20 @@ def test_a_test_runs_on_what_prepare_left(tmp_path, caiman, monkeypatch):
     # Other acquisitions, reference and levels than a test would choose
     every = [int(i) for i in group.acquisitions.index]
     chosen = [every[1], every[2], every[6]]
+    reference = np.full((48, 40), 7, np.float32)
+    tifffile.imwrite(group._reference_path(), reference)
+    sha1 = hashlib.sha1(group._reference_path().read_bytes()).hexdigest()
     prepared = json.loads(path.read_text())
     path.write_text(
         json.dumps(
-            prepared | {"acq_ids": chosen, "raw": {**prepared["raw"], "levels": [3, 9]}}
+            prepared
+            | {
+                "acq_ids": chosen,
+                "raw": {**prepared["raw"], "levels": [3, 9]},
+                "reference": {**prepared["reference"], "sha1": sha1},
+            }
         )
     )
-    reference = np.full((48, 40), 7, np.float32)
-    tifffile.imwrite(group._reference_path(), reference)
     files = written(group)
     asked = []
     save = Group.save_preview_movie
@@ -209,10 +220,22 @@ def test_prepare_keeps_the_reference_there(tmp_path, caiman):
     assert "input_reference_acq_ids" not in db.latest_calls("prepare_mcor").columns
 
 
-def test_prepare_after_a_whole_test_keeps_its_files(tmp_path, caiman):
+def test_prepare_after_an_old_whole_correction_keeps_its_files(tmp_path, caiman):
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
-    group.test_motion_correction(test_acqs=4, whole=True)
+
+    # What a whole correction left before Prepare: the reference, the raw
+    # video of its test acquisitions, and both videos of every acquisition
+    group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
+    tested = [int(i) for i in group.acquisitions.index[[1, 5]]]
+    raw = group.mcor_test_folder() / "raw"
+    group.save_preview_movie(
+        grid=["raw"], parts=[[i, 0, 56] for i in tested], save_folder=str(raw)
+    )
+    (raw / "levels.json").write_text(
+        json.dumps({"acq_ids": tested, "movie_levels": list(group.preview_levels)})
+    )
+    group.save_full_previews()
     files = written(group)
 
     path = group.prepare_mcor(test_acqs=4)
@@ -221,7 +244,7 @@ def test_prepare_after_a_whole_test_keeps_its_files(tmp_path, caiman):
     assert {p: t for p, t in written(group).items() if p != path} == files
     prepared = json.loads(path.read_text())
     levels = json.loads((path.parent / "raw" / "levels.json").read_text())
-    assert prepared["acq_ids"] == levels["acq_ids"]
+    assert prepared["acq_ids"] == levels["acq_ids"] == tested
     assert prepared["raw"]["levels"] == levels["movie_levels"]
     full = group.latest_output("Group.save_full_previews")
     assert prepared["full"]["levels"] == full["levels"]
