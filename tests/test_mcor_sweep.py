@@ -147,3 +147,56 @@ def test_raw_is_the_experiments_raw_video_when_there_is_one(sweep):
     (sweep / "raw").mkdir()
     a_video(sweep / "raw" / "Group_1_e1_raw.avi", frames=4, value=50)
     assert _video(sweep, "raw") == sweep / "raw" / "Group_1_e1_raw.avi"
+
+
+def test_the_numbers_of_a_run_leave_out_the_acquisitions_excluded(tmp_path):
+    from odyn.mcor_report import write_shifts_summary
+    from odyn.mcor_sweep import run_numbers
+
+    folder = tmp_path / "s128"
+    folder.mkdir()
+    metrics = {
+        "crispness_test": 0.1,
+        "frames_at_limit": 0.25,
+        "patch_jitter_median_px": 0.4,
+        "settings": {"run": "s128", "pw_rigid": True},
+    }
+    (folder / "metrics.json").write_text(json.dumps(metrics))
+    pd.DataFrame(
+        {
+            "position": [0, 1, 2],
+            "acq_id": [4, 9, 12],
+            "file": ["a.tif", "b.tif", "c.tif"],
+            "test_corr_with_ref": [0.8, 0.2, 0.9],
+            "test_flow_median_px": [0.3, 2.0, 0.5],
+            "test_flow_p90_px": [0.6, 4.0, 0.7],
+            "test_patch_jitter_median_px": [0.2, 0.9, 0.4],
+            "at_limit": [0.0, 1.0, 0.5],
+        }
+    ).to_csv(folder / "summary.csv", index=False)
+    shifts = np.zeros((400, 2))
+    write_shifts_summary(
+        folder / "shifts_summary.npz", shifts, None, [], [], [4, 9, 12], [100, 100, 200]
+    )
+
+    # As the test was, without an exclusion among its acquisitions
+    every = run_numbers(folder)
+    assert run_numbers(folder, exclude=[7]) == every
+    assert every["test_flow_p90_px_max"] == 4.0 and every["acquisitions"] == 3
+    assert every["frames_at_limit"] == 0.25
+
+    # Without acquisition 9: the medians, the worst flow and the numbers of
+    # the whole test from the others (at the limit by their frames)
+    numbers = run_numbers(folder, exclude=[9])
+    assert numbers["acquisitions"] == 2
+    assert numbers["test_corr_with_ref_median"] == pytest.approx(0.85)
+    assert numbers["test_flow_p90_px_max"] == 0.7
+    assert numbers["flow_p90_worst_acq_id"] == 12
+    assert numbers["frames_at_limit"] == pytest.approx(1 / 3, abs=1e-4)
+    assert numbers["patch_jitter_median_px"] == pytest.approx(0.3)
+    assert numbers["crispness_test"] is None
+
+    # Every one excluded: no numbers, no failure
+    none = run_numbers(folder, exclude=[4, 9, 12])
+    assert none["acquisitions"] == 0 and none["frames_at_limit"] is None
+    assert "test_flow_p90_px_max" not in none

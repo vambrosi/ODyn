@@ -381,8 +381,7 @@ def my_tests(
         files = listing.files(folder) if finished else {}
 
         if "metrics.json" in files:
-            numbers = _run_numbers(folder, files)
-            row |= {key: numbers.get(name) for key, name in TEST_NUMBERS.items()}
+            row |= test_numbers(_run_numbers(folder, files))
             written = files["metrics.json"][1]
             row["finished_at"] = datetime.fromtimestamp(written).strftime(
                 "%Y-%m-%d %H:%M"
@@ -395,6 +394,11 @@ def my_tests(
     rows.sort(key=lambda row: str(row["submitted_at"] or ""), reverse=True)
 
     return pd.DataFrame(rows, columns=[*TEST_COLUMNS, *TEST_HIDDEN])
+
+
+def test_numbers(numbers: dict) -> dict:
+    """The numbers of a test shown (`TEST_NUMBERS`), from `run_numbers`."""
+    return {key: numbers.get(name) for key, name in TEST_NUMBERS.items()}
 
 
 # A run's numbers, by folder and its files' sizes and times: read once

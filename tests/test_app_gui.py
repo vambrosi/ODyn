@@ -2032,6 +2032,45 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     mcor.close()
 
 
+def test_the_tests_leave_out_what_the_recorded_raw_check_excluded(
+    window, tmp_path, monkeypatch
+):
+    import gc
+
+    monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
+    first, second = (int(i) for i in db.groups[group_id].acquisitions.index)
+    del db
+    gc.collect()
+    window.context.set_user("tester")
+    qc = window.qc
+    window.show_page(qc)
+    qc.reload()
+    settle(window.context)
+    qc.tests_view.selectRow(0)
+    qc.download.click()
+    wait_until(lambda: qc.downloads is None)
+    settle(window.context)
+    qc.tests_view.selectRow(0)
+    qc.check.click()
+    mcor = next(iter(qc.windows.values()))
+
+    # No raw check: every acquisition, the numbers of the view
+    assert mcor.left_out == []
+    assert mcor.runs["rigid"].flow_worst_px == 2.5
+
+    # Recorded, excluding the second: the tests leave it out
+    Database(main).groups[group_id].check_raw(exclude_acq_ids=[second])
+    gc.collect()
+    qc.reload()
+    settle(window.context)
+    wait_until(lambda: mcor.left_out == [second])
+    assert mcor.runs["rigid"].flow_worst_px == 1.5
+    assert mcor.runs["rigid"].flow_worst_acq == first
+    mcor.close()
+
+
 def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
     import gc
 

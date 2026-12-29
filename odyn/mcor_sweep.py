@@ -38,7 +38,7 @@ import argparse
 import math
 import sys
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -108,13 +108,17 @@ def collect(folder: str | Path) -> pd.DataFrame:
     return table
 
 
-def run_numbers(folder: str | Path) -> dict:
+def run_numbers(folder: str | Path, exclude: Collection[int] = ()) -> dict:
     """
     One run's row of `collect`, from its folder: its settings, the numbers of
     its `metrics.json` and the median over the acquisitions of its
     `summary.csv`. Also the worst residual flow: the largest 90th percentile
     among the acquisitions (`test_flow_p90_px_max`), and which acquisition
     (`flow_p90_worst_acq_id`), as a median of medians hides a bad spot.
+
+    With `exclude`, the numbers of the test without those acquisitions (the
+    raw check excluded them): the medians over the others, and the numbers
+    of `metrics.json` from theirs (see `_metrics_of`).
     """
     folder = Path(folder)
     metrics = read_json(folder / "metrics.json")
@@ -132,6 +136,12 @@ def run_numbers(folder: str | Path) -> dict:
     row |= {key: metrics.get(key) for key in METRICS}
 
     summary = pd.read_csv(folder / "summary.csv")
+    left = ~summary.get("acq_id", pd.Series(dtype=int)).isin([int(i) for i in exclude])
+
+    if len(left) and not left.all():
+        summary = summary[left].reset_index(drop=True)
+        row |= _metrics_of(folder, summary, left.to_numpy())
+
     numbers = summary.drop(
         columns=["position", "acq_id", "file"], errors="ignore"
     ).select_dtypes("number")
@@ -150,6 +160,51 @@ def run_numbers(folder: str | Path) -> dict:
             row["flow_p90_worst_acq_id"] = int(summary.loc[worst, "acq_id"])
 
     return row
+
+
+def _metrics_of(folder: Path, summary: pd.DataFrame, left: np.ndarray) -> dict:
+    """
+    The numbers of `METRICS` for the acquisitions of `summary` alone (the
+    rows `left` of the `summary.csv` of the run in `folder`): the worst
+    median flow, the share of frames at the shift limit (each acquisition
+    weighed by its frames, from `shifts_summary.npz`) and the patch jitter
+    as the median of theirs. Those that need every frame (the crispness,
+    the 90th percentile of the jitter) are `None`.
+    """
+    from .mcor_report import SHIFTS_SUMMARY
+
+    found: dict = dict.fromkeys(METRICS)
+
+    if summary.empty:
+        return found
+
+    flow = summary["test_flow_median_px"]
+
+    if flow.notna().any():
+        found["flow_worst_median_px"] = float(flow.max())
+
+    if "at_limit" in summary and summary["at_limit"].notna().any():
+        try:
+            with np.load(folder / SHIFTS_SUMMARY) as data:
+                weights = data["frame_counts"][left]
+        except (OSError, KeyError, ValueError, IndexError):
+            weights = None
+
+        if weights is None or len(weights) != len(summary):
+            weights = np.ones(len(summary))
+
+        shares = summary["at_limit"].to_numpy(float)
+        known = np.isfinite(shares)
+        found["frames_at_limit"] = round(
+            float(np.average(shares[known], weights=weights[known])), 4
+        )
+
+    jitter = summary.get("test_patch_jitter_median_px")
+
+    if jitter is not None and jitter.notna().any():
+        found["patch_jitter_median_px"] = round(float(jitter.median()), 3)
+
+    return found
 
 
 def select(table: pd.DataFrame, **where: float) -> list[str]:

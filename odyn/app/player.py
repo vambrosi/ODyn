@@ -173,9 +173,8 @@ class FrameStream:
 class Video:
     """
     A video to show: its name, a line of numbers, and its file, read whole
-    into memory, or as shown (`stream`, for long ones). A streamed video
-    plays the frames `shown` of its file (their indices, in order; all by
-    default).
+    into memory, or as shown (`stream`, for long ones). It plays the frames
+    `shown` of its file (their indices, in order; all by default).
     """
 
     name: str
@@ -208,11 +207,14 @@ class FrameReader(QThread):
                 return
 
             try:
-                video.frames = (
-                    FrameStream(video.path, video.shown)
-                    if video.stream
-                    else read_frames(video.path)
-                )
+                if video.stream:
+                    video.frames = FrameStream(video.path, video.shown)
+                elif video.shown is None:
+                    video.frames = read_frames(video.path)
+                else:
+                    frames = read_frames(video.path)
+                    shown = np.asarray(video.shown, int)
+                    video.frames = frames[shown[shown < len(frames)]]
             except OSError as error:
                 self.failed.emit(index, str(error))
                 continue

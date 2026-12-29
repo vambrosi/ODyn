@@ -24,7 +24,9 @@ both go with Approve (`Group.approve_mcor_files`).
 side, playing in step (`player`), each with its numbers, and Pick
 candidate, which has every acquisition corrected with the selected run
 settings, recording the runs hidden, in order (see
-`cluster.pick_candidate`).
+`cluster.pick_candidate`). Once the raw check is recorded (or claimed), the
+acquisitions it excluded are left out of the videos, the numbers and the
+plots (`left_out`).
 
 The steps go in that order: a step opens when the job before it is done and
 the check before it is recorded, as the QC page tells the window
@@ -58,8 +60,8 @@ import math
 import numpy as np
 import pandas as pd
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
@@ -89,6 +91,8 @@ from ..groups import (
     frame_map_path,
     read_frame_map,
 )
+from ..mcor_sweep import run_numbers
+from ..qc import TEST_NUMBERS, test_numbers
 from . import style
 from .cache import DRAFT_DELAY_MS
 from .player import Video, VideoGrid
@@ -253,6 +257,49 @@ def _frames_of(
     return None if len(shown) == len(frames) else shown
 
 
+def _kept(frames: None | pd.DataFrame, left_out: Collection[int]) -> None | np.ndarray:
+    """
+    Which frames of a video (`frames`, its frame map) are not of the
+    acquisitions `left_out`, in order, or `None` for all of them (or when
+    the map is missing).
+    """
+    if frames is None or not left_out:
+        return None
+
+    kept = np.flatnonzero(~frames["acq_id"].isin(list(left_out)).to_numpy())
+
+    return None if len(kept) == len(frames) else kept
+
+
+def summary_without(
+    data: dict[str, np.ndarray], left_out: Collection[int]
+) -> dict[str, np.ndarray]:
+    """
+    `data` (a `shifts_summary.npz`) without the frames of the acquisitions
+    `left_out`.
+    """
+    if not left_out or "acq_ids" not in data:
+        return data
+
+    parts = ~np.isin(data["acq_ids"], list(left_out))
+
+    if parts.all():
+        return data
+
+    counts = data["frame_counts"]
+    frames = np.repeat(parts, counts)
+    each = ("acq_ids", "frame_counts", "first_frames")
+
+    return {
+        key: (
+            values[parts]
+            if key in each
+            else values[frames] if len(values) == len(frames) else values
+        )
+        for key, values in data.items()
+    }
+
+
 def frame_positions(
     frames: None | pd.DataFrame, data: dict[str, np.ndarray]
 ) -> None | np.ndarray:
@@ -315,6 +362,9 @@ class McorWindow(QWidget):
     step is not open (`None` for those open, see `pane_qc._progress`), `at`
     the step to open on; `closed` fires as the window closes.
 
+    `left_out` are the acquisitions the recorded raw check excluded, which
+    the tests leave out (none without one).
+
     `drafts` has, by step, what a draft of it kept: `excluded` (the raw
     check: every acquisition excluded, in order; the final check: those
     excluded there), or `hidden` (in order) and `starred` (the tests, by
@@ -340,6 +390,7 @@ class McorWindow(QWidget):
         saved_folder: None | Path = None,
         drafts: None | Mapping[int, dict] = None,
         keep: None | Callable[[int, dict], None] = None,
+        left_out: Collection[int] = (),
         parent=None,
     ):
         super().__init__(parent)
@@ -366,6 +417,8 @@ class McorWindow(QWidget):
         excluded = [*excluded, *drafts.get(FINAL_STEP, {}).get("excluded", [])]
         self.excluded = list(dict.fromkeys(int(acq_id) for acq_id in excluded))
         self.runs: dict[str, Run] = {}  # each tile's run, by the tile's name
+        self.all_runs: list[Run] = []  # as given, before `left_out`
+        self.left_out = sorted({int(acq_id) for acq_id in left_out})
         # What Cmd+Z undoes, last last: ("hide", grid, tiles), or
         # ("exclude" or "keep", acquisition id) on the raw or final check
         self.history: list[tuple] = []
@@ -916,14 +969,22 @@ class McorWindow(QWidget):
     # ----------------------------------------------------------------------- #
 
     def set_runs(self, runs: list[Run]) -> None:
-        """Show the raw video and `runs`' test videos, those downloaded."""
+        """
+        Show the raw video and `runs`' test videos, those downloaded, without
+        the acquisitions `left_out`.
+        """
         videos = []
-        self.runs = {}
+        self.all_runs, self.runs = list(runs), {}
         raw = raw_video(self.folder)
+
+        def shown(path: Path) -> None | np.ndarray:
+            return _kept(read_frame_map(frame_map_path(path)), self.left_out)
 
         if raw is not None:
             # Gray, as its correlation on the plots
-            videos.append(Video("raw", raw, candidate=False, color=RAW_COLOR))
+            videos.append(
+                Video("raw", raw, candidate=False, color=RAW_COLOR, shown=shown(raw))
+            )
 
         absent = []
 
@@ -934,8 +995,11 @@ class McorWindow(QWidget):
                 absent.append(run.name)
                 continue
 
+            run = self._without(run)
             color = run_color(len(self.runs))
-            videos.append(Video(run.name, path, numbers_line(run), color=color))
+            videos.append(
+                Video(run.name, path, numbers_line(run), color=color, shown=shown(path))
+            )
             self.runs[run.name] = run
 
         self.grid.set_videos(videos)
@@ -944,9 +1008,31 @@ class McorWindow(QWidget):
 
         if not runs:
             notes.append("No test run finished yet")
+
+        if raw is not None and self.left_out:
+            kept = shown(raw)
+
+            if kept is not None and not len(kept):
+                notes.append("The raw check excluded every test acquisition")
+
         notes += self._load_plots(videos, raw)
         self.missing.setText("\n".join(notes))
         self._enable()
+
+    def _without(self, run: Run) -> Run:
+        """
+        `run` with its numbers without the acquisitions `left_out`, from its
+        local files (none when they cannot be read).
+        """
+        if not self.left_out:
+            return run
+
+        try:
+            numbers = test_numbers(run_numbers(run.folder, self.left_out))
+        except (OSError, ValueError, KeyError):
+            numbers = dict.fromkeys(TEST_NUMBERS)
+
+        return replace(run, **numbers)
 
     def _load_plots(self, videos: list[Video], raw: None | Path) -> list[str]:
         """
@@ -965,6 +1051,7 @@ class McorWindow(QWidget):
             if data is None:
                 missing.append(video.name)
             else:
+                data = summary_without(data, self.left_out)
                 series.append(Series(video.name, video.color, data))
 
         self.plots.set_series(series)
@@ -972,6 +1059,11 @@ class McorWindow(QWidget):
 
         if series and raw is not None:
             frames = read_frame_map(frame_map_path(raw))
+            kept = _kept(frames, self.left_out)
+
+            if kept is not None:
+                frames = frames.iloc[kept].reset_index(drop=True)
+
             self.frame_x = frame_positions(frames, series[0].data)
 
         self._mark_frame(self.grid.index)
@@ -1002,14 +1094,20 @@ class McorWindow(QWidget):
         text: str,
         why_closed: None | Sequence[None | str] = None,
         at: None | int = None,
+        left_out: None | Collection[int] = None,
     ) -> None:
         """
         Show the experiment status (see `pane_qc.my_experiments`), and when
         given (both), why each step is not open (`why_closed`) and the step
         the work is at (`at`), shown when it moved on, or when the step shown
-        closed.
+        closed. Given `left_out` (other than before), the tests are shown
+        again without those acquisitions, keeping the runs starred and
+        hidden.
         """
         self.state.setText(f"Status: {text}")
+
+        if left_out is not None:
+            self.leave_out(left_out)
 
         if why_closed is None or at is None:
             return
@@ -1021,6 +1119,21 @@ class McorWindow(QWidget):
 
         if step != self.step:
             self.show_step(step)
+
+    def leave_out(self, acq_ids: Collection[int]) -> None:
+        """
+        Leave the acquisitions `acq_ids` out of the tests (see `left_out`),
+        when other than now.
+        """
+        acq_ids = sorted({int(acq_id) for acq_id in acq_ids})
+
+        if acq_ids == self.left_out:
+            return
+
+        self.left_out = acq_ids
+        marks = self._draft(TESTS_STEP)
+        self.set_runs(self.all_runs)
+        self.grid.mark(marks["starred"], marks["hidden"])
 
     def _corrected_there(self) -> bool:
         """Whether the full run has its corrected video, for the final check."""

@@ -502,6 +502,103 @@ def test_the_frames_of_a_segment_fall_on_it_in_the_plots():
     assert frame_positions(frames, data) is None
 
 
+def a_run_folder(folder, corr):
+    """
+    A finished test of acquisitions 4, 9 and 12 (100 frames each; its video
+    keeps 3 of each), with `corr` as their correlations with the reference.
+    """
+    import json
+
+    import pandas as pd
+
+    from odyn.groups import frame_map_path, write_frame_map
+    from odyn.mcor_report import write_shifts_summary
+
+    video = a_video(folder / "e1_test.avi", frames=9)
+    write_frame_map(
+        frame_map_path(video), [4] * 3 + [9] * 3 + [12] * 3, [0, 50, 99] * 3
+    )
+    shifts = np.stack([np.arange(300.0)] * 2, axis=1)
+    write_shifts_summary(
+        folder / "shifts_summary.npz", shifts, None, [], [], [4, 9, 12], [100] * 3
+    )
+    metrics = {"frames_at_limit": 0.0, "settings": {"run": folder.name}}
+    (folder / "metrics.json").write_text(json.dumps(metrics))
+    pd.DataFrame(
+        {
+            "position": [0, 1, 2],
+            "acq_id": [4, 9, 12],
+            "file": ["a.tif", "b.tif", "c.tif"],
+            "test_corr_with_ref": corr,
+            "test_flow_median_px": [0.2, 3.0, 0.4],
+            "test_flow_p90_px": [0.5, 6.0, 0.9],
+            "at_limit": [0.0, 0.0, 0.0],
+        }
+    ).to_csv(folder / "summary.csv", index=False)
+
+
+def test_the_tests_leave_out_what_the_raw_check_excluded(app, tmp_path):
+    from odyn.app.mcor_window import McorWindow, Run
+    from odyn.groups import frame_map_path, write_frame_map
+
+    raw = a_video(tmp_path / "raw" / "e1_raw.avi", frames=9)
+    write_frame_map(frame_map_path(raw), [4] * 3 + [9] * 3 + [12] * 3, [0, 50, 99] * 3)
+    a_run_folder(tmp_path / "rigid", [0.8, 0.1, 0.9])
+    a_run_folder(tmp_path / "s128", [0.7, 0.2, 0.6])
+    # The numbers of the QC view: of every acquisition
+    runs = [
+        Run("rigid", tmp_path / "rigid", corr_with_ref=0.8, flow_worst_px=6.0),
+        Run("s128", tmp_path / "s128", corr_with_ref=0.6, flow_worst_px=6.0),
+    ]
+
+    def frames(grid):
+        return [[int(round(f.mean() / 20)) for f in t.video.frames] for t in grid.tiles]
+
+    # No raw check: every frame, the numbers as given
+    window = McorWindow("e1", tmp_path, runs, print)
+    loaded(window.grid)
+    assert frames(window.grid) == [list(range(1, 10))] * 3
+    assert window.runs["rigid"] == runs[0]
+    assert window.plots.frames == 300
+    window.close()
+
+    # Acquisition 9 excluded: the videos skip its frames, the numbers and
+    # the plots are of 4 and 12 alone
+    window = McorWindow("e1", tmp_path, runs, print, left_out=[9])
+    loaded(window.grid)
+    assert frames(window.grid) == [[1, 2, 3, 7, 8, 9]] * 3
+    rigid = window.runs["rigid"]
+    assert rigid.corr_with_ref == pytest.approx(0.85) and rigid.flow_worst_px == 0.9
+    assert window.grid.tiles[1].video.numbers.startswith("corr 0.850")
+    assert window.plots.frames == 200 and window.plots.edges.tolist() == [0, 100]
+    window.grid.seek(3)  # acquisition 12, its frame 0
+    assert window.plots.marker == 100
+    window.close()
+
+    # Every test acquisition excluded: empty, with a word on why
+    window = McorWindow("e1", tmp_path, runs, print, left_out=[4, 9, 12])
+    loaded(window.grid)
+    assert window.grid.frame_count == 0
+    assert all(len(tile.video.frames) == 0 for tile in window.grid.tiles)
+    assert np.isnan(window.runs["rigid"].corr_with_ref)  # a median of none
+    assert window.grid.tiles[1].video.numbers == ""
+    assert "The raw check excluded every test acquisition" in window.missing.text()
+    window.plots.resize(400, 200)
+    window.plots.grab()  # draws with no frame
+    window.close()
+
+    # A raw check recorded while open: shown again, the marks kept
+    window = McorWindow("e1", tmp_path, runs, print)
+    loaded(window.grid)
+    window.grid.tiles[2].clicked.emit(False)
+    window.star_action.trigger()
+    window.set_status("ready to pick", left_out=[9])
+    loaded(window.grid)
+    assert frames(window.grid) == [[1, 2, 3, 7, 8, 9]] * 3
+    assert [video.name for video in window.grid.starred] == ["s128"]
+    window.close()
+
+
 def test_the_full_run_page_streams_every_acquisition(app, tmp_path):
     from odyn.app.mcor_window import FULL_PAGE, TESTS_PAGE, McorWindow
     from odyn.app.player import FrameStream

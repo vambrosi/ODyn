@@ -1225,7 +1225,7 @@ class QcPane(QWidget):
         for _, row in self.experiments.iterrows():
             if str(row["folder"]) in self.windows:
                 self.windows[str(row["folder"])].set_status(
-                    _window_status(row), row["closed"], int(row["at"])
+                    _window_status(row), row["closed"], int(row["at"]), _left_out(row)
                 )
 
         self._drop_stale_drafts(user or get_user())
@@ -1459,6 +1459,7 @@ class QcPane(QWidget):
             saved_folder=saved_folder(self.main_folder, row["path"]),
             drafts=drafts,
             keep=lambda step, draft: self._keep(group_id, user, step, draft),
+            left_out=_left_out(row),
         )
         window.set_status(_window_status(row))
         window.closed.connect(lambda: self.windows.pop(key, None))
@@ -2078,6 +2079,14 @@ class QcPane(QWidget):
         assert isinstance(model, FrameModel)
 
         return model
+
+
+def _left_out(row: pd.Series) -> list[int]:
+    """
+    The acquisitions the tests leave out: those the raw check excluded, once
+    recorded or claimed.
+    """
+    return list(row["excluded"]) if row["checked"] else []
 
 
 def _window_status(row: pd.Series) -> str:
