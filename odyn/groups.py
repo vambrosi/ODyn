@@ -4187,7 +4187,7 @@ class Group(CallRecorder):
         ranking from worst to best, kept with the pick.
 
         Only records who picked what: the cluster tick submits the final
-        correction (`cluster.submit_picks`), which overwrites the files saved.
+        correction, which overwrites the files saved.
         """
         unknown = sorted(set(settings) - set(CANDIDATE_SETTINGS))
 
@@ -4204,13 +4204,14 @@ class Group(CallRecorder):
     def run_again(self, *, runs: Sequence[str]) -> list[str]:
         """
         Ask the cluster to run this group's stopped jobs again: `runs` names
-        them, "correction" for its final correction (which goes on from where
-        it stopped), and the runs of its sweep by their names.
+        them, "prepare" for its Prepare, "final" for its final correction
+        (which goes on from where it stopped), and the runs of its sweep by
+        their names.
 
         **USAGE**
         ```python
         group = db.groups[some_index]
-        group.run_again(runs=["correction", "s64_o32_d3"])
+        group.run_again(runs=["final", "s64_o32_d3"])
         ```
 
         Only records the request: the cluster's next tick submits the jobs

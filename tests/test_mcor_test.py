@@ -727,7 +727,9 @@ def test_runs_are_named_from_their_settings():
         ([{**GRID["runs"][0], "gSig_filt": 3}], "Unknown run settings gSig_filt"),
         ([{"strides_um": [64, 64], "overlap_um": [32, 32]}], "no max_deviation_um"),
         ([GRID["runs"][0], GRID["runs"][0]], "s128_o64_d6"),
-        ([{**GRID["runs"][0], "run": "rigid"}], "not be 'rigid'"),
+        ([{**GRID["runs"][0], "run": "rigid"}], "be none of 'rigid'.*: rigid"),
+        ([{**GRID["runs"][0], "run": "final"}], "be none of .*'final': final"),
+        ([{**GRID["runs"][0], "run": "prepare"}], "'prepare', .*: prepare"),
     ],
 )
 def test_a_grid_that_cannot_run_is_refused(runs, message):
@@ -735,13 +737,27 @@ def test_a_grid_that_cannot_run_is_refused(runs, message):
         sweep_runs({"runs": runs})
 
 
+def numbered_jobs(tmp_path) -> None:
+    """Make the stand-in `sbatch` number its jobs, from 100."""
+    count = tmp_path / "job-count.txt"
+    count.write_text("100")
+    sbatch = tmp_path / "bin" / "sbatch"
+    sbatch.write_text(
+        sbatch.read_text().replace(
+            "echo 4242",
+            f'n=$(cat "{count}"); echo $((n + 1)) > "{count}"; echo "$n"',
+        )
+    )
+
+
 def test_a_sweep_is_every_run_at_once_rigid_first(tmp_path, slurm):
     db, group_id = a_loop(tmp_path, user="alice")
+    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
 
     # Refused before Prepare
     with pytest.raises(FileNotFoundError, match="not prepared"):
         submit_mcor_sweep(tmp_path, None, group_id, GRID)
-    assert not slurm.exists()
+    assert not slurm.exists() and not records.exists()
 
     prepared(db, group_id)
     assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "4242"
@@ -754,33 +770,51 @@ def test_a_sweep_is_every_run_at_once_rigid_first(tmp_path, slurm):
     assert "%" not in array.replace("%x-%A_%a", "")  # no throttle
 
     folder = cluster_folder(tmp_path)
-    script = (folder / "jobs" / f"mcor-sweep-g{group_id}.sh").read_text()
+    script = (folder / "jobs" / f"sweep-g{group_id}.sh").read_text()
     assert 'CAIMAN_TEMP="/mnt/scratch/${SLURM_JOB_ID}"' in script
-    assert '--task "${SLURM_ARRAY_TASK_ID}"' in script
+    assert (
+        f'run-mcor-sweep --group {group_id} --sweep 1 --task "${{SLURM_ARRAY_TASK_ID}}"'
+        in script
+    )
+    assert "#SBATCH --time=4:00:00" in script
 
-    sweep = json.loads((folder / "sweeps" / f"g{group_id}.json").read_text())
-    assert (sweep["user"], sweep["array_job"]) == ("alice", "4242")
-    assert [run["run"] for run in sweep["runs"]] == [
-        "rigid",
-        "s128_o64_d6",
-        "s128x96_o32_d2.5",
-        "small",
+    sweep = json.loads((records / "sweep-1.json").read_text())
+    assert (sweep["step"], sweep["user"], sweep["job_id"]) == ("sweep", "alice", "4242")
+    assert sweep["job_name"] == f"odyn-sweep-main-g{group_id}"
+    assert [(run["run"], run["job_id"], run["state"]) for run in sweep["runs"]] == [
+        ("rigid", "4242_0", "pending"),
+        ("s128_o64_d6", "4242_1", "pending"),
+        ("s128x96_o32_d2.5", "4242_2", "pending"),
+        ("small", "4242_3", "pending"),
     ]
+    assert sweep["runs"][0]["settings"] == {
+        "pw_rigid": False,
+        "max_shift_um": [20, 20],
+        "keep_patch_shifts": False,
+    }
+    assert sweep["runs"][1]["settings"]["strides_um"] == [128, 128]
 
-    # Without a grid, the rigid run alone
+    # Without a grid, the rigid run alone (the one before not finished)
     assert submit_mcor_sweep(tmp_path, None, group_id, None) == "4242"
     assert "--array=0-0 " in slurm.read_text().splitlines()[-1]
+    assert sorted(p.name for p in records.iterdir()) == ["sweep-1.json", "sweep-2.json"]
+
+    # Not submitted: not recorded
+    (tmp_path / "bin" / "sbatch").write_text("#!/bin/sh\nexit 1\n")
+    with pytest.raises(RuntimeError, match="sbatch failed"):
+        submit_mcor_sweep(tmp_path, None, group_id, None)
+    assert sorted(p.name for p in records.iterdir()) == ["sweep-1.json", "sweep-2.json"]
 
 
 def test_every_run_of_a_sweep_is_a_test_on_what_prepare_left(
     tmp_path, slurm, monkeypatch
 ):
+    from odyn.cluster import main
     from odyn.groups import Group
 
     db, group_id = a_loop(tmp_path, user="alice")
     prepared(db, group_id)
     submit_mcor_sweep(tmp_path, None, group_id, GRID)
-    sweep = cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json"
     asked = []
     monkeypatch.setattr(
         Group,
@@ -788,8 +822,10 @@ def test_every_run_of_a_sweep_is_a_test_on_what_prepare_left(
         lambda self, **kwargs: asked.append((self.db.user, kwargs)) or tmp_path,
     )
 
-    run_mcor_sweep(sweep, 0)
-    run_mcor_sweep(sweep, 2)
+    # As its job runs it
+    command = [str(tmp_path), "run-mcor-sweep", "--group", str(group_id)]
+    assert main([*command, "--sweep", "1", "--task", "0"]) == 0
+    run_mcor_sweep(tmp_path, None, group_id, 1, 2)
 
     # The rigid run as any other, its settings and nothing else
     (user, first), (_, second) = asked
@@ -810,57 +846,71 @@ def test_every_run_of_a_sweep_is_a_test_on_what_prepare_left(
         "keep_patch_shifts": False,
     }
 
-    # A sweep with its rigid run a job apart (`baseline_job`): tasks from 1
-    content = json.loads(sweep.read_text())
-    content["runs"] = content["runs"][1:]
-    sweep.write_text(json.dumps(content | {"baseline_job": "20"}))
-    run_mcor_sweep(sweep, 0)
-    run_mcor_sweep(sweep, 2)
-    assert [kwargs["run"] for _, kwargs in asked[2:]] == ["rigid", "s128x96_o32_d2.5"]
 
-
-def test_a_sweep_by_hand_leaves_out_a_rigid_run_finished(tmp_path, slurm):
-    from odyn.cluster import mcor_sweep_runs
+def test_several_sweeps_of_a_group_are_several_records(tmp_path, slurm):
+    from odyn.cluster import SWEEP_STEP, last_runs, step_jobs
 
     db, group_id = a_loop(tmp_path, user="alice")
     prepared(db, group_id)
-    submit_mcor_sweep(tmp_path, None, group_id, None)
+    numbered_jobs(tmp_path)
+    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
     logs = cluster_folder(tmp_path) / "jobs"
     name = f"odyn-sweep-main-g{group_id}"
 
-    # Not finished: run again with the grid
-    submit_mcor_sweep(tmp_path, None, group_id, GRID)
-    assert "--array=0-3 " in slurm.read_text().splitlines()[-1]
+    def runs():
+        return {
+            run["run"]: (run["job_id"], run["state"])
+            for run in last_runs(step_jobs(tmp_path, None, SWEEP_STEP)[group_id])
+        }
 
-    # Finished: only the others, and its run is still shown
-    (logs / f"{name}-4242_0.out").write_text("started\nfinished now\n")
-    slurm.write_text("")
+    # The rigid run alone, then the grid while it has not finished: its
+    # rigid run again
+    assert submit_mcor_sweep(tmp_path, None, group_id, None) == "100"
+    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "101"
+    assert "--array=0-3 " in slurm.read_text().splitlines()[-1]
+    assert runs()["rigid"] == ("101_0", "stopped")  # gone, with no log
+
+    # Finished: only the others, a record of their own, the rigid run kept
+    # where it is (not copied)
+    (logs / f"{name}-101_0.out").write_text("started\nfinished now\n")
     (tmp_path / "queue.txt").write_text("")
-    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "4242"
-    assert "--array=1-3 " in slurm.read_text().splitlines()[-1]
-    runs = {run["run"]: run for run in mcor_sweep_runs(tmp_path)}
-    assert runs["rigid"]["state"] == "finished"
-    assert runs["rigid"]["job_id"] == "4242_0"
-    assert [run["job_id"] for name, run in runs.items() if name != "rigid"] == [
-        "4242_1",
-        "4242_2",
-        "4242_3",
+    assert submit_mcor_sweep(tmp_path, None, group_id, GRID) == "102"
+    assert "--array=0-2 " in slurm.read_text().splitlines()[-1]
+    third = json.loads((records / "sweep-3.json").read_text())
+    assert [run["run"] for run in third["runs"]] == [
+        "s128_o64_d6",
+        "s128x96_o32_d2.5",
+        "small",
+    ]
+    assert runs() == {
+        "rigid": ("101_0", "finished"),
+        "s128_o64_d6": ("102_0", "stopped"),  # gone from the queue, no log
+        "s128x96_o32_d2.5": ("102_1", "stopped"),
+        "small": ("102_2", "stopped"),
+    }
+
+    # Every sweep in its record, as it was sent
+    first, second = (
+        json.loads((records / f"sweep-{n}.json").read_text()) for n in (1, 2)
+    )
+    assert [run["job_id"] for run in first["runs"]] == ["100_0"]
+    assert [run["job_id"] for run in second["runs"]] == [f"101_{n}" for n in range(4)]
+    jobs = step_jobs(tmp_path, None, SWEEP_STEP)[group_id]
+    assert [job["job_id"] for job in jobs] == [
+        "100_0",
+        *(f"101_{n}" for n in range(4)),
+        *(f"102_{n}" for n in range(3)),
     ]
 
-    # The next sweep keeps it too; nothing to run without other runs
-    submit_mcor_sweep(tmp_path, None, group_id, GRID)
-    assert {run["run"]: run["job_id"] for run in mcor_sweep_runs(tmp_path)}[
-        "rigid"
-    ] == "4242_0"
+    # Nothing to run without other runs; a dry run records nothing
     with pytest.raises(ValueError, match="has a finished rigid run"):
         submit_mcor_sweep(tmp_path, None, group_id, None)
-
-    # A dry run leaves the sweep before as it was
-    before = (cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json").read_text()
     assert submit_mcor_sweep(tmp_path, None, group_id, GRID, dry_run=True) is None
-    assert (
-        cluster_folder(tmp_path) / "sweeps" / f"g{group_id}.json"
-    ).read_text() == before
+    assert sorted(p.name for p in records.iterdir()) == [
+        "sweep-1.json",
+        "sweep-2.json",
+        "sweep-3.json",
+    ]
 
 
 def test_a_video_frame_map_says_where_each_frame_is_from(tmp_path):

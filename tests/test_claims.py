@@ -254,7 +254,7 @@ def test_rois_curated_on_what_changed_since_are_refused(tmp_path, then, why):
     elif then == "approval":  # approved again: new candidates are on their way
         group.approve_mcor_files()
     else:  # picked again: the motion correction is checked again
-        output = {"run": "rigid", "correct": True}
+        output = {"run": "rigid"}
         recorded(db, 1, "Group.pick_mcor_candidate", output, {"settings": {}})
 
     claim(tmp_path, None, 1, "rois", "alice", path="rois.h5", candidates=made_on)

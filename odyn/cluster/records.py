@@ -1,8 +1,8 @@
 """
-The records of the jobs of motion correction (`mcor/`, `sweeps/`) and of
-the QC decisions in the database: what was submitted, how each job
-stands, the latest pick, approval and rerun of each group, what an
-approved experiment keeps of its tests, and how far its segmentation is.
+The records of the jobs of motion correction (`mcor/`) and of the QC
+decisions in the database: what was submitted, how each job stands, the
+latest pick, approval and rerun of each group, what an approved experiment
+keeps of its tests, and how far its segmentation is.
 """
 
 from __future__ import annotations
@@ -27,8 +27,8 @@ from .config import (
     FINAL_STEP,
     JOBS_FOLDER,
     MCOR_FOLDER,
-    PREPARE_STEP,
-    SWEEPS_FOLDER,
+    STEPS,
+    SWEEP_STEP,
     TIME_FORMAT,
     TickReport,
     cluster_folder,
@@ -65,9 +65,7 @@ def group_objective(db: Database, group_id: int) -> None | int:
 def latest_picks(db: Database) -> dict[int, dict]:
     """
     The latest `pick_mcor_candidate` call of each group: `call_id`, `user`,
-    `run`, `settings` and `correct`: whether it needs a final correction
-    (false for a pick that kept the last whole correction, recorded as
-    `{"correct": false}`).
+    `run` and `settings`.
     """
     calls = db.calls
 
@@ -92,7 +90,6 @@ def latest_picks(db: Database) -> dict[int, dict]:
                 "user": str(call["user"]),
                 "run": str(output.get("run")),
                 "settings": dict(inputs.get("settings") or {}),
-                "correct": bool(output.get("correct", True)),
             }
 
     return picks
@@ -406,33 +403,19 @@ def pick_candidate(
     """
     Pick test `run` (report in `folder`) to correct every acquisition of
     `group_id`, recorded as the `db` user (`Group.pick_mcor_candidate`). The
-    next tick submits the final correction (`submit_picks`). Refused while
-    the last final correction of the group (or its whole correction of
-    `mcor/<group_id>.json`) is still running, since both would write the
+    next tick submits the final correction. Refused while the last final
+    correction of the group is still running, since both would write the
     same files. `set_aside` are the runs set aside before it, first to last
     (`Group.pick_mcor_candidate`).
     """
-    final = step_jobs(db.main_folder, db.project, FINAL_STEP).get(group_id)
-    sent = cluster_folder(db.main_folder, db.project) / MCOR_FOLDER / f"{group_id}.json"
-    whole = (
-        next(
-            (
-                test
-                for test in mcor_tests(db.main_folder, db.project)
-                if int(test["group_id"]) == group_id and test.get("whole")
-            ),
-            None,
-        )
-        if sent.is_file()
-        else None
-    )
+    finals = step_jobs(db.main_folder, db.project, FINAL_STEP).get(group_id)
 
-    for last in (final, whole):
-        if last is not None and last["state"] not in ENDED:
-            raise ValueError(
-                f"The last motion correction of every acquisition of group {group_id} "
-                f"(job {last['job_id']}) has not finished yet; pick again once it has."
-            )
+    if finals and finals[-1]["state"] not in ENDED:
+        raise ValueError(
+            f"The last motion correction of every acquisition of group {group_id} "
+            f"(job {finals[-1]['job_id']}) has not finished yet; pick again once it "
+            "has."
+        )
 
     metrics = Path(folder) / "metrics.json"
 
@@ -613,10 +596,17 @@ def experiment_owner(db: Database, group_id: int) -> str:
     )
 
 
-def mcor_tests(main_folder: str | Path, project: None | str = None) -> list[dict]:
+def step_jobs(
+    main_folder: str | Path, project: None | str, step: str
+) -> dict[int, list[dict]]:
     """
-    The submitted tests (`mcor/<group_id>.json`), newest first, each with its
-    `state` and `log` (the job's output file, or `None` before it starts):
+    Every job of `step` (one of `STEPS`) submitted for each group, by group,
+    in the order sent: one for each Prepare and final correction, one for
+    each run of a sweep. A job is its record
+    (`mcor/<group_id>/<step>-<n>.json`, see `odyn.cluster.mcor`), a run of a
+    sweep in the place of its list of runs (with its `run`, `settings` and
+    `job_id`, `<array>_<task>`), with its `log` (the job output file, or
+    `None` before it starts) and `state`:
 
     - "pending" or "running" (or another Slurm state) while in Slurm's queue
     - "finished" once its log ends with the `finished` line
@@ -626,141 +616,75 @@ def mcor_tests(main_folder: str | Path, project: None | str = None) -> list[dict
     (`record_job_states`), or "unknown" without one.
     """
     folder = cluster_folder(main_folder, project)
-    in_queue = _slurm_jobs()
-    logs = _job_logs(folder)
-    tests = []
-
-    for path in (folder / MCOR_FOLDER).glob("*.json"):
-        test = read_json(path)
-        recorded = test.get("state")
-        name = f"odyn-mcor-{project or 'main'}-g{test['group_id']}"
-        log = f"{name}-{test['job_id']}.out"
-        test["log"] = folder / JOBS_FOLDER / log if log in logs else None
-        test["state"] = _job_state(str(test["job_id"]), test["log"], in_queue, recorded)
-        tests.append(test)
-
-    return sorted(tests, key=lambda t: t["submitted_at"], reverse=True)
-
-
-def mcor_sweep_runs(main_folder: str | Path, project: None | str = None) -> list[dict]:
-    """
-    Every run of the submitted sweeps (`sweeps/g<group_id>.json`), newest
-    sweep first and its rigid run first, each with the sweep's `group_id`,
-    `user` and `submitted_at`, its `run`, `job_id` (`<array>_<task>`), and
-    `log` and `state` as `mcor_tests` has them.
-    """
-    folder = cluster_folder(main_folder, project)
-    in_queue = _slurm_jobs()
-    logs = _job_logs(folder)
-    sweeps = []
-
-    for path in (folder / SWEEPS_FOLDER).glob("g*.json"):
-        sweep = read_json(path)
-
-        if "array_job" in sweep:  # its jobs submitted
-            sweeps.append(sweep)
-
-    runs = []
-
-    for sweep in sorted(sweeps, key=lambda s: s["submitted_at"], reverse=True):
-        name = f"odyn-sweep-{project or 'main'}-g{sweep['group_id']}"
-        recorded = sweep.get("states") or {}
-
-        for run, job_id in sweep_jobs(sweep):
-            log = f"{name}-{job_id}.out"
-            log = folder / JOBS_FOLDER / log if log in logs else None
-            runs.append(
-                {
-                    "group_id": int(sweep["group_id"]),
-                    "user": sweep["user"],
-                    "submitted_at": sweep["submitted_at"],
-                    "run": run,
-                    "job_id": job_id,
-                    "log": log,
-                    "state": _job_state(job_id, log, in_queue, recorded.get(job_id)),
-                }
-            )
-
-    return runs
-
-
-def sweep_tasks(sweep: dict) -> list[dict]:
-    """
-    The runs of a sweep record by task, the rigid run first (task 0, its
-    name alone). A sweep with a `baseline_job` lists only its piecewise
-    runs, from task 1: its rigid run was a job apart.
-    """
-    runs = list(sweep["runs"])
-
-    return [{"run": BASELINE_RUN}, *runs] if "baseline_job" in sweep else runs
-
-
-def sweep_jobs(sweep: dict) -> list[tuple[str, str]]:
-    """
-    A submitted sweep's runs and their jobs, the rigid run first: the job
-    that ran it last (`reruns`, see `submit_reruns`), else the first.
-    """
-    reruns = sweep.get("reruns") or {}
-    jobs = [
-        (run["run"], f"{sweep['array_job']}_{task}")
-        for task, run in enumerate(sweep_tasks(sweep))
-    ]
-
-    if "baseline_job" in sweep:  # its rigid run a job apart
-        jobs[0] = (BASELINE_RUN, str(sweep["baseline_job"]))
-
-    return [(run, str(reruns.get(run, job_id))) for run, job_id in jobs]
-
-
-def step_jobs(
-    main_folder: str | Path, project: None | str, step: str
-) -> dict[int, dict]:
-    """
-    The last job of `step` (`PREPARE_STEP`, `FINAL_STEP`) submitted for each
-    group, by group: its record (see `_step_records`), with its `log` and
-    `state` as `mcor_tests` has them.
-    """
-    folder = cluster_folder(main_folder, project)
     records = _step_records(folder, step)
     in_queue = _slurm_jobs() if records else None
     logs = _job_logs(folder) if records else set()
-    jobs = {}
+    found: dict[int, list[dict]] = {}
 
-    for group_id, path in records.items():
-        job = read_json(path)
-        log = f"odyn-{step}-{project or 'main'}-g{group_id}-{job['job_id']}.out"
-        job["log"] = folder / JOBS_FOLDER / log if log in logs else None
-        job["state"] = _job_state(
-            str(job["job_id"]), job["log"], in_queue, job.get("state")
-        )
-        jobs[group_id] = job
+    for group_id, paths in records.items():
+        for path in paths:
+            record = read_json(path)
+            common = {key: value for key, value in record.items() if key != "runs"}
 
-    return jobs
+            for job in _jobs_of(record):
+                log = f"{record['job_name']}-{job['job_id']}.out"
+                log = folder / JOBS_FOLDER / log if log in logs else None
+                state = _job_state(str(job["job_id"]), log, in_queue, job.get("state"))
+                found.setdefault(group_id, []).append(
+                    {**common, **job, "log": log, "state": state}
+                )
+
+    return found
 
 
-def _step_records(folder: Path, step: str) -> dict[int, Path]:
+def last_runs(jobs: list[dict]) -> list[dict]:
     """
-    The record of the last job of `step` of each group in the cluster
-    `folder`: `mcor/<group_id>/<step>-<n>.json`, the highest `n`.
+    The last job of each run among the sweep `jobs` of a group (from
+    `step_jobs`): the rigid run first, then the others in the order sent.
+    """
+    # A later job of a run replaces it, where the first one was
+    last = {job["run"]: job for job in jobs}
+
+    return sorted(last.values(), key=lambda job: job["run"] != BASELINE_RUN)
+
+
+def _jobs_of(record: dict) -> list[dict]:
+    """
+    The parts of a job record that hold a job (its `job_id` and `state`):
+    the record, or each run of a sweep. Nothing while a sweep is being
+    submitted (its record is written first, for its jobs to read).
+    """
+    if "job_id" not in record:
+        return []
+
+    return record["runs"] if record["step"] == SWEEP_STEP else [record]
+
+
+def _step_records(folder: Path, step: str) -> dict[int, list[Path]]:
+    """
+    The records of the jobs of `step` of each group in the cluster `folder`,
+    `mcor/<group_id>/<step>-<n>.json`, in the order of `n`.
     """
     named = re.compile(rf"(\d+)/{re.escape(step)}-(\d+)\.json")
-    last: dict[int, tuple[int, Path]] = {}
+    found: dict[int, list[tuple[int, Path]]] = {}
 
     for path in (folder / MCOR_FOLDER).glob(f"*/{step}-*.json"):
-        found = named.fullmatch(f"{path.parent.name}/{path.name}")
+        match = named.fullmatch(f"{path.parent.name}/{path.name}")
 
-        if found and int(found[2]) > last.get(int(found[1]), (0, path))[0]:
-            last[int(found[1])] = (int(found[2]), path)
+        if match:
+            found.setdefault(int(match[1]), []).append((int(match[2]), path))
 
-    return {group_id: path for group_id, (_, path) in sorted(last.items())}
+    return {
+        group_id: [path for _, path in sorted(paths)]
+        for group_id, paths in sorted(found.items())
+    }
 
 
 def record_job_states(main_folder: str | Path, project: None | str) -> int:
     """
-    Write each job's state (as `mcor_tests` sees it here, with `squeue`)
-    into its record (tests, sweeps, and the last Prepare and final
-    correction of each group), so the app, which has no `squeue`, can tell
-    a job that stopped from one still running. Returns how many records
+    Write the state of every job (as `step_jobs` sees it here, with
+    `squeue`) into its record, so the app, which has no `squeue`, can tell a
+    job that stopped from one still running. Returns how many records
     changed.
     """
     in_queue = _slurm_jobs()
@@ -769,59 +693,24 @@ def record_job_states(main_folder: str | Path, project: None | str) -> int:
         return 0
 
     folder = cluster_folder(main_folder, project)
-    logs = folder / JOBS_FOLDER
+    logs = _job_logs(folder)
     changed = 0
 
-    for path in (folder / MCOR_FOLDER).glob("*.json"):
-        test = read_json(path)
-        name = f"odyn-mcor-{project or 'main'}-g{test['group_id']}"
-        log = logs / f"{name}-{test['job_id']}.out"
-        state = _job_state(
-            str(test["job_id"]), log if log.is_file() else None, in_queue
-        )
+    for step in STEPS:
+        for paths in _step_records(folder, step).values():
+            for path in paths:
+                record = read_json(path)
+                new = 0
 
-        if test.get("state") != state:
-            write_json(path, test | {"state": state})
-            changed += 1
+                for job in _jobs_of(record):
+                    log = f"{record['job_name']}-{job['job_id']}.out"
+                    log = folder / JOBS_FOLDER / log if log in logs else None
+                    state = _job_state(str(job["job_id"]), log, in_queue)
+                    new += job.get("state") != state
+                    job["state"] = state
 
-    for path in (folder / SWEEPS_FOLDER).glob("g*.json"):
-        sweep = read_json(path)
-
-        if "array_job" not in sweep:
-            continue
-
-        name = f"odyn-sweep-{project or 'main'}-g{sweep['group_id']}"
-        states = {}
-
-        for _, job_id in sweep_jobs(sweep):
-            log = logs / f"{name}-{job_id}.out"
-            states[job_id] = _job_state(
-                job_id, log if log.is_file() else None, in_queue
-            )
-
-        if sweep.get("states") != states:
-            write_json(path, sweep | {"states": states})
-            changed += 1
-
-    for step in (PREPARE_STEP, FINAL_STEP):
-        for group_id, path in _step_records(folder, step).items():
-            job = read_json(path)
-            name = f"odyn-{step}-{project or 'main'}-g{group_id}"
-            log = logs / f"{name}-{job['job_id']}.out"
-            state = _job_state(
-                str(job["job_id"]), log if log.is_file() else None, in_queue
-            )
-
-            if job.get("state") != state:
-                write_json(path, job | {"state": state})
-                changed += 1
+                if new:
+                    write_json(path, record)
+                    changed += 1
 
     return changed
-
-
-def test_name(test: dict) -> str:
-    """
-    A test's name, as the app shows it: its label (a picked correction's
-    `<run> (all)`), `rigid (all)` for a whole one, else `test`.
-    """
-    return test.get("label") or ("rigid (all)" if test.get("whole") else "test")

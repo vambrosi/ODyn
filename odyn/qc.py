@@ -27,16 +27,15 @@ from pathlib import Path
 import pandas as pd
 
 from .cluster import (
-    CORRECTION_RUN,
     FINAL_STEP,
+    SWEEP_STEP,
     ClusterConfig,
     cluster_folder,
     crashed,
     heartbeat,
+    last_runs,
     latest_approvals,
     latest_picks,
-    mcor_sweep_runs,
-    mcor_tests,
     pending_requests,
     segmentation_states,
     step_jobs,
@@ -52,7 +51,7 @@ QC_FILE = "qc.json"
 
 # Bumped when the view file changes shape: an app that finds another version
 # builds the view itself instead of misreading it
-QC_VERSION = 2
+QC_VERSION = 3
 
 # The calls that add recordings, the kind each adds, and the output key listing
 # the ids it added
@@ -89,7 +88,7 @@ TEST_HIDDEN = [
     "pick_call_id",
     "flow_worst_acq",
     "job",
-    "whole",
+    "step",
     "user",
 ]
 # The numbers shown for a test, from `mcor_sweep.run_numbers`: medians over
@@ -282,13 +281,14 @@ def my_tests(
     The test motion corrections of `user`'s experiments (`everyone`: of every
     user's), each with its `user`: who added the experiment (not who ran a job
     of it since), the newest submitted first (as in `mine`, from
-    `my_recordings`): the runs of each sweep (the rigid run first) and the
-    final corrections (their report in `full/`; or a whole correction or a
-    test alone of `mcor/<group_id>.json`), with the job's state and,
-    once a report is there, a few of its numbers. `folder` is where the report
-    is, `bytes` what downloading it copies, `experiment_folder` where the
-    experiment's tests are; `local` is left for the app (`cache.state`).
-    `listing` keeps what was seen of each folder (see `Listing`).
+    `my_recordings`): the last job of each run of its sweeps (the rigid run
+    first, see `last_runs`) and its last final correction (its report in
+    `full/`), with the job's state and, once a report is there, a few of its
+    numbers. `step` says which, `job` what `Group.run_again` calls it.
+    `folder` is where the report is, `bytes` what downloading it copies,
+    `experiment_folder` where the experiment's tests are; `local` is left
+    for the app (`cache.state`). `listing` keeps what was seen of each folder
+    (see `Listing`).
     """
     listing = listing or Listing()
     # Whose an experiment's tests are: whoever added it (`mine`), never who
@@ -299,22 +299,16 @@ def my_tests(
         for (kind, row_id), who in mine["user"].items()
         if kind == "experiment"
     }
-    finals = step_jobs(db.main_folder, db.project, FINAL_STEP).values()
-    jobs = (
-        [{**test, "run": None} for test in mcor_tests(db.main_folder, db.project)]
-        + [
-            {
-                **job,
-                "run": None,
-                "label": f"{job['run']} (all)",
-                "whole": True,
-                "folder": FULL_FOLDER,
-            }
-            for job in finals
+    sweeps = step_jobs(db.main_folder, db.project, SWEEP_STEP)
+    finals = step_jobs(db.main_folder, db.project, FINAL_STEP)
+    jobs = [
+        job
+        for group_id in sorted(set(sweeps) | set(finals))
+        for job in [
+            *last_runs(sweeps.get(group_id, [])),
+            *finals.get(group_id, [])[-1:],
         ]
-        + mcor_sweep_runs(db.main_folder, db.project)
-    )
-    jobs.sort(key=lambda job: job["submitted_at"], reverse=True)  # stable
+    ]
     submitted = {
         int(row_id): when
         for (kind, row_id), when in mine["submitted_at"].items()
@@ -343,14 +337,13 @@ def my_tests(
             tops[group_id] = mcor_test_folder(db, group_id, acquisitions)
 
         top = tops[group_id]
-        folder = top / (job["run"] or job.get("folder", ""))
+        final = job["step"] == FINAL_STEP
+        folder = top / (FULL_FOLDER if final else job["run"])
         times = [submitted[i] for i in exp_ids if i in submitted]
         row = {
             "submitted_at": max(times) if times else None,
             "path": ", ".join(str(paths.get(i, i)) for i in exp_ids),
-            "run": job["run"]
-            or job.get("label")
-            or ("rigid (all)" if job.get("whole") else "test"),
+            "run": f"{job['run']} (all)" if final else job["run"],
             "state": TEST_STATES.get(job["state"], job["state"]),
             "local": "",
             **dict.fromkeys(TEST_NUMBERS),
@@ -360,9 +353,8 @@ def my_tests(
             "group_id": group_id,
             "experiment_folder": str(top),
             "pick_call_id": job.get("pick_call_id"),
-            # What `Group.run_again` calls it
-            "job": job["run"] or CORRECTION_RUN,
-            "whole": bool(job.get("whole")),
+            "job": FINAL_STEP if final else job["run"],
+            "step": job["step"],
             "user": owner or job["user"],  # (added before calls were recorded)
         }
 

@@ -23,8 +23,8 @@ from odyn.cluster import (
     pick_candidate,
     step_jobs,
     submit_final,
-    submit_picks,
     submit_reruns,
+    tick,
 )
 from odyn.groups import frame_map_path, read_frame_map
 from test_mcor_test import a_loop, prepared
@@ -41,13 +41,7 @@ PIECEWISE = {
 
 def a_pick(group_id, call_id=7, run="s128", settings=PIECEWISE, user="bob") -> dict:
     """A pick as `latest_picks` has it."""
-    return {
-        "call_id": call_id,
-        "user": user,
-        "run": run,
-        "settings": settings,
-        "correct": True,
-    }
+    return {"call_id": call_id, "user": user, "run": run, "settings": settings}
 
 
 def test_the_final_correction_saves_what_the_raw_check_kept(tmp_path, caiman):
@@ -238,7 +232,7 @@ def test_a_picked_test_is_recorded_for_the_final_correction(tmp_path):
     group.pick_mcor_candidate(run="rigid", settings=RIGID)
     group.pick_mcor_candidate(run="rigid", settings=RIGID)
     pick = latest_picks(db)[group_id]
-    assert (pick["run"], pick["settings"], pick["correct"]) == ("rigid", RIGID, True)
+    assert (pick["run"], pick["settings"]) == ("rigid", RIGID)
     calls = db.latest_calls("pick_mcor_candidate")
     assert calls["user"].tolist() == ["alice"] * 2
     assert "output_correct" not in calls
@@ -295,7 +289,7 @@ def test_the_final_correction_is_a_job_of_its_own_for_who_picked(
     submit_final(tmp_path, None, group_id, a_pick(group_id, settings=RIGID))
     script = (cluster_folder(tmp_path) / "jobs" / f"final-g{group_id}.sh").read_text()
     assert "#SBATCH --time=6:00:00" in script
-    assert step_jobs(tmp_path, None, FINAL_STEP)[group_id]["settings"] == RIGID
+    assert step_jobs(tmp_path, None, FINAL_STEP)[group_id][-1]["settings"] == RIGID
 
 
 def test_the_final_job_runs_the_pick_of_its_record(tmp_path, slurm, monkeypatch):
@@ -323,7 +317,7 @@ def test_the_final_job_runs_the_pick_of_its_record(tmp_path, slurm, monkeypatch)
     assert seen[-1][1]["batch_acqs"] == 1
 
 
-def test_the_tick_corrects_with_each_test_picked_once(tmp_path, slurm):
+def test_the_tick_corrects_with_each_test_picked_once(tmp_path, slurm, monkeypatch):
     db, group_id = a_loop(tmp_path)
     prepared(db, group_id)
     run = db.groups[group_id].mcor_test_folder("s128_o64_d6")
@@ -333,23 +327,20 @@ def test_the_tick_corrects_with_each_test_picked_once(tmp_path, slurm):
     )
     picker = Database(tmp_path, user="bob")
     pick_candidate(picker, group_id, "s128_o64_d6", run)
-
-    def submitted(dry_run=False):
-        report = TickReport(started_at="now", dry_run=dry_run)
-        submit_picks(Database(tmp_path), None, report, dry_run=dry_run)
-        assert report.errors == []
-        return report.tests
+    what = "final correction with s128_o64_d6"
 
     # Said first, nothing sent
-    what = f"final correction of group {group_id} with s128_o64_d6"
-    assert submitted(dry_run=True) == [f"would submit {what}"]
+    assert tick(tmp_path, dry_run=True).tests == [
+        f"20260304/m1/e1: would submit {what} (group {group_id})"
+    ]
     assert not slurm.exists()
 
     # Then sent as who picked it, once
-    assert submitted() == [f"{what} submitted (job 4242)"]
-    sent = step_jobs(tmp_path, None, FINAL_STEP)[group_id]
-    assert sent["user"] == "bob" and sent["settings"] == PIECEWISE
-    assert submitted() == []
+    sent = f"20260304/m1/e1: {what} submitted (group {group_id}, job 4242)"
+    assert tick(tmp_path).tests == [sent]
+    final = step_jobs(tmp_path, None, FINAL_STEP)[group_id][-1]
+    assert final["user"] == "bob" and final["settings"] == PIECEWISE
+    assert tick(tmp_path).tests == []
     assert slurm.read_text().count("sbatch") == 1
 
     # Refused while it runs: both would write the same files
@@ -362,57 +353,29 @@ def test_the_tick_corrects_with_each_test_picked_once(tmp_path, slurm):
     log = cluster_folder(tmp_path) / "jobs" / f"odyn-final-main-g{group_id}-4242.out"
     log.write_text("started  ...\nfinished now\n")
     pick_candidate(picker, group_id, "s128_o64_d6", run)
-    assert submitted() == [f"{what} submitted (job 4242)"]
-    assert submitted() == []
+    assert tick(tmp_path).tests == [sent]
+    assert tick(tmp_path).tests == []
 
-
-def test_a_pick_of_the_old_flow_is_not_corrected_again(tmp_path, slurm):
-    db, group_id = a_loop(tmp_path)
-    prepared(db, group_id)
-    group = db.groups[group_id]
-    group.pick_mcor_candidate(run="rigid", settings=RIGID)
+    # Approved after its latest pick: nothing more; picked after the
+    # approval, it is checked again
+    pick_candidate(picker, group_id, "s128_o64_d6", run)
     pick_id = int(db.latest_calls("pick_mcor_candidate").index[0])
 
-    def submitted():
-        report = TickReport(started_at="now", dry_run=False)
-        submit_picks(Database(tmp_path), None, report, dry_run=False)
-        return report.tests
-
-    # Its whole correction ran (in `mcor/<group>.json`), still running
-    whole = cluster_folder(tmp_path) / "mcor" / f"{group_id}.json"
-    whole.parent.mkdir(parents=True)
-    whole.write_text(
-        json.dumps(
-            {
-                "group_id": group_id,
-                "job_id": "99",
-                "user": "alice",
-                "whole": True,
-                "pick_call_id": pick_id,
-                "submitted_at": "2026-12-20 10:00:00",
-            }
+    for approval, said in [(pick_id + 1, []), (pick_id - 1, [sent])]:
+        monkeypatch.setattr(
+            sys.modules["odyn.cluster.tick"],
+            "latest_approvals",
+            lambda db, approval=approval: {group_id: {"call_id": approval}},
         )
-    )
-    assert submitted() == []
-    (tmp_path / "queue.txt").write_text("99 RUNNING\n")
-    with pytest.raises(ValueError, match="job 99"):
-        pick_candidate(db, group_id, "rigid", group.mcor_test_folder())
-
-    # Or it kept the last whole correction
-    with db._locked() as con, con:
-        con.execute(
-            "UPDATE method_calls SET call_output = ? WHERE method_call_id = ?",
-            ['{"run": "rigid", "correct": false}', pick_id],
-        )
-    whole.unlink()
-    assert submitted() == []
+        assert tick(tmp_path).tests == said
 
 
 def test_the_tick_records_which_jobs_stopped_for_the_app(tmp_path, slurm, monkeypatch):
     from odyn.cluster import (
         PREPARE_STEP,
-        mcor_tests,
+        SWEEP_STEP,
         record_job_states,
+        submit_mcor_sweep,
         submit_prepare,
     )
 
@@ -420,107 +383,140 @@ def test_the_tick_records_which_jobs_stopped_for_the_app(tmp_path, slurm, monkey
     prepared(db, group_id)
     submit_final(tmp_path, None, group_id, a_pick(group_id))
     submit_prepare(tmp_path, None, group_id)
+    submit_mcor_sweep(tmp_path, None, group_id, None)
     logs = cluster_folder(tmp_path) / "jobs"
     (logs / f"odyn-final-main-g{group_id}-4242.out").write_text("started\nKilled\n")
     (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("started\n")
+    (logs / f"odyn-sweep-main-g{group_id}-4242_0.out").write_text("started\n")
 
-    # A whole correction of the old records, too
-    (cluster_folder(tmp_path) / "mcor" / f"{group_id}.json").write_text(
-        json.dumps(
-            {
-                "group_id": group_id,
-                "job_id": "4242",
-                "user": "alice",
-                "whole": True,
-                "submitted_at": "2026-12-20 10:00:00",
-            }
-        )
-    )
-    (logs / f"odyn-mcor-main-g{group_id}-4242.out").write_text("started\nKilled\n")
+    def states():
+        return [
+            step_jobs(tmp_path, None, step)[group_id][-1]["state"]
+            for step in (PREPARE_STEP, SWEEP_STEP, FINAL_STEP)
+        ]
 
     # Running, then ended without finishing, as squeue says on the cluster
-    (tmp_path / "queue.txt").write_text("4242 RUNNING\n")
+    (tmp_path / "queue.txt").write_text("4242 RUNNING\n4242_0 RUNNING\n")
     assert record_job_states(tmp_path, None) == 3
     assert record_job_states(tmp_path, None) == 0  # nothing new
     (tmp_path / "queue.txt").write_text("")
     assert record_job_states(tmp_path, None) == 3
-    assert mcor_tests(tmp_path)[0]["state"] == "stopped"
-    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "stopped"
-    assert step_jobs(tmp_path, None, FINAL_STEP)[group_id]["state"] == "stopped"
+    assert states() == ["stopped"] * 3
 
-    # Only the last Prepare of the group
+    # Every record, not only the last of a step (both Prepare jobs are 4242)
     submit_prepare(tmp_path, None, group_id)
     (logs / f"odyn-prepare-main-g{group_id}-4242.out").write_text("finished now\n")
-    assert record_job_states(tmp_path, None) == 1
+    assert record_job_states(tmp_path, None) == 2
     records = cluster_folder(tmp_path) / "mcor" / str(group_id)
     first, second = (
         json.loads((records / f"prepare-{n}.json").read_text()) for n in (1, 2)
     )
-    assert (first["state"], second["state"]) == ("stopped", "finished")
+    assert (first["state"], second["state"]) == ("finished", "finished")
+    sweep = json.loads((records / "sweep-1.json").read_text())
+    assert sweep["runs"][0]["state"] == "stopped"
 
     # Off the cluster (no squeue), the state recorded stands in
     monkeypatch.setenv("PATH", "")
-    assert mcor_tests(tmp_path)[0]["state"] == "stopped"
-    assert step_jobs(tmp_path, None, PREPARE_STEP)[group_id]["state"] == "finished"
-    assert step_jobs(tmp_path, None, FINAL_STEP)[group_id]["state"] == "stopped"
+    assert states() == ["finished", "stopped", "stopped"]
     assert record_job_states(tmp_path, None) == 0
 
 
 def test_stopped_jobs_run_again_once_with_their_settings(tmp_path, slurm):
-    from odyn.cluster import mcor_sweep_runs, submit_mcor_sweep, sweep_runs
+    from test_mcor_test import numbered_jobs
+
+    from odyn.cluster import (
+        PREPARE_STEP,
+        SWEEP_STEP,
+        last_runs,
+        submit_mcor_sweep,
+        submit_prepare,
+        sweep_runs,
+    )
 
     db, group_id = a_loop(tmp_path)
     prepared(db, group_id)
+    numbered_jobs(tmp_path)
     grid = {
         "runs": [
             {"strides_um": [128, 128], "overlap_um": [64, 64], "max_deviation_um": 6},
             {"strides_um": [64, 64], "overlap_um": [32, 32], "max_deviation_um": 3},
         ]
     }
-    submit_mcor_sweep(tmp_path, None, group_id, grid, user="alice")
+    submit_prepare(tmp_path, None, group_id, user="carol")  # job 100
+    submit_mcor_sweep(tmp_path, None, group_id, grid, user="alice", time="8:00:00")
     names = [run["run"] for run in sweep_runs(grid)]
+    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
 
-    def submit():
-        report = TickReport(started_at="now", dry_run=False)
-        submit_reruns(Database(tmp_path), None, report, dry_run=False)
+    def submit(dry_run=False):
+        report = TickReport(started_at="now", dry_run=dry_run)
+        submit_reruns(Database(tmp_path), None, report, dry_run=dry_run)
         assert report.errors == []
         return report.tests
 
-    # Nothing asked, or no final correction to run again: nothing submitted
-    before = slurm.read_text().count("sbatch")
-    assert submit() == []
-    db.groups[group_id].run_again(runs=["correction"])
-    assert submit() == []
+    def sbatched():
+        return slurm.read_text().count("sbatch")
 
-    # The final correction again, with its pick, which goes on from where it
-    # stopped; once
-    submit_final(tmp_path, None, group_id, a_pick(group_id))
-    db.groups[group_id].run_again(runs=["correction"])
+    # Nothing asked, or nothing of the names asked: nothing submitted
+    assert submit() == []
+    db.groups[group_id].run_again(runs=["final", "s1"])
+    assert submit() == [] and sbatched() == 2
+
+    # Each step by its name, said first in a dry run
+    submit_final(tmp_path, None, group_id, a_pick(group_id))  # job 102
+    db.groups[group_id].run_again(runs=["prepare", "rigid", names[1], "final"])
     call_id = int(db.latest_calls("run_again").index[0])
-    assert submit() == [
-        f"group {group_id}: final correction with s128 again submitted (job 4242)"
+    assert submit(dry_run=True) == [
+        f"would submit group {group_id}: Prepare again",
+        f"would submit group {group_id}: sweep runs rigid, {names[1]} again",
+        f"would submit group {group_id}: final correction with s128 again",
     ]
-    again = step_jobs(tmp_path, None, FINAL_STEP)[group_id]
-    assert again["settings"] == PIECEWISE and again["pick_call_id"] == 7
-    assert again["user"] == "bob" and again["rerun_call_id"] == call_id
-    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
+    assert sbatched() == 3
+    assert submit() == [
+        f"group {group_id}: Prepare again submitted (job 103)",
+        f"group {group_id}: sweep runs rigid, {names[1]} again submitted (job 104)",
+        f"group {group_id}: final correction with s128 again submitted (job 105)",
+    ]
+
+    # Prepare, as the job of whoever it was for
+    prepare = step_jobs(tmp_path, None, PREPARE_STEP)[group_id]
+    assert [job["job_id"] for job in prepare] == ["100", "103"]
+    assert (prepare[-1]["user"], prepare[-1]["rerun_call_id"]) == ("carol", call_id)
+
+    # The runs, one array of their own, with their settings and time
+    arrays = [line for line in slurm.read_text().splitlines() if "--array=" in line]
+    assert "--array=0-1 " in arrays[-1]
+    first, again = (
+        json.loads((records / f"sweep-{n}.json").read_text()) for n in (1, 2)
+    )
+    assert [run["run"] for run in again["runs"]] == ["rigid", names[1]]
+    assert again["runs"][1]["settings"] == first["runs"][2]["settings"]
+    assert (again["user"], again["time"], again["rerun_call_id"]) == (
+        "alice",
+        "8:00:00",
+        call_id,
+    )
+    runs = last_runs(step_jobs(tmp_path, None, SWEEP_STEP)[group_id])
+    assert [(run["run"], run["job_id"]) for run in runs] == [
+        ("rigid", "104_0"),
+        (names[0], "101_1"),
+        (names[1], "104_1"),
+    ]
+
+    # The final correction, with its pick, goes on from where it stopped
+    final = step_jobs(tmp_path, None, FINAL_STEP)[group_id][-1]
+    assert final["settings"] == PIECEWISE and final["pick_call_id"] == 7
+    assert (final["user"], final["rerun_call_id"]) == ("bob", call_id)
     assert sorted(p.name for p in records.glob("final-*.json")) == [
         "final-1.json",
         "final-2.json",
     ]
-    assert submit() == []
 
-    # Runs of the sweep, the rigid one among them: their tasks, at once
-    db.groups[group_id].run_again(runs=["rigid", names[1]])
-    assert submit() == [
-        f"group {group_id}: sweep runs again submitted (rigid, {names[1]})"
-    ]
-    calls = slurm.read_text()
-    assert calls.count("sbatch") == before + 3
-    assert "--array=0,2 --output=" in calls.splitlines()[-1]
-    runs = mcor_sweep_runs(tmp_path)
-    assert [run["job_id"] for run in runs] == ["4242_0", "4242_1", "4242_2"]
+    # Once; asked again, again
     assert submit() == []
+    db.groups[group_id].run_again(runs=["final"])
+    assert submit() == [
+        f"group {group_id}: final correction with s128 again submitted (job 106)"
+    ]
 
     with pytest.raises(ValueError, match="Name the runs"):
         db.groups[group_id].run_again(runs=[])

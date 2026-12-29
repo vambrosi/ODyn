@@ -32,12 +32,11 @@ as each test or sweep job ends;
 - `seen.json` is what each sync folder looked like when a tick last tried it;
 - `jobs/` holds the job scripts and their output;
 - `mcor/` has a folder per group with a record of each job of a step of its
-motion correction (`<group_id>/prepare-<n>.json` and `final-<n>.json`: the
-job, who it is for, when, its state, and for a final correction the pick it
-runs), and a file per group whose whole correction or test was submitted
-(`<group_id>.json`, read and never written);
-- `sweeps/` has a file per group whose sweep of test motion corrections was
-submitted (`g<group_id>.json`: its runs and jobs, see `submit_mcor_sweep`);
+motion correction (`<group_id>/<step>-<n>.json`, for `prepare`, `sweep` and
+`final`: the job, who it is for, when, its state, for a sweep each run with
+its settings, job and state, and for a final correction the pick it runs);
+- `migrated/` keeps the records of the earlier flow (`mcor/<group_id>.json`,
+`sweeps/g<group_id>.json`) once `migrate-mcor` turned them into these;
 - `STOP` stops the chain (the running tick does not submit the next one).
 
 The cluster's own settings (partition and account, conda environment, chain
@@ -53,6 +52,7 @@ python -m odyn.cluster <main_folder> request process_sync exp_id=12
 python -m odyn.cluster <main_folder> prepare --group 7 [--dry-run]
 python -m odyn.cluster <main_folder> mcor-sweep --group 7 --grid grid.json
 python -m odyn.cluster <main_folder> mcor-backfill --batch 4 [--objective 20]
+python -m odyn.cluster <main_folder> migrate-mcor [--dry-run]
 python -m odyn.cluster <main_folder> full-previews --group 7 --user ana
 python -m odyn.cluster <main_folder> full-report --group 7 [--group 8 ...]
 python -m odyn.cluster <main_folder> full-report --missing
@@ -68,6 +68,8 @@ python -m odyn.cluster <main_folder> traces --stale [--submit]
 which every test of a sweep (`mcor-sweep`) and the final correction need;
 `mcor-backfill` submits it for the next experiments without one, and the
 tick then sweeps them. A final correction follows a pick in the app.
+`migrate-mcor` turns the records and test folders of the earlier flow into
+those of the three steps, once (`odyn.cluster.migrate`).
 `full-previews` writes the full run's videos of a group corrected before
 they were written (`Group.save_full_previews`), and `full-report` the
 report on every acquisition (`Group.full_report`; `--missing` lists the
@@ -88,10 +90,10 @@ saved (`TRACES_VERSION`), and `--submit` sends a job for each group given or
 listed instead of running here.
 
 The code, by part: `config` (folders and settings), `slurm` (jobs and
-their states), `messages` (requests and claims), `records` (the test and
-sweep records, and the decisions in the database), `mcor` (submitting
-Prepare, sweeps and final corrections), `tick` (the tick, its
-chain and `status`) and `cli` (the command line). The names below come
+their states), `messages` (requests and claims), `records` (the job
+records, and the decisions in the database), `mcor` (submitting Prepare,
+sweeps and final corrections), `tick` (the tick, its chain and `status`),
+`migrate` (`migrate-mcor`) and `cli` (the command line). The names below come
 from here, whichever part holds them.
 
 **PYTHON**
@@ -105,12 +107,13 @@ report = tick(main_folder, project="main-sync")
 
 from .config import (
     BASELINE_RUN,
-    CORRECTION_RUN,
     ClusterConfig,
     ENDED,
     FINAL_STEP,
     PREPARE_STEP,
     SHARE_UMASK,
+    STEPS,
+    SWEEP_STEP,
     TIME_FORMAT,
     TickReport,
     cluster_folder,
@@ -123,11 +126,10 @@ from .records import (
     groups_without_cellpose_candidates,
     groups_without_full_report,
     groups_without_mean_images,
+    last_runs,
     latest_approvals,
     latest_candidates,
     latest_picks,
-    mcor_sweep_runs,
-    mcor_tests,
     pick_candidate,
     record_job_states,
     record_rois,
@@ -142,13 +144,13 @@ from .mcor import (
     submit_cellpose,
     submit_final,
     submit_mcor_sweep,
-    submit_picks,
     submit_prepare,
     submit_reruns,
     submit_traces,
     sweep_grid_for,
     sweep_runs,
 )
+from .migrate import migrate_mcor
 from .tick import (
     crashed,
     heartbeat,
@@ -163,12 +165,13 @@ from .cli import main
 
 __all__ = [
     "BASELINE_RUN",
-    "CORRECTION_RUN",
     "ClusterConfig",
     "ENDED",
     "FINAL_STEP",
     "PREPARE_STEP",
     "SHARE_UMASK",
+    "STEPS",
+    "SWEEP_STEP",
     "TIME_FORMAT",
     "TickReport",
     "apply_claims",
@@ -181,13 +184,13 @@ __all__ = [
     "groups_without_full_report",
     "groups_without_mean_images",
     "heartbeat",
+    "last_runs",
     "latest_approvals",
     "latest_candidates",
     "latest_picks",
     "main",
     "mcor_backfill",
-    "mcor_sweep_runs",
-    "mcor_tests",
+    "migrate_mcor",
     "pending_requests",
     "pick_candidate",
     "record_crash",
@@ -206,7 +209,6 @@ __all__ = [
     "submit_final",
     "submit_mcor_sweep",
     "submit_prepare",
-    "submit_picks",
     "submit_reruns",
     "submit_traces",
     "sweep_grid_for",

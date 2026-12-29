@@ -150,7 +150,7 @@ def _job_state(
     recorded: None | str = None,
 ) -> str:
     """
-    A job's state for `mcor_tests` (`<array>_<task>` for an array's task).
+    A job's state for `step_jobs` (`<array>_<task>` for an array's task).
     Off the cluster, `recorded` (by the last tick) stands in for `squeue`.
     """
     if in_queue is None and recorded in ENDED:  # over: its log says no more

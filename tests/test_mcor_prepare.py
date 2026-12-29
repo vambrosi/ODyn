@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 import tifffile
 
-from odyn.cluster import cluster_folder, main, mcor_tests, submit_prepare
+from odyn.cluster import cluster_folder, main, submit_prepare
 from odyn.groups import frame_map_path, read_frame_map
 from test_mcor_test import a_loop, two_grabs
 
@@ -308,7 +308,15 @@ def test_prepare_is_a_job_of_its_own_with_no_scratch_disk(tmp_path, slurm, capsy
         }
 
     # Not a test
-    assert mcor_tests(tmp_path) == []
+    from odyn.cluster import SWEEP_STEP, step_jobs
+
+    assert step_jobs(tmp_path, None, SWEEP_STEP) == {}
+    assert [
+        job["job_id"] for job in step_jobs(tmp_path, None, "prepare")[group_id]
+    ] == [
+        "4242",
+        "4242",
+    ]
 
 
 def test_the_prepare_job_runs_it_for_the_user_given(tmp_path, monkeypatch):

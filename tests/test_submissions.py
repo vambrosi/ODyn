@@ -264,6 +264,28 @@ def test_the_tick_prepares_each_loop_it_adds_once(tmp_path, slurm):
     ]
     assert not slurm.exists()
 
+    # Not for an experiment with a job of another step (of the earlier flow)
+    final = cluster_folder(tmp_path) / "mcor" / "1" / "final-1.json"
+    final.parent.mkdir(parents=True)
+    final.write_text(
+        json.dumps(
+            {
+                "step": "final",
+                "group_id": 1,
+                "job_name": "odyn-mcor-main-g1",
+                "job_id": "7",
+                "user": "alice",
+                "submitted_at": "2026-01-01 09:00:00",
+                "state": "finished",
+                "run": "rigid",
+                "settings": {},
+                "pick_call_id": None,
+            }
+        )
+    )
+    assert tick(tmp_path, dry_run=True).tests == []
+    final.unlink()
+
     report = tick(tmp_path)
 
     assert report.tests == ["20260101/m1/e1: prepare submitted (group 1, job 4242)"]
@@ -333,9 +355,10 @@ def test_the_tick_sweeps_each_loop_once_prepared(tmp_path, slurm, objective, run
     assert tick(tmp_path).tests == [
         "20260101/m1/e1: sweep submitted (group 1, job 4242)"
     ]
-    sweep = json.loads((cluster_folder(tmp_path) / "sweeps" / "g1.json").read_text())
+    records = cluster_folder(tmp_path) / "mcor" / "1"
+    sweep = json.loads((records / "sweep-1.json").read_text())
     assert [run["run"] for run in sweep["runs"]] == runs
-    script = (cluster_folder(tmp_path) / "jobs" / "mcor-sweep-g1.sh").read_text()
+    script = (cluster_folder(tmp_path) / "jobs" / "sweep-g1.sh").read_text()
     assert "#SBATCH --time=8:00:00" in script
 
     # Never twice: one Prepare and one array

@@ -518,8 +518,9 @@ if __name__ == "__main__":
 
 def a_tested_experiment(main, user="tester") -> tuple:
     """
-    An experiment of `user`'s with the cluster's test finished, and a sweep
-    whose baseline finished and whose one piecewise run did not.
+    An experiment of `user`'s with two sweeps: the first of its rigid run and
+    a piecewise run, both finished, the second of a piecewise run not
+    finished.
     """
     import json
     from datetime import datetime
@@ -567,39 +568,39 @@ def a_tested_experiment(main, user="tester") -> tuple:
         (folder / "shifts.png").write_bytes(b"png")
         (folder / "Group_1_e1_raw_test.avi").write_bytes(b"avi")
 
-    # The cluster's test, and someone else's (not listed)
-    (cluster / "mcor").mkdir()
-    for group, job_id, who in [(group_id, "11", user), (999, "12", "someone")]:
-        (cluster / "mcor" / f"{group}.json").write_text(
+    def sweep(group, n, job_id, who, submitted_at, runs):
+        record = cluster / "mcor" / str(group) / f"sweep-{n}.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(
             json.dumps(
                 {
+                    "step": "sweep",
                     "group_id": group,
+                    "job_name": f"odyn-sweep-main-g{group}",
                     "job_id": job_id,
                     "user": who,
-                    "submitted_at": "2026-10-13 09:00:00",
+                    "submitted_at": submitted_at,
+                    "runs": [
+                        {
+                            "run": run,
+                            "settings": {"pw_rigid": run != "rigid"},
+                            "job_id": f"{job_id}_{task}",
+                        }
+                        for task, run in enumerate(runs)
+                    ],
                 }
             )
         )
-    (jobs / f"odyn-mcor-main-g{group_id}-11.out").write_text("...\nfinished now\n")
-    report(db.groups[group_id].mcor_test_folder(), 0.9)
 
-    # A sweep, submitted later
-    (cluster / "sweeps").mkdir()
-    (cluster / "sweeps" / f"g{group_id}.json").write_text(
-        json.dumps(
-            {
-                "group_id": group_id,
-                "user": user,
-                "baseline_job": "20",
-                "array_job": "21",
-                "submitted_at": "2026-10-13 10:00:00",
-                "runs": [{"run": "s128_o64_d6"}],
-            }
-        )
-    )
+    # Two sweeps, and someone else's (not listed)
+    sweep(group_id, 1, "20", user, "2026-10-13 09:00:00", ["rigid", "s96_o48_d6"])
+    sweep(group_id, 2, "21", user, "2026-10-13 10:00:00", ["s128_o64_d6"])
+    sweep(999, 1, "12", "someone", "2026-10-13 09:00:00", ["rigid"])
     name = f"odyn-sweep-main-g{group_id}"
-    (jobs / f"{name}-20.out").write_text("finished now\n")
-    (jobs / f"{name}-21_1.out").write_text("started  ...\n")
-    report(db.groups[group_id].mcor_test_folder("rigid"), 0.8)
+    (jobs / f"{name}-20_0.out").write_text("...\nfinished now\n")
+    (jobs / f"{name}-20_1.out").write_text("...\nfinished now\n")
+    (jobs / f"{name}-21_0.out").write_text("started  ...\n")
+    report(group.mcor_test_folder("rigid"), 0.9)
+    report(group.mcor_test_folder("s96_o48_d6"), 0.8)
 
     return db, group_id

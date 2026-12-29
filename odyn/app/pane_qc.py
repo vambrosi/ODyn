@@ -56,7 +56,7 @@ from PySide6.QtCore import QElapsedTimer, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
 from ..claims import STEPS, ClaimTaken, claim, pending_claims
-from ..cluster import ENDED, send_request
+from ..cluster import ENDED, FINAL_STEP, send_request
 from ..groups import FULL_FOLDER
 from ..utils import get_user
 from ..qc import (
@@ -221,13 +221,14 @@ def my_experiments(
     `folder`, where its tests are; `folders`, those with files to download
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
     `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the cluster test first; not the final corrections.
+    share), the rigid run first; not the final corrections.
     """
     listing = listing or Listing()
     rows = []
 
     for group_id, runs in tests.groupby("group_id", sort=False):
         top = Path(runs["experiment_folder"].iloc[0])
+        finals = runs[runs["step"] == FINAL_STEP]
         done = runs[runs["state"] == "finished"]
         stopped = runs[runs["state"].isin(STOPPED_STATES)]
         states = set(runs["state"])
@@ -242,7 +243,7 @@ def my_experiments(
         pick = (picks or {}).get(int(group_id))
 
         if pick is not None:
-            status = _picked_status(pick, runs[runs["whole"].astype(bool)])
+            status = _picked_status(pick, finals)
 
         approved = (approvals or {}).get(int(group_id), {}).get("call_id")
 
@@ -258,11 +259,10 @@ def my_experiments(
             for _, run in done.iterrows()
             # A final correction repeats a test (rigid (all) is rigid): the
             # final check shows it
-            if not run["whole"]
+            if run["step"] != FINAL_STEP
         ]
-        finished.sort(key=lambda run: run.folder != top)  # stable
         candidates = [top, *(top / name for name in EXPERIMENT_FOLDERS)]
-        candidates += [run.folder for run in finished if run.folder != top]
+        candidates += [run.folder for run in finished]
         folders = [folder for folder in candidates if listing.files(folder)]
         size = sum(remote_size(folder, listing) for folder in folders)
         here = {cache.state(main_folder, folder, base, listing) for folder in folders}
@@ -298,9 +298,7 @@ def my_experiments(
                     (str(run["job"]), str(run["run"])) for _, run in stopped.iterrows()
                 ],
                 # A final correction not over: picking again waits for it
-                "correcting": bool(
-                    (runs["whole"].astype(bool) & ~runs["state"].isin(ENDED)).any()
-                ),
+                "correcting": bool((~finals["state"].isin(ENDED)).any()),
             }
         )
 
@@ -342,16 +340,13 @@ def _value(value):
     return None if value is None or pd.isna(value) else value
 
 
-def _picked_status(pick: dict, whole: pd.DataFrame) -> str:
+def _picked_status(pick: dict, finals: pd.DataFrame) -> str:
     """
-    The experiment status once a test was picked: correcting with it (the
-    final correction job in `whole`, or not submitted yet), stopped, or
+    The experiment status once a test was picked: correcting with it (its
+    final correction job in `finals`, or not submitted yet), stopped, or
     ready for the final check.
     """
-    if not pick["correct"]:
-        return FINAL_CHECK  # a pick that kept the last whole correction
-
-    ran = whole[whole["pick_call_id"] == pick["call_id"]]
+    ran = finals[finals["pick_call_id"] == pick["call_id"]]
 
     if ran.empty:
         return CORRECTING.format(run=pick["run"])  # at the next cluster run

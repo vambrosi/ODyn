@@ -1454,79 +1454,66 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
 
     tests = my_tests(db, "tester", my_recordings(db, "tester"))
 
-    # Newest first, the sweep's baseline before its runs
+    # The last job of each run of its sweeps, the rigid run first, then in
+    # the order sent
     assert tests[["path", "run", "state"]].values.tolist() == [
         ["20260304/m1/e1", "rigid", "finished"],
+        ["20260304/m1/e1", "s96_o48_d6", "finished"],
         ["20260304/m1/e1", "s128_o64_d6", "not finished"],
-        ["20260304/m1/e1", "test", "finished"],
     ]
-    assert tests["corr_with_ref"].tolist()[0] == 0.8
-    assert tests["flow_px"].tolist()[2] == 0.6
-    assert pd_isna(tests["corr_with_ref"].tolist()[1])
-    assert tests["finished_at"].tolist()[1] == ""
+    assert tests["corr_with_ref"].tolist()[:2] == [0.9, 0.8]
+    assert tests["flow_px"].tolist()[0] == 0.6
+    assert pd_isna(tests["corr_with_ref"].tolist()[2])
+    assert tests["finished_at"].tolist()[2] == ""
+    assert tests["job"].tolist() == ["rigid", "s96_o48_d6", "s128_o64_d6"]
     assert my_tests(db, "someone else", my_recordings(db, "someone else")).empty
 
     # Each test shows when its experiment was submitted, as the list above it
     submitted = my_recordings(db, "tester")["submitted_at"].iloc[0]
     assert (tests["submitted_at"] == submitted).all()
 
-    # The cluster's whole correction (every acquisition saved) says so
-    import json
-
-    from odyn.cluster import cluster_folder
-
-    sent = cluster_folder(tmp_path) / "mcor" / f"{group_id}.json"
-    sent.write_text(json.dumps({**json.loads(sent.read_text()), "whole": True}))
-    runs = my_tests(db, "tester", my_recordings(db, "tester"))["run"].tolist()
-    assert runs == ["rigid", "s128_o64_d6", "rigid (all)"]
-
-    # One row per experiment, its files counted once, the cluster's test
-    # first among the runs to compare
+    # One row per experiment, its files counted once, the rigid run first
+    # among the runs to compare
     from odyn.app.pane_qc import my_experiments
 
     experiments = my_experiments(tests, db.main_folder, tmp_path / "base")
     assert len(experiments) == 1
 
     # Approved after the latest pick: approved; a pick after it: not
-    pick = {"call_id": 5, "run": "s128", "correct": False}
+    pick = {"call_id": 5, "run": "s128"}
     status = [
         my_experiments(
             tests, db.main_folder, tmp_path / "base", {group_id: pick}, None, approved
         )["status"].iloc[0]
         for approved in ({group_id: {"call_id": 7}}, {group_id: {"call_id": 3}}, None)
     ]
-    assert status == ["approved", "ready for final check", "ready for final check"]
+    assert status == ["approved", "correcting with s128", "correcting with s128"]
     row = experiments.iloc[0]
     top = db.groups[group_id].mcor_test_folder()
+    runs = [top / "rigid", top / "s96_o48_d6"]
     assert row["folder"] == str(top)
-    assert row["folders"] == [str(top), str(top / "rigid")]
-    assert [run.name for run in row["finished"]] == ["test", "rigid"]
+    assert row["folders"] == [str(run) for run in runs]
+    assert [run.name for run in row["finished"]] == ["rigid", "s96_o48_d6"]
     assert row["finished"][0].corr_with_ref == 0.9
     assert row["finished"][0].flow_worst_px == 2.5
     assert row["finished"][0].flow_worst_acq == 2
     assert row["bytes"] == sum(
-        path.stat().st_size
-        for f in (top, top / "rigid")
-        for path in f.iterdir()
-        if path.is_file()
+        path.stat().st_size for f in runs for path in f.iterdir() if path.is_file()
     )
-
-    # A whole correction is no run to compare: rigid (all) is rigid
-    whole = my_tests(db, "tester", my_recordings(db, "tester"))
-    row = my_experiments(whole, db.main_folder, tmp_path / "base").iloc[0]
-    assert whole["whole"].tolist() == [False, False, True]
-    assert "rigid (all)" not in [run.name for run in row["finished"]]
-    assert str(top) in row["folders"]  # its files: the full run's
 
     # The final correction of a pick: its report in full/, the status from
     # its job, and picking again waits for it
+    import json
+
+    from odyn.cluster import cluster_folder
+
     final = cluster_folder(tmp_path) / "mcor" / str(group_id) / "final-1.json"
-    final.parent.mkdir()
     final.write_text(
         json.dumps(
             {
                 "step": "final",
                 "group_id": group_id,
+                "job_name": f"odyn-final-main-g{group_id}",
                 "job_id": "30",
                 "user": "bob",
                 "submitted_at": "2026-10-14 09:00:00",
@@ -1538,10 +1525,10 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
         )
     )
     tests = my_tests(db, "tester", my_recordings(db, "tester"))
+    assert tests["step"].tolist() == ["sweep", "sweep", "sweep", "final"]
     row = tests[tests["run"] == "s128 (all)"].iloc[0]
-    assert row["folder"] == str(top / "full") and row["whole"]
-    assert (row["user"], row["job"], row["pick_call_id"]) == ("tester", "correction", 5)
-    pick = {"call_id": 5, "run": "s128", "correct": True}
+    assert row["folder"] == str(top / "full")
+    assert (row["user"], row["job"], row["pick_call_id"]) == ("tester", "final", 5)
     row = my_experiments(
         tests, db.main_folder, tmp_path / "base", {group_id: pick}
     ).iloc[0]
@@ -1553,6 +1540,10 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
         tests, db.main_folder, tmp_path / "base", {group_id: pick}
     ).iloc[0]
     assert row["status"] == "ready for final check" and not row["correcting"]
+
+    # A final correction is no run to compare: the final check shows it
+    assert "s128 (all)" not in [run.name for run in row["finished"]]
+    assert row["runs"] == "3 of 4 finished"
 
 
 def pd_isna(value) -> bool:
@@ -1588,7 +1579,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     gc.collect()  # its database (a cycle with its groups) closes in this thread
 
     # Real videos: the raw one apart, and each finished run's test alone
-    for folder in (top, top / "rigid"):
+    for folder in (top / "rigid", top / "s96_o48_d6"):
         (folder / "Group_1_e1_raw_test.avi").unlink()
         a_video(folder / "Group_1_e1_test.avi")
 
@@ -1626,25 +1617,25 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     qc.show_folder.click()
     assert Path(opened[-1].toLocalFile()).name == top.name
 
-    # The window: raw first, then the cluster's test, then the sweep's runs
+    # The window: raw first, then the rigid run, then the other runs
     qc.compare.click()
     assert len(qc.windows) == 1
     mcor = next(iter(qc.windows.values()))
     grid = mcor.grid
-    assert [tile.video.name for tile in grid.tiles] == ["raw", "test", "rigid"]
+    assert [tile.video.name for tile in grid.tiles] == ["raw", "rigid", "s96_o48_d6"]
     assert grid.tiles[1].video.numbers.startswith("corr 0.900  flow 0.60 / 2.50 px")
 
     # A focused run's numbers in words, under the grid
     grid.tiles[1].clicked.emit(False)
     assert mcor.details.text() == (
-        "test: correlation with the reference 0.900, residual flow 0.60 px "
+        "rigid: correlation with the reference 0.900, residual flow 0.60 px "
         "typical, 2.50 px worst (acquisition 2)"
     )
     grid.clear_focus()
     assert all(tile.video.path.is_relative_to(local) for tile in grid.tiles)
     wait_until(lambda: grid.frame_count == 4)
     assert mcor.missing.text() == (  # these reports are from before
-        "No per-frame numbers to plot (older tests): test, rigid"
+        "No per-frame numbers to plot (older tests): rigid, s96_o48_d6"
     )
 
     # A run's plot, from its tile
@@ -1653,7 +1644,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert mcor.report_action.isEnabled()
     mcor.report_action.trigger()
     report = Path(opened[-1].toLocalFile())
-    assert report.name == "shifts.png" and report.parent.name == "rigid"
+    assert report.name == "shifts.png" and report.parent.name == "s96_o48_d6"
     assert report.is_relative_to(local)
     grid.tiles[0].clicked.emit(False)  # the raw video has no plot
     assert not mcor.report_action.isEnabled()
@@ -1668,63 +1659,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert qc.windows == {}
     assert qc.experiments["local copy"].tolist() == ["no"]
     assert window.cache_label.text() == "Local cache: 0 B"
-    assert (top / "metrics.json").is_file()
-
-
-def test_qc_opens_an_experiment_tested_by_its_sweep_alone(window, tmp_path):
-    import gc
-    import json
-
-    from odyn.cluster import cluster_folder
-
-    db, group_id = a_tested_experiment(tmp_path / "data")
-    top = db.groups[group_id].mcor_test_folder()
-    del db
-    gc.collect()  # its database (a cycle with its groups) closes in this thread
-
-    # Nothing at the top of the test folder: the rigid run is task 0 of the
-    # sweep, as any other run
-    folder = cluster_folder(tmp_path / "data")
-    (folder / "mcor" / f"{group_id}.json").unlink()
-
-    for path in top.iterdir():
-        if path.is_file():
-            path.unlink()
-
-    sweep = folder / "sweeps" / f"g{group_id}.json"
-    content = json.loads(sweep.read_text())
-    del content["baseline_job"]
-    sweep.write_text(
-        json.dumps(content | {"runs": [{"run": "rigid"}, *content["runs"]]})
-    )
-    jobs = folder / "jobs"
-    (jobs / f"odyn-sweep-main-g{group_id}-20.out").rename(
-        jobs / f"odyn-sweep-main-g{group_id}-21_0.out"
-    )
-    (top / "rigid" / "Group_1_e1_raw_test.avi").unlink()
-    a_video(top / "rigid" / "Group_1_e1_test.avi")
-    a_video(top / "raw" / "Group_1_e1_raw.avi")
-
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-
-    rows = qc.experiments[["path", "status", "runs", "local copy"]].values.tolist()
-    assert rows == [["20260304/m1/e1", "ready to compare", "1 of 2 finished", "no"]]
-
-    qc.tests_view.selectRow(0)
-    qc.download.click()
-    wait_until(lambda: qc.downloads is None)
-    settle(window.context)
-    assert qc.experiments["local copy"].tolist() == ["yes"]
-
-    # The window: raw, then the rigid run
-    qc.tests_view.selectRow(0)
-    qc.compare.click()
-    mcor = next(iter(qc.windows.values()))
-    assert [tile.video.name for tile in mcor.grid.tiles] == ["raw", "rigid"]
-    assert mcor.grid.tiles[1].video.numbers.startswith("corr 0.800")
+    assert (top / "rigid" / "metrics.json").is_file()
 
 
 def test_an_approved_experiment_opens_the_curation_of_its_rois(
@@ -1974,10 +1909,10 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     mcor = next(iter(qc.windows.values()))
     assert mcor.state.text() == "Status: ready to compare; raw check: not yet"
 
-    # One run picked, never raw; the cluster test set aside first
+    # One run picked, never raw; another set aside first
     assert not mcor.pick_action.isEnabled()
     names = [tile.video.name for tile in mcor.grid.tiles]
-    mcor.grid.tiles[names.index("test")].clicked.emit(False)
+    mcor.grid.tiles[names.index("s96_o48_d6")].clicked.emit(False)
     mcor.aside_action.trigger()
     mcor.grid.tiles[names.index("rigid")].clicked.emit(False)
     assert mcor.pick_action.isEnabled()
@@ -1997,7 +1932,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
         "rigid picked by tester, waiting for the cluster"
     ]
     claimed = cluster_folder(tmp_path / "data") / "claims" / f"g{group_id}-pick.json"
-    assert json.loads(claimed.read_text())["set_aside"] == ["test"]
+    assert json.loads(claimed.read_text())["set_aside"] == ["s96_o48_d6"]
 
     # Sent to the cluster: said over the window
     boxes = [box for box in mcor.findChildren(QMessageBox) if box.isVisible()]
@@ -2011,18 +1946,31 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     apply_claims(tmp_path / "data", None, TickReport())
     assert not claimed.exists()
     calls = Database(tmp_path / "data").latest_calls("pick_mcor_candidate")
-    assert calls["input_set_aside"].iloc[0] == ["test"]
+    assert calls["input_set_aside"].iloc[0] == ["s96_o48_d6"]
     assert calls["user"].iloc[0] == "tester"
     qc.reload()
     settle(window.context)
     assert qc.experiments["status"].tolist() == ["correcting with rigid"]
     assert mcor.state.text().startswith("Status: correcting with rigid;")
 
-    # Refused while a whole correction has not ended
-    sent = cluster_folder(tmp_path / "data") / "mcor" / f"{group_id}.json"
-    sent.write_text(json.dumps({**json.loads(sent.read_text()), "whole": True}))
-    log = sent.parent.parent / "jobs" / f"odyn-mcor-main-g{group_id}-11.out"
-    log.write_text("started  ...\n")
+    # Refused while a final correction has not ended
+    final = cluster_folder(tmp_path / "data") / "mcor" / str(group_id) / "final-1.json"
+    final.write_text(
+        json.dumps(
+            {
+                "step": "final",
+                "group_id": group_id,
+                "job_name": f"odyn-final-main-g{group_id}",
+                "job_id": "30",
+                "user": "tester",
+                "submitted_at": "2026-10-14 09:00:00",
+                "state": "running",
+                "run": "s128",
+                "settings": {"pw_rigid": False},
+                "pick_call_id": None,
+            }
+        )
+    )
     qc.reload()
     settle(window.context)
     mcor.pick_action.trigger()
@@ -2041,14 +1989,16 @@ def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
     del db
     gc.collect()
 
-    # Only the sweep's run left, unfinished, and nothing to download
+    # No run finished, and nothing to download
     import shutil
 
     from odyn.cluster import cluster_folder
 
-    cluster = cluster_folder(tmp_path / "data")
-    (cluster / "mcor" / f"{group_id}.json").unlink()
-    (cluster / "jobs" / f"odyn-sweep-main-g{group_id}-20.out").unlink()
+    jobs = cluster_folder(tmp_path / "data") / "jobs"
+
+    for task in (0, 1):
+        (jobs / f"odyn-sweep-main-g{group_id}-20_{task}.out").unlink()
+
     shutil.rmtree(top)
 
     window.context.set_user("tester")
@@ -2058,7 +2008,7 @@ def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
     row = qc.experiments.iloc[0]
     assert [row["status"], row["runs"], row["local copy"]] == [
         "waiting for the cluster",
-        "0 of 2 finished",
+        "0 of 3 finished",
         "",
     ]
     qc.tests_view.selectRow(0)
@@ -2143,12 +2093,12 @@ def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch)
     settle(window.context)
     assert qc.experiments.empty
 
-    # A job run for the owner (a pick's whole correction) leaves it theirs
+    # A job run for the owner (a sweep sent by someone else) leaves it theirs
     import json
 
     from odyn.cluster import cluster_folder
 
-    sent = cluster_folder(tmp_path / "data") / "mcor" / f"{group_id}.json"
+    sent = cluster_folder(tmp_path / "data") / "mcor" / str(group_id) / "sweep-1.json"
     sent.write_text(json.dumps({**json.loads(sent.read_text()), "user": "carol"}))
     qc.reload()
     settle(window.context)
@@ -2157,12 +2107,11 @@ def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch)
     window.context.set_user("tester")
     settle(window.context)
     assert qc.experiments["user"].tolist() == ["tester"]
-    assert "test" in [run.name for run in qc.experiments.iloc[0]["finished"]]
+    assert "rigid" in [run.name for run in qc.experiments.iloc[0]["finished"]]
 
 
 def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monkeypatch):
     import gc
-    import json
 
     from odyn.cluster import cluster_folder
 
@@ -2172,13 +2121,13 @@ def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monke
     del db
     gc.collect()
 
-    # The whole rigid correction finished, with its full run; no sweep yet
-    cluster = cluster_folder(tmp_path / "data")
-    sent = cluster / "mcor" / f"{group_id}.json"
-    sent.write_text(json.dumps({**json.loads(sent.read_text()), "whole": True}))
-    (cluster / "jobs" / f"odyn-sweep-main-g{group_id}-20.out").unlink()
+    # The raw video of full/ (from Prepare), no run of the sweeps finished
+    jobs = cluster_folder(tmp_path / "data") / "jobs"
+
+    for task in (0, 1):
+        (jobs / f"odyn-sweep-main-g{group_id}-20_{task}.out").unlink()
+
     a_video(top / "full" / "G_e1_raw.avi")
-    a_video(top / "full" / "G_e1_mcor.avi")
 
     window.context.set_user("tester")
     qc = window.qc
@@ -3320,24 +3269,18 @@ def test_an_experiments_status_follows_its_pick():
 
     from odyn.app.pane_qc import _picked_status
 
-    pick = {"call_id": 5, "run": "s128", "correct": True}
+    pick = {"call_id": 5, "run": "s128"}
 
-    def whole(state, call_id=5):
+    def final(state, call_id=5):
         return pd.DataFrame({"pick_call_id": [call_id], "state": [state]})
 
     assert (
-        _picked_status(pick, whole("finished", call_id=None)) == "correcting with s128"
+        _picked_status(pick, final("finished", call_id=None)) == "correcting with s128"
     )
-    assert _picked_status(pick, whole("waiting")) == "correcting with s128"
-    assert _picked_status(pick, whole("not finished")) == "correcting with s128"
-    assert _picked_status(pick, whole("stopped")) == "correction with s128 stopped"
-    assert _picked_status(pick, whole("finished")) == "ready for final check"
-
-    # The last whole correction had its settings already
-    same = {**pick, "correct": False}
-    assert (
-        _picked_status(same, whole("finished", call_id=None)) == "ready for final check"
-    )
+    assert _picked_status(pick, final("waiting")) == "correcting with s128"
+    assert _picked_status(pick, final("not finished")) == "correcting with s128"
+    assert _picked_status(pick, final("stopped")) == "correction with s128 stopped"
+    assert _picked_status(pick, final("finished")) == "ready for final check"
 
 
 def test_a_download_says_how_far_it_is():
@@ -3411,14 +3354,34 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
     gc.collect()
     folder = cluster_folder(tmp_path / "data")
 
-    # The tick recorded the cluster test and the sweep's piecewise run stopped
-    sent = folder / "mcor" / f"{group_id}.json"
-    sent.write_text(json.dumps(json.loads(sent.read_text()) | {"state": "stopped"}))
-    log = folder / "jobs" / f"odyn-mcor-main-g{group_id}-11.out"
+    # The tick recorded the rigid run, a piecewise run and the final
+    # correction stopped
+    records = folder / "mcor" / str(group_id)
+
+    for n in (1, 2):
+        sweep = records / f"sweep-{n}.json"
+        content = json.loads(sweep.read_text())
+        content["runs"][0]["state"] = "stopped"
+        sweep.write_text(json.dumps(content))
+
+    log = folder / "jobs" / f"odyn-sweep-main-g{group_id}-20_0.out"
     log.write_text("started\nKilled\n")  # it did not finish after all
-    sweep = folder / "sweeps" / f"g{group_id}.json"
-    content = json.loads(sweep.read_text())
-    sweep.write_text(json.dumps(content | {"states": {"21_1": "stopped"}}))
+    (records / "final-1.json").write_text(
+        json.dumps(
+            {
+                "step": "final",
+                "group_id": group_id,
+                "job_name": f"odyn-final-main-g{group_id}",
+                "job_id": "30",
+                "user": "tester",
+                "submitted_at": "2026-10-14 09:00:00",
+                "state": "stopped",
+                "run": "s128",
+                "settings": {"pw_rigid": False},
+                "pick_call_id": None,
+            }
+        )
+    )
     asked = []
     monkeypatch.setattr(
         window.context,
@@ -3432,13 +3395,15 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
     qc.reload()
     settle(window.context)
     row = qc.experiments.iloc[0]
-    assert row["runs"] == "1 of 3 finished, 2 stopped"
+    assert row["runs"] == "1 of 4 finished, 3 stopped"
     qc.tests_view.selectRow(0)
     assert qc.run_again.isEnabled()
 
     qc.run_again.click()
     settle(window.context)
-    assert asked == ["Run again the stopped jobs of 20260304/m1/e1: s128_o64_d6, test?"]
+    assert asked == [
+        "Run again the stopped jobs of 20260304/m1/e1: rigid, s128_o64_d6, s128 (all)?"
+    ]
     assert qc.experiments["status"].iloc[0] == (
         "run again by tester, waiting for the cluster"
     )
@@ -3449,4 +3414,4 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
     apply_claims(tmp_path / "data", None, TickReport())
     calls = Database(tmp_path / "data").latest_calls("run_again")
     assert calls["user"].iloc[0] == "tester"
-    assert calls["output_runs"].iloc[0] == ["correction", "s128_o64_d6"]
+    assert calls["output_runs"].iloc[0] == ["final", "rigid", "s128_o64_d6"]

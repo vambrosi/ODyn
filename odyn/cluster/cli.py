@@ -25,6 +25,7 @@ from .mcor import (
     submit_traces,
 )
 from .messages import REQUESTABLE, send_request
+from .migrate import migrate_mcor
 from .records import (
     experiment_owner,
     groups_with_stale_traces,
@@ -105,7 +106,10 @@ def main(argv: None | list[str] = None) -> int:
     sweep.add_argument("--dry-run", action="store_true", help="only show the jobs")
 
     one = commands.add_parser("run-mcor-sweep", help="what a sweep's jobs run")
-    one.add_argument("--sweep", type=Path, required=True)
+    one.add_argument("--group", type=int, required=True)
+    one.add_argument(
+        "--sweep", type=int, required=True, help="the number of its record"
+    )
     one.add_argument("--task", type=int, required=True)
 
     backfill = commands.add_parser(
@@ -115,6 +119,12 @@ def main(argv: None | list[str] = None) -> int:
     backfill.add_argument("--batch", type=int, required=True, help="how many")
     backfill.add_argument("--objective", type=int, help="only those through it")
     backfill.add_argument("--dry-run", action="store_true", help="only say which")
+
+    migrate = commands.add_parser(
+        "migrate-mcor",
+        help="turn the records and test folders of the earlier flow into the steps",
+    )
+    migrate.add_argument("--dry-run", action="store_true", help="only say what")
 
     previews = commands.add_parser(
         "full-previews", help="write the full run's videos of a corrected group"
@@ -259,6 +269,10 @@ def main(argv: None | list[str] = None) -> int:
         ):
             print(f"  {line}")
 
+    elif args.command == "migrate-mcor":
+        for line in migrate_mcor(args.main_folder, args.project, dry_run=args.dry_run):
+            print(f"  {line}")
+
     elif args.command == "full-previews":
         db = Database(args.main_folder, project=args.project)
         user = args.user or experiment_owner(db, args.group)
@@ -332,7 +346,9 @@ def main(argv: None | list[str] = None) -> int:
                 print(f"Wrote {mine.groups[group_id].save_roi_traces()}")
 
     elif args.command == "run-mcor-sweep":
-        folder = run_mcor_sweep(args.sweep, args.task)
+        folder = run_mcor_sweep(
+            args.main_folder, args.project, args.group, args.sweep, args.task
+        )
         print(f"Wrote {folder}")
 
     elif args.command == "run-final":

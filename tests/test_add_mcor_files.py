@@ -303,15 +303,14 @@ def test_a_pick_after_the_approval_leaves_nothing_approved(tmp_path):
     group.approve_mcor_files(exclude_acq_ids=[2])
     assert list(group.approved_mcor_files.index) == [1]
 
-    # A pick of the same settings as the last whole correction: nothing is
-    # corrected again, and the files are approved no more
+    # Picked again: the files are approved no more
     with db._locked() as con, con:
         con.execute("""
             INSERT INTO method_calls
                 ( group_id, user, method_name, module, code, parameter_inputs
                 , parameters_used, call_output )
                 VALUES (1, 'bob', 'Group.pick_mcor_candidate', 'odyn.groups', '{}'
-                       , '{}', '{}', '{"run": "rigid", "correct": false}');
+                       , '{}', '{}', '{"run": "rigid"}');
             """)
 
     assert group.approved_mcor_files.empty

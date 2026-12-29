@@ -28,8 +28,9 @@ from .config import (
     HEARTBEAT_FILE,
     JOBS_FOLDER,
     LOG_FILE,
-    MCOR_FOLDER,
     PREPARE_STEP,
+    STEPS,
+    SWEEP_STEP,
     SEEN_FILE,
     SETTLE_S,
     SHARE_UMASK,
@@ -39,9 +40,8 @@ from .config import (
     cluster_folder,
 )
 from .mcor import (
-    _sweep_sent,
+    submit_final,
     submit_mcor_sweep,
-    submit_picks,
     submit_prepare,
     submit_reruns,
     sweep_grid_for,
@@ -50,11 +50,12 @@ from .messages import _apply, apply_claims, pending_requests, requests
 from .records import (
     archive_approved,
     group_objective,
-    mcor_sweep_runs,
-    mcor_tests,
+    group_paths,
+    last_runs,
+    latest_approvals,
+    latest_picks,
     record_job_states,
     step_jobs,
-    test_name,
 )
 from .slurm import _charged_to, _sbatch, job_name, queued_ticks, stop_reason
 
@@ -70,14 +71,13 @@ def tick(
     """
     One round of the cluster's work: apply the waiting requests, add the
     submitted drafts whose recordings are complete (see
-    `odyn.drafts.submissions`), submit Prepare of each experiment they
-    added and the sweep of each group once its Prepare finished
-    (`_submit_mcor`), submit the final correction of each test picked in
-    the app (`submit_picks`), keep the numbers of the tests
-    of experiments approved a while ago and delete the rest
-    (`archive_approved`), process the sync files that
-    arrived (or changed) since they were last processed, write the heartbeat
-    and, with `chain`, submit the next tick.
+    `odyn.drafts.submissions`), submit the next job of the motion correction
+    of each group (`_submit_mcor`: Prepare, the sweep, the final correction
+    of a pick) and the jobs asked again (`submit_reruns`), keep the numbers
+    of the tests of experiments approved a while ago and delete the rest
+    (`archive_approved`), process the sync files that arrived (or changed)
+    since they were last processed, write the heartbeat and, with `chain`,
+    submit the next tick.
 
     **PARAMETERS**
     - `dry_run` lists what would be done and changes nothing
@@ -113,8 +113,6 @@ def tick(
     db = Database(main_folder, project=project)
 
     _submit_mcor(db, project, report, dry_run, config)
-
-    submit_picks(db, project, report, dry_run)
     submit_reruns(db, project, report, dry_run)
     archive_approved(db, report, dry_run, config.keep_tests_days)
 
@@ -177,40 +175,61 @@ def _submit_mcor(
     config: ClusterConfig,
 ) -> None:
     """
-    Submit the next job of the motion correction of each group when its turn
-    comes, once: Prepare (`submit_prepare`) of each experiment the queue
-    added untested, and once Prepare of a group finished, its sweep with the
-    grid of its objective (`sweep_grid_for`; without one, the rigid run
-    alone).
+    Submit the next job of the motion correction of each group not approved
+    (since its latest pick), when its turn comes, once:
+    - Prepare (`submit_prepare`) of an experiment the queue added, with no
+      job of any step sent
+    - the sweep (`submit_mcor_sweep`, with the grid of the objective, see
+      `sweep_grid_for`; without one, the rigid run alone) once the last
+      Prepare finished, with no sweep sent
+    - the final correction (`submit_final`) of a pick made after the pick of
+      the last final correction sent, as the job of who picked
     """
-    folder = cluster_folder(db.main_folder, project)
-    prepared = step_jobs(db.main_folder, project, PREPARE_STEP)
-    # Experiments tested before Prepare are for `mcor-backfill`
+    jobs = {step: step_jobs(db.main_folder, project, step) for step in STEPS}
+    picks = latest_picks(db)
+    approved = {
+        group_id
+        for group_id, approval in latest_approvals(db).items()
+        if approval["call_id"] > picks.get(group_id, {}).get("call_id", 0)
+    }
     due = [
-        (group_id, where, PREPARE_STEP)
-        for group_id, where in _added_groups(db, project)
-        if group_id not in prepared
-        and not (folder / MCOR_FOLDER / f"{group_id}.json").exists()
-        and not _sweep_sent(folder, group_id)
-    ] + [
-        (group_id, job["path"], "sweep")
-        for group_id, job in prepared.items()
-        if job["state"] == "finished" and not _sweep_sent(folder, group_id)
+        (group_id, PREPARE_STEP, None)
+        for group_id in _added_groups(db, project)
+        if not any(group_id in jobs[step] for step in STEPS)
+    ]
+    due += [
+        (group_id, SWEEP_STEP, None)
+        for group_id, sent in jobs[PREPARE_STEP].items()
+        if sent[-1]["state"] == "finished" and group_id not in jobs[SWEEP_STEP]
+    ]
+    due += [
+        (group_id, FINAL_STEP, pick)
+        for group_id, pick in picks.items()
+        if pick["call_id"]
+        > (jobs[FINAL_STEP].get(group_id, [{}])[-1].get("pick_call_id") or 0)
     ]
 
-    for group_id, where, what in due:
+    for group_id, step, pick in sorted(due, key=lambda one: one[:2]):
+        if group_id in approved:
+            continue
+
+        where = group_paths(db, group_id)
+        what = step if pick is None else f"{step} correction with {pick['run']}"
+
         if dry_run:
             report.tests.append(f"{where}: would submit {what} (group {group_id})")
             continue
 
         try:
-            if what == PREPARE_STEP:
+            if step == PREPARE_STEP:
                 job_id = submit_prepare(db.main_folder, project, group_id)
-            else:
+            elif step == SWEEP_STEP:
                 grid = sweep_grid_for(config, group_objective(db, group_id))
                 job_id = submit_mcor_sweep(
                     db.main_folder, project, group_id, grid, time=config.sweep_time
                 )
+            else:
+                job_id = submit_final(db.main_folder, project, group_id, pick)
 
             report.tests.append(
                 f"{where}: {what} submitted (group {group_id}, job {job_id})"
@@ -222,10 +241,10 @@ def _submit_mcor(
             )
 
 
-def _added_groups(db: Database, project: None | str) -> list[tuple[int, str]]:
+def _added_groups(db: Database, project: None | str) -> list[int]:
     """
     The experiments the queue added (`odyn.drafts.submissions.added`): the
-    group each experiment started as, and the experiment's path.
+    group each experiment started as.
     """
     # Imported here: the queue belongs to the app (no Qt in it)
     from ..drafts.submissions import added
@@ -241,7 +260,6 @@ def _added_groups(db: Database, project: None | str) -> list[tuple[int, str]]:
 
     links = db.group_experiments
     sizes = links.index.value_counts()
-    paths = db.experiments["exp_path"]
     found = {}
 
     for group_id, exp_id in sorted(zip(links.index, links["exp_id"])):
@@ -250,9 +268,7 @@ def _added_groups(db: Database, project: None | str) -> list[tuple[int, str]]:
         if exp_id in exp_ids and sizes[group_id] == 1 and exp_id not in found:
             found[exp_id] = int(group_id)
 
-    return [
-        (group_id, str(paths.loc[exp_id])) for exp_id, group_id in sorted(found.items())
-    ]
+    return [group_id for _, group_id in sorted(found.items())]
 
 
 def _sync_work(db: Database, settle_s: float, seen: dict[str, str]) -> list[Work]:
@@ -521,8 +537,8 @@ def _job_lines(
     title: str, jobs: list[dict], name: Callable[[dict], str], what: str = "submitted"
 ) -> list[str]:
     """
-    For `status`: how many `jobs` (tests or sweep runs) in each state, then a
-    line for each not finished, by group and name, with why it stopped.
+    For `status`: how many `jobs` (of one step) in each state, then a line
+    for each not finished, by group and name, with why it stopped.
     """
     counts: dict[str, int] = {}
 
@@ -590,10 +606,11 @@ def status(
     main_folder: str | Path, project: None | str = None, *, color: bool = False
 ) -> str:
     """
-    The chain's state, as text: last tick, requests, submitted drafts, tests,
-    `STOP` and the queue. With `color`, what needs a look is in red: a tick
-    that crashed or is late (no tick for twice the interval), its errors,
-    failed submissions, and an empty queue while the chain is not stopped.
+    The chain's state, as text: last tick, requests, submitted drafts, the
+    jobs of motion correction, `STOP` and the queue. With `color`, what needs
+    a look is in red: a tick that crashed or is late (no tick for twice the
+    interval), its errors, failed submissions, and an empty queue while the
+    chain is not stopped.
     """
     red = _red if color else lambda text: text
     folder = cluster_folder(main_folder, project)
@@ -636,14 +653,14 @@ def status(
         if state.state == "failed":
             lines.append(red(f"  failed    {path.name}: {state.message}"))
 
-    prepared = list(step_jobs(main_folder, project, PREPARE_STEP).values())
+    # The last job of each step and group (of each run, for a sweep)
+    jobs = {step: step_jobs(main_folder, project, step) for step in STEPS}
+    prepared = [sent[-1] for sent in jobs[PREPARE_STEP].values()]
     lines += _job_lines("Prepare:", prepared, lambda _: PREPARE_STEP)
-    finals = list(step_jobs(main_folder, project, FINAL_STEP).values())
-    lines += _job_lines("Final:", finals, lambda job: f"{job['run']} (all)")
-    tests = mcor_tests(main_folder, project)
-    lines += _job_lines("Tests:", tests, lambda test: test_name(test))
-    runs = mcor_sweep_runs(main_folder, project)
+    runs = [run for sent in jobs[SWEEP_STEP].values() for run in last_runs(sent)]
     lines += _job_lines("Sweeps:", runs, lambda run: run["run"], "runs")
+    finals = [sent[-1] for sent in jobs[FINAL_STEP].values()]
+    lines += _job_lines("Final:", finals, lambda job: f"{job['run']} (all)")
 
     failed = requests(main_folder, project).items(FAILED_FOLDER)
     lines.append(f"Failed:     {len(failed)} requests in total")

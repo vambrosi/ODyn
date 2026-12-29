@@ -85,7 +85,10 @@ def test_the_page_reads_the_view_not_the_share(tmp_path, monkeypatch):
 
     assert experiments["path"].tolist() == ["20260304/m1/e1"]
     assert experiments["bytes"].iloc[0] > 0  # sizes from the file lists
-    assert [run.name for run in experiments.iloc[0]["finished"]] == ["test", "rigid"]
+    assert [run.name for run in experiments.iloc[0]["finished"]] == [
+        "rigid",
+        "s96_o48_d6",
+    ]
     assert not os.path.exists(top)
 
 

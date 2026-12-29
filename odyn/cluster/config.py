@@ -20,17 +20,16 @@ LOG_FILE = "tick.log"
 STOP_FILE = "STOP"
 SEEN_FILE = "seen.json"
 MCOR_FOLDER = "mcor"
-# The steps of motion correction a job record in `mcor/<group_id>/` is of
+# The steps of motion correction, in order, each job recorded in
+# `mcor/<group_id>/<step>-<n>.json`. `Group.run_again` names Prepare and the
+# final correction by their step, and the runs of a sweep by their names
 PREPARE_STEP = "prepare"
+SWEEP_STEP = "sweep"
 FINAL_STEP = "final"
-SWEEPS_FOLDER = "sweeps"
+STEPS = (PREPARE_STEP, SWEEP_STEP, FINAL_STEP)
 # The rigid run of a sweep (its task 0), which every other run is compared
 # with
 BASELINE_RUN = "rigid"
-
-# The name `Group.run_again` gives the final correction of the experiment,
-# as opposed to the runs of its sweep
-CORRECTION_RUN = "correction"
 
 # A sync file this recent may still be arriving (one copied by hand has no
 # temporary name), so it waits for the next tick
@@ -181,5 +180,5 @@ class TickReport:
         return f"{self.started_at}  " + ", ".join(parts)
 
 
-# A job in these states is over (see `mcor_tests`)
+# A job in these states is over (see `step_jobs`)
 ENDED = ("finished", "stopped", "failed", "cancelled", "timeout")
