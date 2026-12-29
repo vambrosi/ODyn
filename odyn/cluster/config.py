@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from ..shared import read_json
-from ..utils import ODYN_FOLDER, database_path
+from ..utils import ODYN_FOLDER, database_path, logger
 
 CLUSTER_FOLDER = "cluster"
 CONFIG_FILE = "cluster.json"
@@ -42,6 +42,10 @@ TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # file the group cannot write (a database, a request) breaks the app there.
 # A umask of 0027 (a common default) leaves the group read-only
 SHARE_UMASK = 0o007
+
+# Settings of `cluster.json` that no longer do anything, ignored rather than
+# refused (see `ClusterConfig.read`)
+RETIRED_SETTINGS = ("whole_new_experiments", "test_new_experiments")
 
 
 def cluster_folder(main_folder: str | Path, project: None | str = None) -> Path:
@@ -78,9 +82,6 @@ class ClusterConfig:
     conda_sh: str = "$HOME/miniforge3/etc/profile.d/conda.sh"
     conda_env: str = "caiman"
     every_minutes: int = 30
-    # Read and not used, so that a `cluster.json` naming them still reads
-    whole_new_experiments: bool = True
-    test_new_experiments: bool = True
     # The grid of the sweep the tick submits once Prepare of a group
     # finished (as `submit_mcor_sweep` takes it; without one, the rigid run
     # alone), each run with `sweep_time` (default: `mcor_time`). The sizes
@@ -135,6 +136,13 @@ class ClusterConfig:
             return cls()
 
         given = read_json(path)
+        retired = sorted(set(given) & set(RETIRED_SETTINGS))
+
+        if retired:
+            names = ", ".join(retired)
+            logger.info(f"'{path}' has settings no longer used, ignored: {names}")
+            given = {key: value for key, value in given.items() if key not in retired}
+
         known = {f.name for f in fields(cls)}
         unknown = sorted(set(given) - known)
 

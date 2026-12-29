@@ -58,8 +58,6 @@ from .sync import ENCODER_CHANNEL, WHEEL_SPEED, frame_means
 
 # caiman is imported where it is used, since it is slow to import.
 if TYPE_CHECKING:
-    import caiman as cm
-
     from .database import Database
 
 # --------------------------------------------------------------------------- #
@@ -97,8 +95,6 @@ RAW_LEVELS_FILE = "levels.json"
 PREPARE_FILE = "prepare.json"  # what `prepare_mcor` wrote, at the top
 FULL_FOLDER = "full"  # the full run: every acquisition, previews and plots
 PARTS_FOLDER = "parts"  # in it: each saved batch's numbers, to resume
-# The edge a report on a correction from before leaves out, without its own
-DEFAULT_REPORT_MARGIN_PX = 20
 FULL_SIZE = 0.5  # the full run's videos, from the movies' size
 DEFAULT_OVERLAP_UM = [96.0, 96.0]
 DEFAULT_MAX_SHIFT_UM = [80.0, 80.0]
@@ -1972,11 +1968,12 @@ class Group(CallRecorder):
         raw_of_test: bool = False,
         parts: None | Sequence[Sequence[int]] = None,
         frame_map: None | pd.DataFrame = None,
-    ) -> tuple[cm.movie, np.ndarray, np.ndarray, list[str], int]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], int]:
         """
         Load and downsample the movies for `movie_types`, side by side (of
         `raw_of_test`, `parts` and `frame_map` as `save_preview_movie` takes
-        them).
+        them). TIFFs are read with tifffile (see `_read_frames`), so "skip"
+        on raw or corrected files needs no caiman.
 
         Frames go along time and the types along width, so a two-type grid is
         one movie with the panels next to each other.
@@ -1994,8 +1991,6 @@ class Group(CallRecorder):
         - We don't assume that acquisitions have the same number of frames.
         - Given the last constraint we must compute `frame_acq` here.
         """
-        import caiman as cm
-
         movie_chains = []
         labels: list[np.ndarray] = []
         within: list[np.ndarray] = []
@@ -2022,7 +2017,7 @@ class Group(CallRecorder):
 
             # "skip" reads only the frames it keeps, rather than reading a whole
             # movie to average it away. Same number of frames out either way.
-            movie_chain = None
+            movies: list[np.ndarray] = []
             frame_acq = []
             frame_in_acq = []
             frame_labels: list[str] = []
@@ -2043,29 +2038,29 @@ class Group(CallRecorder):
                         frames_to_keep = kept[acq_id]
                         total = int(counts[acq_id])
                     elif count is None:
-                        frames_to_keep, total = _frames_to_keep(path, downsample_ratio)
+                        # A whole acquisition, or the copy of a segment of one
+                        expected = int(counts[acq_id]) if first is None else 0
+                        frames_to_keep, total = _frames_to_keep(
+                            path, downsample_ratio, expected
+                        )
                     else:
                         frames_to_keep = _spread_frames(count, downsample_ratio)
                         total = count
 
-                    movie = cm.load(path, subindices=start + frames_to_keep)
-
-                    # Reading a single frame drops the time axis, and the movies
-                    # are stacked along it. Happens whenever the ratio is small
-                    # enough to keep one frame per file.
-                    if movie.ndim == 2:
-                        movie = movie[np.newaxis]
-
+                    movie = _read_frames(path, start + frames_to_keep)
                     frame_in_acq.append((first or 0) + np.asarray(frames_to_keep, int))
 
                 else:
-                    movie = (
-                        cm.load(path)
-                        if count is None
-                        else cm.load(path, subindices=np.arange(start, start + count))
+                    import caiman as cm
+
+                    movie = cm.movie(
+                        _read_frames(
+                            path,
+                            None if count is None else np.arange(start, start + count),
+                        )
                     )
                     total = len(movie)
-                    movie = movie.resize(1, 1, downsample_ratio)
+                    movie = np.asarray(movie.resize(1, 1, downsample_ratio))
                     bins = total / len(movie)
                     frame_in_acq.append(
                         (first or 0)
@@ -2083,15 +2078,10 @@ class Group(CallRecorder):
                     )
                 ] * len(movie)
 
-                movie_chain = (
-                    movie
-                    if movie_chain is None
-                    else cm.concatenate([movie_chain, movie], axis=0)
-                )
-
+                movies.append(movie)
                 logger.info(f"  {path}")
 
-            movie_chains.append(movie_chain)
+            movie_chains.append(np.concatenate(movies, axis=0))
             labels.append(np.concatenate(frame_acq))
             within.append(np.concatenate(frame_in_acq))
             named.append(frame_labels)
@@ -2105,7 +2095,7 @@ class Group(CallRecorder):
                 f"{' and '.join(t.value for t in movie_types)} files."
             )
 
-        movie_chain = cm.concatenate(movie_chains, axis=2)
+        movie_chain = np.concatenate(movie_chains, axis=2)
 
         return movie_chain, labels[0], within[0], named[0], frames_in
 
@@ -2128,7 +2118,6 @@ class Group(CallRecorder):
         overlap_um: list[float] = DEFAULT_OVERLAP_UM,
         strides_um: list[float] = DEFAULT_STRIDES_UM,
         gsig_filt_um: None | float = None,
-        reuse_reference: bool = False,
         acq_ids: None | Sequence[int] = None,
         batch_acqs: int = FINAL_BATCH_ACQS,
         resume: bool = True,
@@ -2170,14 +2159,11 @@ class Group(CallRecorder):
         *Reference*
         - `reference_acqs`: how many acquisitions, spread around the middle of
         the experiment (of each condition, with `by_condition`), the reference
-        image is built from. Every acquisition is
+        image is built from, when none is saved yet. Every acquisition is
         aligned to that one image (saved as `reference_group_<id>.tif` in the
-        `processed/mcor` folder of the first). `0` leaves it to caiman, which
-        aligns each acquisition to the template of the one before, starting
-        from the first.
-        - `reuse_reference`: align to the reference saved by an earlier run,
-        when there is one, instead of building it again (runs that should be
-        compared, like a sweep's, then share the same one)
+        `processed/mcor` folder of the first, and used as it is by every run
+        after). `0` leaves it to caiman, which aligns each acquisition to the
+        template of the one before, starting from the first.
         - `acq_ids`: the acquisitions a final correction corrects (every one
         by default)
         - `batch_acqs`: a final correction corrects and saves this many
@@ -2330,11 +2316,9 @@ class Group(CallRecorder):
         template = None
         saved = self._reference_path()
 
-        # A final correction stopped partway (or after its last batch) was
-        # aligned to the saved reference: so are the batches left
-        resuming = not is_test and resume and self._saved_with(saved)
-
-        if reference_acqs > 0 and (reuse_reference or resuming) and saved.is_file():
+        # Every run aligns to the saved reference (`prepare_mcor` builds it),
+        # so tests compare and a stopped correction goes on with the same one
+        if reference_acqs > 0 and saved.is_file():
             logger.info(f"Using the reference saved in {saved.name}.")
             template = tifffile.imread(saved)
             self.update_parameters_used(
@@ -2510,22 +2494,6 @@ class Group(CallRecorder):
         """Each saved batch's per-frame numbers, for a resumed run."""
         return self.mcor_test_folder() / FULL_FOLDER / PARTS_FOLDER
 
-    def _saved_with(self, reference: Path) -> bool:
-        """
-        Whether a final correction saved batches aligned to `reference` as it
-        is now (its SHA-1 unchanged since), finished or not.
-        """
-        try:
-            before = read_json(self._progress_path())
-        except (OSError, ValueError):
-            return False
-
-        return (
-            bool(before.get("done"))
-            and reference.is_file()
-            and before.get("key", {}).get("reference_sha1") == _sha1(reference)
-        )
-
     def _start_progress(self, key: dict, batches: int, resume: bool) -> int:
         """
         Pick up what an earlier run of the same correction (`key`: settings,
@@ -2681,11 +2649,12 @@ class Group(CallRecorder):
                     split(values, arrays[f"full_lengths:{name}"])
                 )
 
-    def _write_full_report(self, settings: None | dict = None) -> list[Path]:
+    def _write_full_report(self, settings: dict) -> list[Path]:
         """
         The report on every acquisition (`_full_report`, see
         `mcor_report.FullReport`) into `full/` of the test folder, with every
-        frame's shift from the full run's numbers when there.
+        frame's shift from the full run's numbers when there, and the
+        `settings` of the correction.
         """
         from .mcor_report import SHIFTS_SUMMARY
 
@@ -2696,91 +2665,16 @@ class Group(CallRecorder):
             with np.load(folder / SHIFTS_SUMMARY) as summary:
                 shifts = np.stack([summary["dy"], summary["dx"]], axis=1)
                 counts = summary["frame_counts"]
-        except (OSError, KeyError, ValueError):  # corrected before it was written
+        except (OSError, KeyError, ValueError):  # no shifts measured
             pass
 
         max_shifts = getattr(getattr(self, "mc", None), "max_shifts", None)
         paths = self._full_report.write(
-            folder,
-            shifts,
-            counts,
-            max_shifts,
-            None if settings is None else jsonable(settings),
+            folder, shifts, counts, max_shifts, jsonable(settings)
         )
         logger.info(f"Wrote the report on every acquisition to {folder}")
 
         return paths
-
-    @record_call
-    def full_report(self) -> Path:
-        """
-        The report on every acquisition of the saved final correction, as
-        `final_motion_correction` writes it (see `mcor_report.FullReport`),
-        for one corrected before: in `full/` of the test folder.
-
-        **USAGE**
-        ```python
-        group = db.groups[some_index]
-        folder = group.full_report()
-        ```
-
-        Reads every raw and corrected file once, so run it on the cluster
-        (`python -m odyn.cluster <main_folder> full-report --group 7`). Needs
-        the group's saved reference (`reference_group_<id>.tif`), which every
-        correction since 2026-10 aligned to. Each frame's shift comes from the
-        full run's numbers (`full/shifts_summary.npz`) when they are there.
-        """
-        from .mcor_report import FullReport, frame_correlations
-
-        reference_path = self._reference_path()
-
-        if not reference_path.is_file():
-            raise FileNotFoundError(
-                f"No saved reference for group {self.group_id} ({reference_path}): "
-                "correct it again first."
-            )
-
-        files = self.mcor_files
-        acquisitions = self.acquisitions
-
-        if files.empty:
-            raise ValueError(f"Group {self.group_id} has no saved correction.")
-
-        reference = tifffile.imread(reference_path)
-        margin = self._report_margin()
-        report = FullReport(reference, margin)
-        main = self.db.main_folder
-
-        for position, acq_id in enumerate(acquisitions.index):
-            if acq_id not in files.index:
-                logger.warning(f"Acquisition {acq_id} has no saved correction.")
-                continue
-
-            raw_path = main / str(acquisitions.loc[acq_id, "raw_path"])
-            raw = tifffile.imread(raw_path)
-            movie = tifffile.imread(main / str(files.loc[acq_id, "mcor_path"]))
-            report.add(
-                position,
-                int(acq_id),
-                raw_path.name,
-                raw.mean(axis=0, dtype=np.float64),
-                movie.mean(axis=0, dtype=np.float64),
-                frame_correlations(raw, reference, margin),
-                frame_correlations(movie, reference, margin),
-            )
-            del raw, movie
-
-        self._full_report = report
-        paths = self._write_full_report()
-
-        for path in paths:
-            self.add_output_file(path)
-
-        self._full_report = None
-        folder = paths[0].parent
-        self.set_output({"folder": folder.relative_to(main).as_posix()})
-
-        return folder
 
     @record_call
     def save_mean_images(self, *, only_approved: bool = True) -> list[Path]:
@@ -2945,17 +2839,6 @@ class Group(CallRecorder):
 
         return path
 
-    def _report_margin(self) -> int:
-        """
-        The edge left out of the measures: the largest shift allowed (px), as
-        the last whole correction's report says, and 2 more.
-        """
-        try:
-            metrics = read_json(self.mcor_test_folder() / "metrics.json")
-            return max(int(v) for v in metrics["settings"]["max_shifts_px"]) + 2
-        except (OSError, ValueError, KeyError, TypeError):
-            return DEFAULT_REPORT_MARGIN_PX
-
     def _progress_finished(self) -> None:
         self.progress["finished"] = True
         self.progress["finished_at"] = _now()
@@ -3023,41 +2906,6 @@ class Group(CallRecorder):
         np.savez_compressed(path, **content)
         self.add_output_file(path)
         self.full_parts = {}
-
-    @record_call
-    def save_full_previews(self, *, label: None | str = None) -> list[Path]:
-        """
-        The full run's videos: every acquisition raw, and as corrected and
-        saved (`mcor_files`), a few frames each (`save_preview_movie`'s
-        default), at half size, with the same black and white, in `full/` of
-        the experiment's test folder. Each has its frame map beside it.
-
-        **USAGE**
-        ```python
-        group = db.groups[some_index]
-        group.save_full_previews()
-        ```
-
-        For an experiment corrected before `final_motion_correction` wrote
-        its video (no plots then: their numbers are measured while
-        correcting). `label` names the corrected video's panel (the run it
-        was corrected with).
-        """
-        folder = str(self.mcor_test_folder() / FULL_FOLDER)
-        raw = self.save_preview_movie(
-            grid=["raw"], save_folder=folder, size=FULL_SIZE, title="raw"
-        )
-        levels = self.preview_levels
-        corrected = self.save_preview_movie(
-            grid=["mcor"],
-            save_folder=folder,
-            size=FULL_SIZE,
-            levels=levels,
-            title=label or "corrected",
-        )
-        self.set_output({"files": [raw.name, corrected.name], "levels": list(levels)})
-
-        return [raw, corrected]
 
     def _save_mcor_files(
         self,
@@ -3246,8 +3094,9 @@ class Group(CallRecorder):
 
         raw_levels = self._raw_preview(acq_ids, movie_size, segments)
 
-        # The raw video of every acquisition, with its black and white (from
-        # the call that wrote it, for one written before `prepare.json`)
+        # The raw video of every acquisition, with its black and white (for
+        # one written before `prepare.json`, from the recorded call of
+        # `Group.save_full_previews` that wrote it)
         name = self._output_name("raw", "avi")
         video = folder / FULL_FOLDER / name
         frames = read_frame_map(frame_map_path(video))
@@ -3398,7 +3247,6 @@ class Group(CallRecorder):
             max_deviation_um=max_deviation_um,
             gsig_filt_um=gsig_filt_um,
             shifts_opencv=shifts_opencv,
-            reuse_reference=True,
         )
 
         settings = {
@@ -3564,7 +3412,6 @@ class Group(CallRecorder):
             max_deviation_um=max_deviation_um,
             gsig_filt_um=gsig_filt_um,
             shifts_opencv=shifts_opencv,
-            reuse_reference=True,
             batch_acqs=batch_acqs,
             resume=resume,
         )
@@ -5383,17 +5230,51 @@ def read_frame_map(path: Path) -> None | pd.DataFrame:
         return None
 
 
-def _frames_to_keep(path: Path, downsample_ratio: float) -> tuple[np.ndarray, int]:
+def _frames_to_keep(
+    path: Path, downsample_ratio: float, expected: int = 0
+) -> tuple[np.ndarray, int]:
     """
     Which frames of `path` to read to downsample it by `downsample_ratio`
-    (see `_spread_frames`), and how many frames it has.
+    (see `_spread_frames`), and how many frames it has. A TIFF is counted by
+    its size when that gives `expected` frames, else by its pages (see
+    `_tiff_shape`; 0 counts the pages); any other file (the .mmap of a test)
+    as caiman counts it.
     """
-    from caiman.base.movies import get_file_size
+    if _is_tiff(path):
+        frames = _tiff_shape(path, expected)[1]
+    else:
+        from caiman.base.movies import get_file_size
 
-    _, frames = get_file_size(path)
-    frames = int(cast(int, frames))
+        frames = int(cast(int, get_file_size(path)[1]))
 
     return _spread_frames(frames, downsample_ratio), frames
+
+
+def _is_tiff(path: Path) -> bool:
+    return path.suffix.lower() in (".tif", ".tiff")
+
+
+def _read_frames(path: Path, frames: None | np.ndarray = None) -> np.ndarray:
+    """
+    The `frames` of the movie at `path` (every frame by default) as float32,
+    `(time, height, width)`, as `caiman.load` reads them: a TIFF with
+    tifffile (one page a frame), any other file (the .mmap of a test) with
+    caiman.
+    """
+    if _is_tiff(path):
+        with tifffile.TiffFile(path) as tif:
+            movie = tif.asarray(
+                key=None if frames is None else [int(i) for i in frames]
+            )
+    else:
+        import caiman as cm
+
+        movie = cm.load(path) if frames is None else cm.load(path, subindices=frames)
+
+    movie = np.asarray(movie, np.float32)
+
+    # One frame read has no time axis, and the movies are stacked along it
+    return movie[np.newaxis] if movie.ndim == 2 else movie
 
 
 def _spread_frames(frames: int, downsample_ratio: float) -> np.ndarray:

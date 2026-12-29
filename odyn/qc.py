@@ -1,8 +1,10 @@
 """
 What the QC page shows, built where the share is quick to list (the cluster):
 the recordings each user submitted, the required annotations still empty,
-and the motion correction jobs of each experiment with their state, numbers
-and files. `qc_summary` puts all of it, for every user, in one view file
+and the motion correction jobs of each experiment (its Prepare, the runs of
+its sweeps and its final correction, from the job records in `mcor/` of the
+cluster folder) with their state, numbers and files, and the QC decisions
+recorded. `qc_summary` puts all of it, for every user, in one view file
 (`qc.json`, see `write_qc_summary`), so the page reads a few KB instead of
 listing hundreds of folders. The page then picks one user's rows and checks
 its downloads against the file lists in it (`Listing(seen, scan=False)`).

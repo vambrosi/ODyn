@@ -110,6 +110,7 @@ def test_an_approval_submits_the_mean_images_then_the_cell_candidates(tmp_path, 
     means = script.index(f"mean-images --group {group_id} --user alice")
     cells = script.index(f"cellpose --group {group_id} --user alice")
     assert means < cells  # the candidates come from the mean image
+    assert "--gres" not in script and "CAIMAN_TEMP" not in script  # no scratch
     assert f"sbatch --parsable --export=NONE {jobs}" in slurm.read_text()
 
 
@@ -185,6 +186,7 @@ def test_rois_are_recorded_as_their_curator_then_their_traces_extracted(
     assert group.mask_labels()[1]["mask_path"] == "rois.h5"
     script = (cluster_folder(tmp_path) / "jobs" / "traces-g1.sh").read_text()
     assert "traces --group 1 --user alice" in script
+    assert "--gres" not in script and "CAIMAN_TEMP" not in script
 
 
 def saved_traces(db, group_id, path):

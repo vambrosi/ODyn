@@ -156,6 +156,26 @@ def test_the_config_file_overrides_the_defaults(tmp_path):
         ClusterConfig.read(tmp_path)
 
 
+def test_settings_no_longer_used_are_ignored(tmp_path, monkeypatch):
+    from odyn.cluster import config
+
+    said = []
+    monkeypatch.setattr(config.logger, "info", said.append)
+    (tmp_path / ".odyn").mkdir()
+    (tmp_path / ".odyn" / "cluster.json").write_text(
+        '{"whole_new_experiments": false, "partition": "short",'
+        ' "test_new_experiments": true}'
+    )
+
+    found = ClusterConfig.read(tmp_path)
+
+    assert found.partition == "short"
+    assert not hasattr(found, "whole_new_experiments")
+    assert said[0].endswith(
+        "no longer used, ignored: test_new_experiments, whole_new_experiments"
+    )
+
+
 def test_a_chained_tick_submits_the_next_one(tmp_path, slurm):
     a_loop(tmp_path)
 

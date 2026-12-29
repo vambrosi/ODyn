@@ -101,10 +101,10 @@ def test_a_decision_shows_until_the_cluster_records_it():
 
     experiments = pd.DataFrame(
         {
-            "group_id": [1, 2, 3],
-            "status": ["ready to compare"] * 3,
-            "raw check": ["not yet"] * 3,
-            "excluded": [[], [], []],
+            "group_id": [1, 2, 3, 4],
+            "status": ["ready to pick"] * 3 + ["ready for raw check"],
+            "checked": [False] * 4,
+            "excluded": [[]] * 4,
         }
     )
     claimed = {
@@ -112,6 +112,7 @@ def test_a_decision_shows_until_the_cluster_records_it():
         (1, "pick"): {"user": "bob", "run": "rigid"},
         (2, "approve"): {"user": "alice"},
         (3, "pick"): {"user": "carol", "run": "s64", "failed": "still correcting"},
+        (4, "raw"): {"user": "dan", "excluded": []},
     }
 
     shown = with_claims(experiments, claimed)
@@ -120,10 +121,9 @@ def test_a_decision_shows_until_the_cluster_records_it():
         "rigid picked by bob, waiting for the cluster",
         "approved by alice, waiting for the cluster",
         "pick by carol refused: still correcting",
+        "ready for raw check",  # a raw check claimed: its exclusions only
     ]
-    assert (
-        shown["raw check"].tolist()[0] == "done, 1 excluded (waiting for the cluster)"
-    )
+    assert shown["checked"].tolist() == [True, False, False, True]
     assert shown["excluded"].tolist()[0] == [4]
 
 
@@ -204,8 +204,8 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
             "group_id": [1, 2, 3],
             "path": ["a/e1", "b/e1", "c/e1"],
             "user": ["ana", "ana", "bob"],
-            "status": ["approved", "approved", "ready to compare"],
-            "raw check": ["done"] * 3,
+            "status": ["approved", "approved", "ready to pick"],
+            "checked": [True] * 3,
             "excluded": [[], [], []],
         }
     )
@@ -253,7 +253,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     assert with_claims(experiments, refused)["status"].tolist() == [
         "approved",
         "approved",
-        "ready to compare",
+        "ready to pick",
     ]
     assert segmentation_rows(experiments, summary, tmp_path, "ana", None, refused)[
         "status"
@@ -293,7 +293,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     assert with_claims(experiments, late)["status"].tolist() == [
         "approved",
         "approved",
-        "ready to compare",
+        "ready to pick",
     ]
 
 

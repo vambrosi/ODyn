@@ -30,7 +30,6 @@ from .records import (
     experiment_owner,
     groups_with_stale_traces,
     groups_without_cellpose_candidates,
-    groups_without_full_report,
     groups_without_mean_images,
 )
 from .tick import (
@@ -125,21 +124,6 @@ def main(argv: None | list[str] = None) -> int:
         help="turn the records and test folders of the earlier flow into the steps",
     )
     migrate.add_argument("--dry-run", action="store_true", help="only say what")
-
-    previews = commands.add_parser(
-        "full-previews", help="write the full run's videos of a corrected group"
-    )
-    previews.add_argument("--group", type=int, required=True)
-    previews.add_argument("--user", help="whose (default: who added the experiment)")
-
-    full = commands.add_parser(
-        "full-report", help="write the report on every acquisition of a correction"
-    )
-    full.add_argument("--group", type=int, action="append", default=[])
-    full.add_argument(
-        "--missing", action="store_true", help="list the groups without one"
-    )
-    full.add_argument("--user", help="whose (default: who added the experiment)")
 
     means = commands.add_parser(
         "mean-images",
@@ -272,25 +256,6 @@ def main(argv: None | list[str] = None) -> int:
     elif args.command == "migrate-mcor":
         for line in migrate_mcor(args.main_folder, args.project, dry_run=args.dry_run):
             print(f"  {line}")
-
-    elif args.command == "full-previews":
-        db = Database(args.main_folder, project=args.project)
-        user = args.user or experiment_owner(db, args.group)
-        db = Database(args.main_folder, project=args.project, user=user)
-        paths = db.groups[args.group].save_full_previews()
-        print("Wrote " + ", ".join(str(path) for path in paths))
-
-    elif args.command == "full-report":
-        db = Database(args.main_folder, project=args.project)
-
-        if args.missing:
-            for group_id, where in groups_without_full_report(db):
-                print(f"  group {group_id}: {where}")
-
-        for group_id in args.group:
-            user = args.user or experiment_owner(db, group_id)
-            mine = Database(args.main_folder, project=args.project, user=user)
-            print(f"Wrote {mine.groups[group_id].full_report()}")
 
     elif args.command == "mean-images":
         db = Database(args.main_folder, project=args.project)

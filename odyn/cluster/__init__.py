@@ -48,14 +48,12 @@ python -m odyn.cluster <main_folder> [--project NAME] tick [--dry-run]
 python -m odyn.cluster <main_folder> start [--every MINUTES] [--dry-run]
 python -m odyn.cluster <main_folder> stop
 python -m odyn.cluster <main_folder> status
+python -m odyn.cluster <main_folder> qc-view
 python -m odyn.cluster <main_folder> request process_sync exp_id=12
 python -m odyn.cluster <main_folder> prepare --group 7 [--dry-run]
 python -m odyn.cluster <main_folder> mcor-sweep --group 7 --grid grid.json
 python -m odyn.cluster <main_folder> mcor-backfill --batch 4 [--objective 20]
 python -m odyn.cluster <main_folder> migrate-mcor [--dry-run]
-python -m odyn.cluster <main_folder> full-previews --group 7 --user ana
-python -m odyn.cluster <main_folder> full-report --group 7 [--group 8 ...]
-python -m odyn.cluster <main_folder> full-report --missing
 python -m odyn.cluster <main_folder> mean-images --group 7 [--group 8 ...] [--all-saved]
 python -m odyn.cluster <main_folder> mean-images --missing
 python -m odyn.cluster <main_folder> cellpose --group 7 [--model cpsam] [--tile-um 200]
@@ -63,6 +61,7 @@ python -m odyn.cluster <main_folder> cellpose --missing
 python -m odyn.cluster <main_folder> traces --group 7 [--group 8 ...]
 python -m odyn.cluster <main_folder> traces --stale [--submit]
 ```
+`qc-view` builds `qc.json` again, as a tick does.
 `prepare` submits the first step of motion correction of a group as a job
 (`Group.prepare_mcor`: its test acquisitions, reference and raw videos),
 which every test of a sweep (`mcor-sweep`) and the final correction need;
@@ -70,13 +69,10 @@ which every test of a sweep (`mcor-sweep`) and the final correction need;
 tick then sweeps them. A final correction follows a pick in the app.
 `migrate-mcor` turns the records and test folders of the earlier flow into
 those of the three steps, once (`odyn.cluster.migrate`).
-`full-previews` writes the full run's videos of a group corrected before
-they were written (`Group.save_full_previews`), and `full-report` the
-report on every acquisition (`Group.full_report`; `--missing` lists the
-groups without one), and `mean-images` the mean image of each corrected
-acquisition and their average (`Group.save_mean_images`; `--missing` lists
-the groups without them, `--all-saved` takes the acquisitions not approved
-yet too); run them on a node (`srun`), as they read every acquisition.
+`mean-images` writes the mean image of each corrected acquisition and
+their average (`Group.save_mean_images`; `--missing` lists the groups
+without them, `--all-saved` takes the acquisitions not approved yet too);
+run it on a node (`srun`), as it reads every acquisition.
 `cellpose` finds the cell candidates in the mean image of a group
 (`Group.save_cellpose_candidates`; `--missing` lists the groups with a mean
 image and none), with the model weights in `.odyn/segmentation/` of the main
@@ -124,7 +120,6 @@ from .records import (
     experiment_owner,
     groups_with_stale_traces,
     groups_without_cellpose_candidates,
-    groups_without_full_report,
     groups_without_mean_images,
     last_runs,
     latest_approvals,
@@ -181,7 +176,6 @@ __all__ = [
     "experiment_owner",
     "groups_with_stale_traces",
     "groups_without_cellpose_candidates",
-    "groups_without_full_report",
     "groups_without_mean_images",
     "heartbeat",
     "last_runs",

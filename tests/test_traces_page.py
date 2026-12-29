@@ -894,7 +894,6 @@ def test_the_window_opens_on_traces_waiting_for_a_check(app, tmp_path):
             1,
             mean,
             candidates,
-            tmp_path / "draft.json",
             main_folder=tmp_path,
             project=None,
             check_traces=check_traces,
@@ -942,7 +941,6 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
         1,
         mean,
         candidates,
-        tmp_path / "draft.json",
         main_folder=tmp_path,
         project=None,
     )

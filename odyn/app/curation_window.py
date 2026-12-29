@@ -48,15 +48,16 @@ basin and the image.
 The wheel zooms at the pointer and a drag pans. The outlines run along the
 edges of the pixels.
 
-The edits are kept on this computer as they are made (a draft, `draft`, see
-`cache`) and picked up when the window opens again on the same candidates.
-Without one, the window starts from the ROIs submitted last for the same
-candidates, if any, and else from the cells Cellpose keeps. Submit, at the
-foot of the bar, hands the ROIs as they stand (`Curated`) to the QC page,
-which writes them beside the candidates and claims them for the cluster, and
-Mark traces as checked hands it the traces file shown, whose check it
-claims; nothing else goes to the share from here. The candidates, the mean image and the ROIs
-submitted before are read from the share, off the main thread.
+The edits go to the QC page as they are made (`keep`), which keeps them on
+this computer as a draft (see `cache`), and the window starts from that
+draft (`draft`) when it is on the same candidates. Without one, the window
+starts from the ROIs submitted last for the same candidates, if any, and
+else from the cells Cellpose keeps. Submit, at the foot of the bar, hands
+the ROIs as they stand (`Curated`) to the QC page, which writes them beside
+the candidates and claims them for the cluster, and Mark traces as checked
+hands it the traces file shown, whose check it claims; the window writes
+no file. The candidates, the mean image and the ROIs submitted before are
+read from the share, off the main thread.
 """
 
 from __future__ import annotations
@@ -224,27 +225,16 @@ def draft_name(group_id: int, user: str) -> str:
     return f"rois_group_{int(group_id)}_{user}.draft.json"
 
 
-def read_draft(path: Path, found: Candidates) -> None | Edits:
-    """The edits in the draft at `path`, if it is one for `found`."""
-    content = cache.read_draft(path, DRAFT_VERSION)
-
+def draft_edits(draft: None | dict, found: Candidates) -> None | Edits:
+    """The edits of `draft` (see `CurationWindow`), if made on `found`."""
     try:
-        if content is None or content.get("candidates") != fingerprint(found):
+        if draft is None or draft.get("candidates") != fingerprint(found):
             return None
 
-        return Edits.from_json(content["edits"])
+        return Edits.from_json(draft["edits"])
 
     except (ValueError, KeyError, TypeError):
         return None
-
-
-def write_draft(path: Path, found: Candidates, edits: Edits, since=()) -> None:
-    """
-    Keep `edits` on `found` at `path`, as made after the recorded ROIs
-    `since` (`read_draft` reads them back).
-    """
-    content = {"candidates": fingerprint(found), "edits": edits.as_json()}
-    cache.write_draft(path, DRAFT_VERSION, since, content)
 
 
 def _log_value(value: float, low: float, high: float, steps: int) -> int:
@@ -489,15 +479,17 @@ class CurationWindow(QWidget):
     """
     The ROIs of group `group_id` (see the module description): the
     candidates in the file `candidates`, over the mean image in the file
-    `mean`, with the edits kept in the file `draft` on this computer.
-    Submit calls `submit(curated, counts)` with the ROIs as they stand
-    (`Curated`) and their counts (`count_lines`); without `submit` there is
-    no Submit. The trace page reads the newest traces of the group in the
+    `mean`, starting from the edits of `draft` (as `cache.read_draft` reads
+    it) when made on them. A moment after the last change, and on closing,
+    `keep(draft)` gets the edits as they stand (`{"candidates", "edits"}`,
+    of shape `DRAFT_VERSION`); without `keep` they are not kept. Submit
+    calls `submit(curated, counts)` with the ROIs as they stand (`Curated`)
+    and their counts (`count_lines`); without `submit` there is no Submit.
+    The trace page reads the newest traces of the group in the
     main folder `main_folder` (of `project`, if any); without it there is
     none. Mark traces as checked calls `check_traces(path)` with the file
     shown there; without `check_traces` there is none. The window opens on
-    `first_step`. The draft notes the recorded ROIs `draft_since` (see
-    `cache`). `closed` fires as the window closes.
+    `first_step`. `closed` fires as the window closes.
     """
 
     closed = Signal()
@@ -508,14 +500,14 @@ class CurationWindow(QWidget):
         group_id: int,
         mean: Path,
         candidates: Path,
-        draft: Path,
         parent=None,
         submit=None,
         main_folder: None | Path = None,
         project: None | str = None,
         check_traces=None,
         first_step: int = CURATE_STEP,
-        draft_since=(),
+        draft: None | dict = None,
+        keep=None,
     ):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
@@ -524,8 +516,9 @@ class CurationWindow(QWidget):
         self.setStyleSheet(style.window_stylesheet())  # as the main window
         self.group_id = int(group_id)
         self.mean, self.candidates = Path(mean), Path(candidates)
-        self.draft = Path(draft)
-        self.draft_since = list(draft_since)
+        self.draft = draft
+        self.keep = keep
+        self.kept: None | dict = None  # what `keep` got last
         self.submit = submit
         self.check_traces = check_traces
         self.main_folder = None if main_folder is None else Path(main_folder)
@@ -540,7 +533,7 @@ class CurationWindow(QWidget):
         self._pending_threshold: None | float = None
         self._card_sized = False  # as wide as its buttons need (`_size_card`)
 
-        # The draft is written once the edits pause
+        # The draft is kept once the edits pause
         self.saving = self._timer(cache.DRAFT_DELAY_MS, self.save_draft)
         # A threshold drag applies the latest position, not every one passed
         self.thresholding = self._timer(0, self._apply_threshold)
@@ -1039,7 +1032,7 @@ class CurationWindow(QWidget):
         self.found, self.curation = result["found"], result["curation"]
         self._show_image()
 
-        edits = read_draft(self.draft, self.found)
+        edits = draft_edits(self.draft, self.found)
         submitted = result.get("submitted")
 
         if edits is not None:
@@ -1055,7 +1048,7 @@ class CurationWindow(QWidget):
             self.say(
                 f"Started from the ROIs submitted by {_submitted_by(submitted[1])}."
             )
-        elif self.draft.is_file():
+        elif self.draft is not None:
             self.say(
                 "Your draft was for other candidates, or an older version of "
                 "this window: starting from the cells Cellpose keeps."
@@ -1072,12 +1065,12 @@ class CurationWindow(QWidget):
             return ""
 
         try:
-            kept = self.draft.stat().st_mtime
+            kept = datetime.fromisoformat(str((self.draft or {})["saved_at"]))
             when = datetime.fromisoformat(str(submitted[1]["submitted_at"]))
-        except (OSError, KeyError, ValueError):
+        except (KeyError, ValueError):
             return ""
 
-        if when.timestamp() <= kept:
+        if when <= kept:
             return ""
 
         return " Other ROIs were submitted since, by " f"{_submitted_by(submitted[1])}."
@@ -1635,16 +1628,23 @@ class CurationWindow(QWidget):
             self.check_traces(self.traces.path)
 
     def save_draft(self) -> None:
-        """Keep the edits on this computer (as they change, and on closing)."""
+        """Hand `keep` the edits, if changed since it got them last."""
         self.saving.stop()
 
-        if self.curation is None or not (self.undo_stack or self.draft.is_file()):
+        if self.keep is None or self.curation is None:
+            return
+
+        if not (self.undo_stack or self.draft is not None):
             return  # nothing done: no draft
 
-        try:
-            write_draft(self.draft, self.found, self.curation.edits, self.draft_since)
-        except OSError as error:
-            self.say(f"Could not keep the draft here: {error}")
+        content = {
+            "candidates": fingerprint(self.found),
+            "edits": self.curation.edits.as_json(),
+        }
+
+        if content != self.kept:
+            self.kept = content
+            self.keep(content)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self._settle()

@@ -251,8 +251,9 @@ model for every file the programs share.
 ### Records and views
 
 - **Records** are written once and are the source of truth: the database
-  (decisions, provenance, history), the cluster's test and sweep records,
-  requests, queued drafts, and claims (below).
+  (decisions, provenance, history), the job records of motion correction
+  (`mcor/<group_id>/<step>-<n>.json`, a file per job of Prepare, a sweep or
+  a final correction), requests, queued drafts, and claims (below).
 - **Views** are built from records, by one function, and can always be
   rebuilt: `qc.json`, the heartbeat, the job states the tick writes. A view
   can be stale, never wrong for long. Deleting one is always safe.
@@ -322,7 +323,7 @@ sequenceDiagram
     S-->>B: exists: alice approved it at 11:20
     T->>S: claims, oldest first
     T->>S: check it in the database, record the call as alice
-    T->>S: start what follows (a whole correction after a pick, ROI traces)
+    T->>S: start what follows (a final correction after a pick, ROI traces)
     T->>S: claim to done/ (or kept, with the reason)
     T->>S: rebuild qc.json
 ```
@@ -338,7 +339,7 @@ sequenceDiagram
 - **What waits for the tick** (`cluster.apply_claims`, right after the
   requests): the database record, its checks, and the next steps
   (submitting jobs, moving files). The app checks what it can from
-  `qc.json` before writing the claim (a pick while a whole correction
+  `qc.json` before writing the claim (a pick while a final correction
   still runs is refused at once), so a claim that fails later is rare. It
   then stays in `claims/` with why, shown on the experiment row, until
   someone decides that step again; recorded ones go to `claims/done/`,
@@ -361,7 +362,7 @@ kind), the users' names, what the cluster did last, and the file list
 inside the main folder, which each machine mounts elsewhere.
 
 - **Written on the cluster,** by one function, `qc_summary(db)`: in full by
-  each tick, and again by each test or sweep job as it ends (`python -m
+  each tick, and again by each motion correction job as it ends (`python -m
   odyn.cluster ... qc-view`). Listing the share there is quick, and `squeue`
   is at hand. Writers build and write it under its lock, so an older build
   never lands after a newer one; readers take no lock.

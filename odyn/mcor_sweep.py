@@ -152,21 +152,6 @@ def run_numbers(folder: str | Path) -> dict:
     return row
 
 
-def run_video(folder: str | Path) -> None | Path:
-    """
-    The video to judge a run by, in its folder: raw | test when there is one
-    (a test or a sweep's baseline), else the test alone. `None` without one.
-    """
-    videos = [
-        path
-        for path in sorted(Path(folder).glob("*_test.*"))
-        if path.suffix in (".avi", ".mp4")
-    ]
-    both = [path for path in videos if path.stem.endswith("_raw_test")]
-
-    return (both or videos or [None])[0]
-
-
 def select(table: pd.DataFrame, **where: float) -> list[str]:
     """
     The runs of `table` with the settings in `where` (`stride`, `overlap`,

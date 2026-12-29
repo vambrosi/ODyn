@@ -2,8 +2,8 @@
 `odyn.app.curation_window`, offscreen: the ROIs of a group curated on
 candidates drawn by hand (`test_segmentation.drawn_candidates`), with clicks,
 sliders and keys, undo, the card of the selected cell, the shortcuts card,
-and the draft kept on this computer. Opening it from the QC page is tested in
-`test_app_gui.py`.
+and the draft it hands over to keep. Opening it from the QC page is tested
+in `test_app_gui.py`.
 """
 
 import os
@@ -26,8 +26,10 @@ try:
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
 
+from odyn.app import cache  # noqa: E402
 from odyn.app.canvas import COLORS, outline  # noqa: E402
 from odyn.app.curation_window import (  # noqa: E402
+    DRAFT_VERSION,
     LEGEND,
     CurationWindow,
     count_lines,
@@ -57,12 +59,22 @@ def files(folder, found=None):
 
 
 def opened(app, folder, mean=None, candidates=None, submit=None) -> CurationWindow:
-    """The window on the files in `folder`, once they are read."""
+    """
+    The window on the files in `folder`, once they are read, with the draft
+    it hands over kept in `draft.json` there, as the QC page keeps it.
+    """
     if mean is None:
         mean, candidates = files(folder)
 
+    draft = folder / "draft.json"
     window = CurationWindow(
-        "20260304/m1/e1", 1, mean, candidates, folder / "draft.json", submit=submit
+        "20260304/m1/e1",
+        1,
+        mean,
+        candidates,
+        submit=submit,
+        draft=cache.read_draft(draft, DRAFT_VERSION),
+        keep=lambda content: cache.write_draft(draft, DRAFT_VERSION, [None], content),
     )
     window.show()
     window.loader.wait()
@@ -535,6 +547,29 @@ def test_the_draft_is_kept_here_and_picked_up_again(app, tmp_path):
     other.close()
 
 
+def test_the_draft_goes_to_the_page_once_changed(app, tmp_path):
+    from odyn.segmentation import fingerprint
+
+    mean, candidates = files(tmp_path)
+    kept = []
+    window = CurationWindow("20260304/m1/e1", 1, mean, candidates, keep=kept.append)
+    window.show()
+    window.loader.wait()
+    app.processEvents()
+    app.processEvents()
+
+    window.save_draft()
+    assert kept == []  # nothing done: no draft
+
+    window.click(24, 41)
+    window.save_draft()
+    edits = window.curation.edits.as_json()
+    window.close()  # the same as handed over: not again
+
+    assert kept == [{"candidates": fingerprint(drawn_candidates()), "edits": edits}]
+    assert not list(tmp_path.glob("*.json"))  # the window writes no file
+
+
 def test_without_candidates_the_window_says_how_to_make_them(app, tmp_path):
     mean, candidates = tmp_path / "mean.tif", tmp_path / "cells.h5"
     window = opened(app, tmp_path, mean, candidates)
@@ -578,12 +613,10 @@ def test_submit_hands_the_rois_as_they_stand_to_the_page(app, tmp_path):
 
 def test_with_no_draft_the_window_starts_from_the_rois_submitted_last(app, tmp_path):
     import dataclasses
-    import os
 
     from datetime import datetime
 
-    from odyn.app.curation_window import DRAFT_VERSION, write_draft
-    from odyn.segmentation import Curation, curated_name
+    from odyn.segmentation import Curation, curated_name, fingerprint
 
     mean, candidates = files(tmp_path)
     found = drawn_candidates()
@@ -611,10 +644,10 @@ def test_with_no_draft_the_window_starts_from_the_rois_submitted_last(app, tmp_p
     window.close()
 
     # A draft kept here wins, with a word on the ROIs submitted since
-    draft = tmp_path / "draft.json"
-    write_draft(draft, found, Edits(threshold=-1.0))
-    before = datetime(2026, 11, 1).timestamp()
-    os.utime(draft, (before, before))
+    edits = {"candidates": fingerprint(found), "edits": Edits(threshold=-1.0).as_json()}
+    # Kept before alice submitted
+    kept = edits | {"saved_at": "2026-11-01T09:00:00"}
+    cache.write_draft(tmp_path / "draft.json", DRAFT_VERSION, [None], kept)
     window = opened(app, tmp_path, mean, candidates)
     assert window.curation.edits.threshold == -1.0
     assert window.line.text() == (

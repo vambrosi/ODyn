@@ -503,7 +503,7 @@ def _submit_group_job(
             name=f"odyn-{kind}-{project or 'main'}-g{group_id}",
             about=f"{what[:1].upper()}{what[1:]} of {where} for {user}",
             command="\n".join(shlex.join(step) for step in steps),
-            **(resources or {"time": config.whole_time, "disk_gb": 1}),
+            **(resources or {"time": config.whole_time, "scratch": False}),
         )
     )
     job_id = _sbatch([str(script)], dry_run)

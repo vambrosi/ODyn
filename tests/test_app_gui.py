@@ -1621,7 +1621,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
 
     # Nothing opens from the share: an experiment is downloaded first
     qc.tests_view.selectRow(0)
-    assert not qc.compare.isEnabled() and not qc.show_folder.isEnabled()
+    assert not qc.check.isEnabled() and not qc.show_folder.isEnabled()
     assert qc.download.isEnabled() and not qc.delete_local.isEnabled()
     qc.download.click()
     wait_until(lambda: qc.downloads is None)
@@ -1637,7 +1637,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert Path(opened[-1].toLocalFile()).name == top.name
 
     # The window: raw first, then the rigid run, then the other runs
-    qc.compare.click()
+    qc.check.click()
     assert len(qc.windows) == 1
     mcor = next(iter(qc.windows.values()))
     grid = mcor.grid
@@ -1669,7 +1669,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert not mcor.report_action.isEnabled()
 
     # Opened again, the same window comes up
-    qc.compare.click()
+    qc.check.click()
     assert list(qc.windows.values()) == [mcor]
 
     # The local copy goes (its window with it), the share's stays
@@ -1739,10 +1739,16 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     rois.loader.wait()
     QApplication.processEvents()
     assert (rois.mean, rois.candidates) == (mean, candidates)
-    assert rois.draft == cache.draft_path(main, group_id, "rois", "tester", base)
+    draft = cache.draft_path(main, group_id, "rois", "tester", base)
     assert not old.is_file()
-    assert json.loads(rois.draft.read_text())["since"] == rois.draft_since == [None]
+    assert json.loads(draft.read_text())["since"] == rois.draft["since"] == [None]
+    assert rois.draft["candidates"] == "x"
     assert f"cellpose --group {group_id}" in rois.canvas.message  # none yet
+
+    # What the window hands over is kept there, by the page
+    rois.keep({"candidates": "y", "edits": {"threshold": 1.0}})
+    kept = json.loads(draft.read_text())
+    assert kept["candidates"] == "y" and kept["since"] == [None]
 
     # Opened again, the same window comes up; closed, it goes
     qc.curate.click()
@@ -1758,7 +1764,7 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     )
     qc.reload()
     settle(window.context)
-    assert not rois.draft.is_file()
+    assert not draft.is_file()
     assert qc.segmentation["draft here"].tolist() == [""]
 
 
@@ -1950,9 +1956,9 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     wait_until(lambda: qc.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
-    qc.compare.click()
+    qc.check.click()
     mcor = next(iter(qc.windows.values()))
-    assert mcor.state.text() == "Status: ready to pick; raw check: done"
+    assert mcor.state.text() == "Status: ready to pick"
 
     # One run picked, never raw; another set aside first
     assert not mcor.pick_action.isEnabled()
@@ -1996,7 +2002,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     qc.reload()
     settle(window.context)
     assert qc.experiments["status"].tolist() == ["correcting with rigid"]
-    assert mcor.state.text().startswith("Status: correcting with rigid;")
+    assert mcor.state.text() == "Status: correcting with rigid"
 
     # Refused while a final correction has not ended
     final = cluster_folder(tmp_path / "data") / "mcor" / str(group_id) / "final-1.json"
@@ -2057,7 +2063,7 @@ def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
         "",
     ]
     qc.tests_view.selectRow(0)
-    assert not qc.download.isEnabled() and not qc.compare.isEnabled()
+    assert not qc.download.isEnabled() and not qc.check.isEnabled()
     assert qc.download_all.text() == "Download all"
 
 
@@ -2082,7 +2088,7 @@ def test_another_user_never_sees_the_rows_of_the_one_before(
     window.context.set_user("carol")
     assert qc.experiments.empty
     assert qc._model(qc.tests_view).rowCount() == 0
-    assert not qc.compare.isEnabled()
+    assert not qc.check.isEnabled()
     assert qc.who.text() == "Loading the to-do list of carol"
     settle(window.context)
     assert qc.experiments.empty
@@ -2185,10 +2191,10 @@ def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monke
     wait_until(lambda: qc.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
-    assert qc.compare.isEnabled()
+    assert qc.check.isEnabled()
 
     # Opened on the raw check; the tests say none finished
-    qc.compare.click()
+    qc.check.click()
     mcor = next(iter(qc.windows.values()))
     assert mcor.raw_action.isChecked()
     assert "No test run finished yet" in mcor.missing.text()
@@ -2249,7 +2255,7 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
         wait_until(lambda: qc.downloads is None)
         settle(window.context)
         qc.tests_view.selectRow(0)
-        qc.compare.click()
+        qc.check.click()
 
         return next(iter(qc.windows.values()))
 
@@ -2349,7 +2355,7 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
 
     def opened():
         qc.tests_view.selectRow(0)
-        qc.compare.click()
+        qc.check.click()
 
         return next(iter(qc.windows.values()))
 
@@ -2468,7 +2474,7 @@ def test_an_experiment_with_only_prepare_is_checked_and_run_again(
     wait_until(lambda: qc.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
-    qc.compare.click()
+    qc.check.click()
     mcor = next(iter(qc.windows.values()))
     assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
 

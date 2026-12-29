@@ -5,7 +5,9 @@ on the cluster, with the stand-in for caiman of `conftest`.
 """
 
 import hashlib
+import importlib
 import json
+import sys
 
 import numpy as np
 import pandas as pd
@@ -248,12 +250,25 @@ def test_prepare_keeps_the_reference_there(tmp_path, caiman):
     assert "input_reference_acq_ids" not in db.latest_calls("prepare_mcor").columns
 
 
-def test_prepare_after_an_old_whole_correction_keeps_its_files(tmp_path, caiman):
+def test_prepare_after_an_old_whole_correction_keeps_its_files(
+    tmp_path, caiman, monkeypatch
+):
+    from odyn.groups import Group
+    from odyn.utils import record_call
+
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
 
     # What a whole correction left before Prepare: the reference, the raw
-    # video of its test acquisitions, and both videos of every acquisition
+    # video of its test acquisitions, and the raw video of every acquisition
+    # with its black and white in the output of the call that wrote it
+    @record_call
+    def save_full_previews(self):
+        full = str(self.mcor_test_folder() / "full")
+        self.save_preview_movie(grid=["raw"], save_folder=full, size=0.5, title="raw")
+        self.set_output({"levels": list(self.preview_levels)})
+
+    monkeypatch.setattr(Group, "save_full_previews", save_full_previews, raising=False)
     group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
     tested = [int(i) for i in group.acquisitions.index[[1, 5]]]
     raw = group.mcor_test_folder() / "raw"
@@ -276,6 +291,26 @@ def test_prepare_after_an_old_whole_correction_keeps_its_files(tmp_path, caiman)
     assert prepared["raw"]["levels"] == levels["movie_levels"]
     full = group.latest_output("Group.save_full_previews")
     assert prepared["full"]["levels"] == full["levels"]
+
+
+def test_prepare_needs_no_caiman(tmp_path, monkeypatch):
+    # Where caiman is not installed, importing any of it fails
+    for name in ("caiman", "caiman.base", "caiman.base.movies", "caiman.paths"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+    db, group_id = a_loop(tmp_path, user="alice")
+    command = [str(tmp_path), "run-prepare", "--group", str(group_id)]
+    assert main([*command, "--user", "alice"]) == 0
+
+    # Every file written: the reference and both raw videos
+    folder = db.groups[group_id].mcor_test_folder()
+    prepared = json.loads((folder / "prepare.json").read_text())
+    assert (tmp_path / prepared["reference"]["file"]).is_file()
+    assert acquisitions_of(folder / prepared["raw"]["file"]) == prepared["acq_ids"]
+    assert len(acquisitions_of(folder / prepared["full"]["file"])) == 8
+
+    with pytest.raises(ImportError):  # the stand-in held
+        importlib.import_module("caiman")
 
 
 def test_prepare_on_long_acquisitions_reads_segments_of_them(tmp_path, caiman):

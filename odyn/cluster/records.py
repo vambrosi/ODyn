@@ -541,37 +541,6 @@ def groups_with_stale_traces(db: Database) -> list[tuple[int, str, int, str]]:
     return stale
 
 
-def groups_without_full_report(db: Database) -> list[tuple[int, str]]:
-    """
-    The groups whose correction is saved, aligned to a saved reference, but
-    with no report on every acquisition (`full/summary.csv`, see
-    `Group.full_report`): `(group_id, experiment folders)`.
-    """
-    from ..groups import FULL_FOLDER
-
-    corrected = set(db.mcor_files.index)
-    links = db.group_experiments
-    missing = []
-
-    for group_id in sorted(set(links.index)):
-        group = db.groups[int(group_id)]
-        acq_ids = set(group.acquisitions.index)
-
-        if not acq_ids or not acq_ids <= corrected:
-            continue
-
-        if not group._reference_path().is_file():
-            continue
-
-        if (group.mcor_test_folder() / FULL_FOLDER / "summary.csv").is_file():
-            continue
-
-        where = ", ".join(str(p) for p in group.experiments["exp_path"])
-        missing.append((int(group_id), where))
-
-    return missing
-
-
 def experiment_owner(db: Database, group_id: int) -> str:
     """
     Who added the experiment of `group_id` (the user of its `add_experiment`

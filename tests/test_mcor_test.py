@@ -952,29 +952,8 @@ def test_frame_correlations_match_the_reports(tmp_path):
     )
 
 
-def test_the_full_previews_share_the_raw_levels(tmp_path, monkeypatch):
-    from odyn.groups import Group
-
-    db, group_id = a_loop(tmp_path)
-    asked = []
-
-    def save_preview_movie(self, **kwargs):
-        asked.append(kwargs)
-        self.preview_levels = kwargs.get("levels") or (100.0, 900.0)
-        return Path(kwargs["save_folder"]) / f"G_{kwargs['grid'][0]}.avi"
-
-    monkeypatch.setattr(Group, "save_preview_movie", save_preview_movie)
-    paths = db.groups[group_id].save_full_previews(label="s128 (all)")
-
-    assert [a["grid"] for a in asked] == [["raw"], ["mcor"]]
-    assert [a["size"] for a in asked] == [0.5, 0.5]
-    assert asked[1]["levels"] == (100.0, 900.0) and asked[1]["title"] == "s128 (all)"
-    assert all(Path(a["save_folder"]).name == "full" for a in asked)
-    assert [p.name for p in paths] == ["G_raw.avi", "G_mcor.avi"]
-
-
 def test_the_raw_check_records_what_is_left_out(tmp_path):
-    from odyn.app.pane_qc import _raw_check_line
+    from odyn.app.pane_qc import _window_status
     from odyn.qc import latest_raw_checks
 
     db, group_id = a_loop(tmp_path)
@@ -997,11 +976,12 @@ def test_the_raw_check_records_what_is_left_out(tmp_path):
     checks = db.calls[db.calls["method_name"] == "Group.check_raw"]
     standing = {"call_id": int(checks.index[1]), "excluded": []}  # the second
     assert latest_raw_checks(db) == {group_id: standing}
-    assert [_raw_check_line(x) for x in (None, [], [3, 5])] == [
-        "not yet",
-        "done",
-        "done, 2 excluded",
-    ]
+
+    # Its window says how many it excluded, once done
+    row = {"status": "ready to pick", "checked": True, "excluded": [3, 5]}
+    assert _window_status(row) == "ready to pick; raw check: 2 excluded"
+    assert _window_status(row | {"excluded": []}) == "ready to pick"
+    assert _window_status(row | {"checked": False}) == "ready to pick"
 
 
 def test_an_approval_is_found_for_the_qc_page(tmp_path, caiman):

@@ -108,7 +108,6 @@ EXPERIMENT_COLUMNS = [
     "path",
     "group",
     "status",
-    "raw check",
     "runs",
     "local copy",
     "size",
@@ -119,6 +118,7 @@ EXPERIMENT_HIDDEN = [
     "folders",
     "bytes",
     "finished",
+    "checked",
     "excluded",
     "stopped",
     "correcting",
@@ -236,15 +236,16 @@ def my_experiments(
     `listing` to look at each folder once), in its order: its status (the
     step it is at, see `_progress`, from its jobs, its latest pick in
     `picks`, see `cluster.latest_picks`, and its latest approval in
-    `approvals`, see `latest_approvals`), its raw check (from `checks`, see
-    `latest_raw_checks`; the acquisitions excluded hidden in `excluded`),
-    how many of its test runs and final corrections finished, whether its
+    `approvals`, see `latest_approvals`), how many of its test runs and
+    final corrections finished, whether its
     files are downloaded (`local copy`: "no", "yes", "partly" or "newer on
     server") and how much downloading them copies (`size`). Hidden:
     `folder`, where its tests are; `folders`, those with files to download
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
     `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the rigid run first; `stopped`, its jobs to run again; `closed`
+    share), the rigid run first; `checked`, whether its raw check is done
+    (from `checks`, see `latest_raw_checks`) and `excluded`, the
+    acquisitions it excluded; `stopped`, its jobs to run again; `closed`
     and `at`, the steps of its window (see `_progress`); `since`, for each
     step of its window, the recorded claims a draft of it follows (the call
     ids of its raw check that stands, from `raw_check_ids`, of its pick,
@@ -303,7 +304,6 @@ def my_experiments(
                 "user": jobs["user"].iloc[0],
                 "path": jobs["path"].iloc[0],
                 "status": status,
-                "raw check": _raw_check_line((checks or {}).get(int(group_id))),
                 "runs": ", ".join(counts),
                 "local copy": local,
                 "size": cache.human_size(size) if folders else "",
@@ -313,6 +313,7 @@ def my_experiments(
                 "folders": [str(folder) for folder in folders],
                 "bytes": size,
                 "finished": finished,
+                "checked": int(group_id) in (checks or {}),
                 "excluded": list((checks or {}).get(int(group_id)) or []),
                 "stopped": [
                     (str(run["job"]), str(run["run"])) for _, run in stopped.iterrows()
@@ -348,14 +349,6 @@ def group_column(added: pd.DataFrame, experiments: pd.DataFrame) -> list:
         found.append(ids[0] if len(ids) == 1 else ", ".join(map(str, ids)))
 
     return found
-
-
-def _raw_check_line(excluded: None | list[int]) -> str:
-    """`not yet`, `done`, or `done, 2 excluded`."""
-    if excluded is None:
-        return "not yet"
-
-    return f"done, {len(excluded)} excluded" if excluded else "done"
 
 
 def _value(value):
@@ -647,7 +640,6 @@ CLAIMED = {
     "pick": "{run} picked by {user}, waiting for the cluster",
     "again": "run again by {user}, waiting for the cluster",
 }
-WAITING_NOTE = " (waiting for the cluster)"
 
 
 def with_claims(
@@ -655,10 +647,10 @@ def with_claims(
 ) -> pd.DataFrame:
     """
     `experiments` with the decisions `claimed` (`odyn.claims.pending_claims`)
-    in their status and raw check: decided, waiting for the cluster, or
-    refused by it (and why).
+    in their status (and a raw check in its exclusions): decided, waiting
+    for the cluster, or refused by it (and why).
     """
-    status, raw_check = list(experiments["status"]), list(experiments["raw check"])
+    status, checked = list(experiments["status"]), list(experiments["checked"])
     excluded = list(experiments["excluded"])
 
     for index, group_id in enumerate(experiments["group_id"]):
@@ -679,16 +671,14 @@ def with_claims(
 
         if "raw" in mine:
             excluded[index] = list(mine["raw"].get("excluded") or [])
-            raw_check[index] = _raw_check_line(excluded[index]) + WAITING_NOTE
+            checked[index] = True
 
         for step, text in CLAIMED.items():
             if step in mine:
                 status[index] = text.format(**mine[step])
                 break
 
-    return experiments.assign(
-        status=status, **{"raw check": raw_check}, excluded=excluded
-    )
+    return experiments.assign(status=status, checked=checked, excluded=excluded)
 
 
 def segmentation_rows(
@@ -968,8 +958,8 @@ class QcPane(QWidget):
         self.delete_local.clicked.connect(self._delete_local)
         self.show_folder = QPushButton("Show folder")
         self.show_folder.clicked.connect(self._show_folder)
-        self.compare = QPushButton("Compare tests")
-        self.compare.clicked.connect(self._compare)
+        self.check = QPushButton("Check")
+        self.check.clicked.connect(self._check)
         self.run_again = QPushButton("Run again")
         self.run_again.clicked.connect(self._run_again)
         self.hide_approved = self._hide_box("Hide approved (ROIs in the next tab)")
@@ -982,7 +972,7 @@ class QcPane(QWidget):
                 self.delete_local,
                 self.show_folder,
                 self.run_again,
-                self.compare,
+                self.check,
             ],
             left=self.hide_approved,
         )
@@ -1014,7 +1004,7 @@ class QcPane(QWidget):
         progress.addWidget(self.cancel_download)
         self.tests_view.parentWidget().layout().insertLayout(1, progress)
         self._show_download(False)
-        self.tests_view.doubleClicked.connect(self._compare)
+        self.tests_view.doubleClicked.connect(self._check)
 
         for view in (
             self.queue_view,
@@ -1386,7 +1376,7 @@ class QcPane(QWidget):
         tip = "" if one else " (download it first)"
         self.show_folder.setEnabled(one)
         self.show_folder.setStatusTip("Open the experiment's test folder" + tip)
-        # A test run to compare, or the full run to check (no run yet)
+        # Something to check: a finished test run, or the raw video of `full/`
         ready = one and (
             bool(len(picked[0][1]["finished"]))
             or str(Path(picked[0][1]["folder"]) / FULL_FOLDER)
@@ -1399,9 +1389,9 @@ class QcPane(QWidget):
             if stopped
             else "Run stopped jobs again (none stopped)"
         )
-        self.compare.setEnabled(ready)
-        self.compare.setStatusTip(
-            "Check the full run, and compare the raw video and each test"
+        self.check.setEnabled(ready)
+        self.check.setStatusTip(
+            "Open the raw check, tests and final check"
             + (tip or ("" if ready else " (once Prepare finished)"))
         )
         row = self._selected(self.segmentation_view, self.segmentation_shown)
@@ -1425,11 +1415,11 @@ class QcPane(QWidget):
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
             self.context.status.emit(f"Could not open {folder}")
 
-    def _compare(self, *_) -> None:
-        """Open the selected experiment's window, from its local copy."""
+    def _check(self, *_) -> None:
+        """Open the window of the selected experiment, from its local copy."""
         picked = self._picked()
 
-        if len(picked) != 1 or not self.compare.isEnabled():
+        if len(picked) != 1 or not self.check.isEnabled():
             return
 
         label, row = picked[0]
@@ -1488,10 +1478,12 @@ class QcPane(QWidget):
         path = cache.draft_path(
             self.main_folder, group_id, DRAFT_STEPS[step], user, self.context.cache_base
         )
-        since = rows.iloc[0]["since"][step]
+        self._write_draft(path, CHECK_DRAFT_VERSION, rows.iloc[0]["since"][step], draft)
 
+    def _write_draft(self, path: Path, version: int, since, draft: dict) -> None:
+        """Keep `draft` at `path` (see `cache.write_draft`), or say why not."""
         try:
-            cache.write_draft(path, CHECK_DRAFT_VERSION, since, draft)
+            cache.write_draft(path, version, since, draft)
         except OSError as error:
             self.context.status.emit(f"Could not keep the draft here: {error}")
 
@@ -1528,12 +1520,14 @@ class QcPane(QWidget):
         if since is not None:
             cache.move_draft(here / draft_name(group_id, user), draft, since)
 
+        # Made while the latest ROIs are being recorded, a draft follows none
+        # (deleted once they are)
+        noted = [None] if since is None else since
         window = CurationWindow(
             label,
             group_id,
             mean,
             candidates,
-            draft,
             submit=lambda curated, counts: self._submit_rois(
                 group_id, label, curated, counts
             ),
@@ -1545,7 +1539,10 @@ class QcPane(QWidget):
                 else None
             ),
             first_step=TRACES_STEP if row["traced"] else CURATE_STEP,
-            draft_since=[None] if since is None else since,
+            draft=cache.read_draft(draft, DRAFT_VERSION, since),
+            keep=lambda content: self._write_draft(
+                draft, DRAFT_VERSION, noted, content
+            ),
         )
         window.closed.connect(lambda: self.curations.pop(group_id, None))
         self.curations[group_id] = window
@@ -1692,7 +1689,7 @@ class QcPane(QWidget):
             f"leaving out acquisitions {listed}" if listed else "every acquisition"
         )
 
-        if row["raw check"] == "not yet":
+        if not row["checked"]:
             leaving += " (the raw check is not finished)"
 
         if not self.context.confirm(
@@ -2084,5 +2081,10 @@ class QcPane(QWidget):
 
 
 def _window_status(row: pd.Series) -> str:
-    """The experiment status for its window: its status and raw check."""
-    return f"{row['status']}; raw check: {row['raw check']}"
+    """
+    The experiment status for its window, with how many acquisitions the
+    raw check excluded.
+    """
+    count = len(row["excluded"]) if row["checked"] else 0
+
+    return row["status"] + (f"; raw check: {count} excluded" if count else "")
