@@ -334,6 +334,7 @@ def test_a_filtered_run_filters_the_reference_too(tmp_path, caiman):
     group.prepare_mcor(test_acqs=4)
     base = group.test_motion_correction(movie=False)
     reference = reference_of(base)
+    assert "min_mov" not in caiman["settings"]  # caiman finds its offset
 
     folder = group.test_motion_correction(
         pw_rigid=True,
@@ -347,9 +348,10 @@ def test_a_filtered_run_filters_the_reference_too(tmp_path, caiman):
     )
 
     # caiman filters the frames itself; the reference it gets is filtered
-    # here, and its shifts are OpenCV's (it refuses the filter otherwise)
+    # here, and its shifts are OpenCV's (it refuses the filter otherwise).
+    # No offset, which caiman would take off frames it never added it to
     settings = caiman["settings"]
-    assert settings["shifts_opencv"] is True
+    assert settings["shifts_opencv"] is True and settings["min_mov"] == 0
     assert settings["gSig_filt"][0] == settings["gSig_filt"][1] >= 1
     np.testing.assert_allclose(caiman["template"], reference - reference.mean())
 

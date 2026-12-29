@@ -2353,7 +2353,10 @@ class Group(CallRecorder):
         # aligning it and takes it off after, finding it in the first file it is
         # given. The batches after the first are given the first's, as one run
         # on every file would have, or rounding makes them differ slightly.
-        min_mov = None
+        # With a filter caiman shifts the frame as read, without the offset,
+        # and still takes it off (1.13.3), which would lower the whole movie:
+        # no offset then (the shifts are the same with or without it).
+        min_mov = 0.0 if "gSig_filt" in settings else None
         self.clipped_values = self.saved_values = 0
 
         # Every frame's shift and match with the reference, for the full run
