@@ -20,6 +20,11 @@ not videos), and Submit there to hand them to the cluster; a page of the
 same window shows their traces, which someone then marks as checked (the
 window opens on that page once there are traces).
 
+What a person does in a check and has not claimed yet is kept on this
+computer as a draft of the step, for each user (`cache.draft_path`): written
+from the windows, read when they open, and deleted once the cluster records
+a claim of the step (`cache.drop_stale_drafts`, at each reload).
+
 Hide done, on by default, keeps the approved experiments out of the motion
 correction tab, and those with their traces checked out of the segmentation
 one. The page opens on the first tab with rows; once a tab is picked,
@@ -85,6 +90,7 @@ from .curation_window import (
     draft_name,
 )
 from ..drafts.draft import Draft
+from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import RAW_STEP, McorWindow, Run
 from .models import FrameModel, fit_columns, sortable
 from .style import text_style
@@ -118,8 +124,13 @@ EXPERIMENT_HIDDEN = [
     "correcting",
     "closed",
     "at",
+    "since",
     "user",
 ]
+
+# The claim of each step of the motion correction window (`RAW_STEP`,
+# `TESTS_STEP`, `FINAL_STEP`), which names its draft
+DRAFT_STEPS = ("raw", "pick", "approve")
 
 # A job's states once it ended without finishing (`squeue`'s and ours)
 STOPPED_STATES = ("stopped", "failed", "timeout", "cancelled", "out_of_memory")
@@ -149,7 +160,14 @@ SEGMENTATION_COLUMNS = [
     "curated at",
     "draft here",
 ]
-SEGMENTATION_HIDDEN = ["group_id", "user", "curatable", "traced", "checkable"]
+SEGMENTATION_HIDDEN = [
+    "group_id",
+    "user",
+    "curatable",
+    "traced",
+    "checkable",
+    "since",
+]
 
 # How far the segmentation of an approved experiment is (`segmentation_status`)
 FINDING = "finding candidates"
@@ -211,6 +229,7 @@ def my_experiments(
     checks: None | dict[int, list[int]] = None,
     approvals: None | dict[int, dict] = None,
     listing: None | Listing = None,
+    raw_check_ids: None | dict[int, int] = None,
 ) -> pd.DataFrame:
     """
     One row per experiment of `tests` (from `my_tests`, with the same
@@ -226,7 +245,10 @@ def my_experiments(
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
     `finished`, its finished test runs (as `Run`s, with folders on the
     share), the rigid run first; `stopped`, its jobs to run again; `closed`
-    and `at`, the steps of its window (see `_progress`).
+    and `at`, the steps of its window (see `_progress`); `since`, for each
+    step of its window, the recorded claims a draft of it follows (the call
+    ids of its raw check that stands, from `raw_check_ids`, of its pick,
+    and of its approval; see `cache.write_draft`).
     """
     listing = listing or Listing()
     rows = []
@@ -238,6 +260,8 @@ def my_experiments(
         done = runs[runs["state"] == "finished"]
         stopped = jobs[jobs["state"].isin(STOPPED_STATES)]
         pick = (picks or {}).get(int(group_id))
+        picked = None if pick is None else pick["call_id"]
+        checked = (raw_check_ids or {}).get(int(group_id))
         approved = (approvals or {}).get(int(group_id), {}).get("call_id")
         status, closed, at = _progress(
             jobs,
@@ -297,6 +321,7 @@ def my_experiments(
                 "correcting": bool((~finals["state"].isin(ENDED)).any()),
                 "closed": closed,
                 "at": at,
+                "since": [[checked, approved], [picked, approved], [picked, approved]],
             }
         )
 
@@ -592,7 +617,8 @@ def qc_view(
         return {int(group): value for group, value in summary[name].items()}
 
     # A raw check claimed counts as done: the steps after it open at once
-    checks = by_group("raw_checks") | {
+    raw_checks = by_group("raw_checks")
+    checks = {group: check["excluded"] for group, check in raw_checks.items()} | {
         group: list(found.get("excluded") or [])
         for (group, step), found in (claimed or {}).items()
         if step == "raw" and not found.get("failed")
@@ -605,6 +631,7 @@ def qc_view(
         checks,
         by_group("approvals"),
         listing,
+        {group: check["call_id"] for group, check in raw_checks.items()},
     )
     name = summary["users"].get(user) or user
     experiments = with_claims(experiments, claimed or {})
@@ -678,11 +705,13 @@ def segmentation_rows(
     (`segmentation_status`, or the ROIs or the check of their traces
     `claimed` and not recorded yet), how
     many ROIs were recorded, by whom and when, and whether this computer has
-    a draft of `user` (beside where `base` keeps copies). Hidden: `group_id`,
+    a draft of `user` (beside where `base` keeps copies; one made before ROIs
+    recorded since is deleted, see `cache.read_draft`). Hidden: `group_id`,
     `user` (whose the experiment is), `curatable` (whether Curate ROIs
-    opens on it), `traced` (whether on its traces), and `checkable`
-    (whether they can be marked as checked, none claimed yet). Reads only
-    this computer's disk.
+    opens on it), `traced` (whether on its traces), `checkable` (whether
+    they can be marked as checked, none claimed yet), and `since`, the
+    recorded ROIs a draft follows (`None` while not known: the latest are
+    being recorded, or failed). Reads only this computer's disk.
     """
     approvals = {int(group): found for group, found in summary["approvals"].items()}
     picks = {int(group): found for group, found in summary["picks"].items()}
@@ -720,7 +749,19 @@ def segmentation_rows(
         first = str(row["path"]).split(", ")[0]
         _, candidates = group_files(main_folder, first, group_id)
         here = cache.local_folder(main_folder, candidates.parent, base)
-        draft = here / draft_name(group_id, user or get_user())
+        who = user or get_user()
+        recorded = steps.get("rois")
+
+        if recorded is None:
+            since = [None]
+        else:
+            since = [recorded["call_id"]] if recorded["state"] == "done" else None
+
+        # Read with the ROIs recorded, which delete a draft made before them
+        draft = cache.draft_path(main_folder, group_id, "rois", who, base)
+        kept = cache.read_draft(draft, DRAFT_VERSION, since) is not None
+        kept = kept or (here / draft_name(group_id, who)).is_file()
+
         rows.append(
             {
                 "path": row["path"],
@@ -729,12 +770,13 @@ def segmentation_rows(
                 "ROIs": count,
                 "curated by": "" if rois is None else rois["user"],
                 "curated at": "" if rois is None else rois["called_at"][:16],
-                "draft here": "yes" if draft.is_file() else "",
+                "draft here": "yes" if kept else "",
                 "group_id": group_id,
                 "user": row["user"],
                 "curatable": curatable,
                 "traced": traced,
                 "checkable": checkable,
+                "since": since,
             }
         )
 
@@ -1196,6 +1238,21 @@ class QcPane(QWidget):
                     _window_status(row), row["closed"], int(row["at"])
                 )
 
+        self._drop_stale_drafts(user or get_user())
+
+    def _drop_stale_drafts(self, user: str) -> None:
+        """
+        Delete the drafts of `user` of the motion correction checks made
+        before a claim the view shows as recorded since (in `since`). Those
+        of the ROIs go as the segmentation rows are made.
+        """
+        since = {
+            (int(row["group_id"]), step): claims
+            for _, row in self.experiments.iterrows()
+            for step, claims in zip(DRAFT_STEPS, row["since"])
+        }
+        cache.drop_stale_drafts(self.main_folder, user, since, self.context.cache_base)
+
     def _show_rows(self) -> None:
         """
         The experiments and their segmentation in their tables, the done ones
@@ -1388,6 +1445,16 @@ class QcPane(QWidget):
             replace(run, folder=cache.local_folder(self.main_folder, run.folder, base))
             for run in row["finished"]
         ]
+        group_id, user = int(row["group_id"]), self.context.user or get_user()
+        drafts = {}
+
+        for step, (name, since) in enumerate(zip(DRAFT_STEPS, row["since"])):
+            path = cache.draft_path(self.main_folder, group_id, name, user, base)
+            found = cache.read_draft(path, CHECK_DRAFT_VERSION, since)
+
+            if found is not None:
+                drafts[step] = found
+
         window = McorWindow(
             label,
             self._local(row),
@@ -1400,20 +1467,42 @@ class QcPane(QWidget):
             why_closed=row["closed"],
             at=int(row["at"]),
             saved_folder=saved_folder(self.main_folder, row["path"]),
+            drafts=drafts,
+            keep=lambda step, draft: self._keep(group_id, user, step, draft),
         )
         window.set_status(_window_status(row))
         window.closed.connect(lambda: self.windows.pop(key, None))
         self.windows[key] = window
         window.show()
 
+    def _keep(self, group_id: int, user: str, step: int, draft: dict) -> None:
+        """
+        Keep the `draft` of `user` for `step` of the motion correction window
+        of group `group_id`, as made after the claims recorded now.
+        """
+        rows = self.experiments[self.experiments["group_id"] == group_id]
+
+        if rows.empty:  # another user picked since
+            return
+
+        path = cache.draft_path(
+            self.main_folder, group_id, DRAFT_STEPS[step], user, self.context.cache_base
+        )
+        since = rows.iloc[0]["since"][step]
+
+        try:
+            cache.write_draft(path, CHECK_DRAFT_VERSION, since, draft)
+        except OSError as error:
+            self.context.status.emit(f"Could not keep the draft here: {error}")
+
     def _curate(self, *_) -> None:
         """
         Open the ROI curation window of the experiment selected in the
         segmentation tab, on the candidates and mean image on the share, with
-        the draft of this user kept here (beside where its files would be
-        copied), and its traces from the share too, on their page: shown
-        first once there are traces to check or checked, and with a way to
-        mark them as checked while they wait for it.
+        the draft of this user kept here (`cache.draft_path`), and its traces
+        from the share too, on their page: shown first once there are traces
+        to check or checked, and with a way to mark them as checked while they
+        wait for it.
         """
         row = self._selected(self.segmentation_view, self.segmentation_shown)
 
@@ -1429,16 +1518,22 @@ class QcPane(QWidget):
 
         first = str(row["path"]).split(", ")[0]
         mean, candidates = group_files(self.main_folder, first, group_id)
-        here = cache.local_folder(
-            self.main_folder, candidates.parent, self.context.cache_base
-        )
+        base = self.context.cache_base
+        here = cache.local_folder(self.main_folder, candidates.parent, base)
         user = self.context.user or get_user()
+        draft = cache.draft_path(self.main_folder, group_id, "rois", user, base)
+        since = row["since"]
+
+        # A draft beside the copy of the candidates goes with the others
+        if since is not None:
+            cache.move_draft(here / draft_name(group_id, user), draft, since)
+
         window = CurationWindow(
             label,
             group_id,
             mean,
             candidates,
-            here / draft_name(group_id, user),
+            draft,
             submit=lambda curated, counts: self._submit_rois(
                 group_id, label, curated, counts
             ),
@@ -1450,6 +1545,7 @@ class QcPane(QWidget):
                 else None
             ),
             first_step=TRACES_STEP if row["traced"] else CURATE_STEP,
+            draft_since=[None] if since is None else since,
         )
         window.closed.connect(lambda: self.curations.pop(group_id, None))
         self.curations[group_id] = window

@@ -994,7 +994,9 @@ def test_the_raw_check_records_what_is_left_out(tmp_path):
         group.check_raw(exclude_acq_ids=[9999])
 
     assert group.raw_exclusions() == []
-    assert latest_raw_checks(db) == {group_id: []}
+    checks = db.calls[db.calls["method_name"] == "Group.check_raw"]
+    standing = {"call_id": int(checks.index[1]), "excluded": []}  # the second
+    assert latest_raw_checks(db) == {group_id: standing}
     assert [_raw_check_line(x) for x in (None, [], [3, 5])] == [
         "not yet",
         "done",

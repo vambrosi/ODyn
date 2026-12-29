@@ -16,7 +16,8 @@ corrections (and raw and final means) in.
   all go, changing nothing else. `star_focused` marks them (the star stays
   in every view); `set_aside_focused` hides them (Hide), into a strip under
   the grid in the order hidden, and `bring_back` puts the last one (or a
-  clicked one) back. `show_focused_only` shows the tiles focused at that
+  clicked one) back; `mark` puts stars and hidden tiles back as a draft
+  kept them. `show_focused_only` shows the tiles focused at that
   moment, a narrower view each time, until `show_all`; a double click
   shows its tile alone (`show_only`). The buttons and keys for these are
   the window's (`mcor_window`), which calls the focus the selection.
@@ -912,6 +913,26 @@ class VideoGrid(QWidget):
 
         self._lay_out()
         self._changed()
+
+    def mark(self, starred: Sequence[str] = (), aside: Sequence[str] = ()) -> None:
+        """
+        Star the tiles of the videos named in `starred`, and set aside those
+        named in `aside`, in that order (as a draft keeps them). Names of no
+        tile are left out.
+        """
+        tiles = {tile.video.name: tile for tile in self.tiles}
+
+        for name in starred:
+            if name in tiles:
+                tiles[name].starred = True
+                tiles[name].update()
+
+        self.aside = [tiles[name] for name in dict.fromkeys(aside) if name in tiles]
+
+        for tile in self.aside:
+            tile.set_focused(False)
+
+        self._lay_out()
 
     def bring_back(self, tile: None | VideoTile = None) -> None:
         """Put `tile` back in play: the last one set aside by default."""

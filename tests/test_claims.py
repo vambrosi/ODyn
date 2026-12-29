@@ -56,7 +56,7 @@ def test_the_tick_records_each_claim_as_its_author(tmp_path, monkeypatch):
 
     apply_claims(tmp_path, None, report)
 
-    assert latest_raw_checks(db) == {group_id: [2]}
+    assert latest_raw_checks(db)[group_id]["excluded"] == [2]
     calls = db.calls
     assert calls.loc[calls["method_name"] == "Group.check_raw", "user"].tolist() == [
         "alice"

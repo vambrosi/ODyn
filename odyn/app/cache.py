@@ -14,6 +14,13 @@ Only a test's own files are copied, not the folders inside it (a sweep's
 runs, each downloaded on its own), and not its large ones
 (`side_by_side.tif`, `shifts.npz`).
 
+The drafts of the QC steps a person works through (the raw check, the
+tests, the final check, the ROI curation) are kept beside the copies, in
+`drafts/` (`draft_path`), so deleting a copy keeps them. One per group,
+step and user, each notes the recorded claims it follows (`since`, the ids
+of the calls that recorded them): once the cluster records another claim,
+the draft is out of date and deleted (`read_draft`, `drop_stale_drafts`).
+
 No Qt in here: the QC page calls it off the database thread.
 """
 
@@ -22,14 +29,19 @@ from __future__ import annotations
 import hashlib
 import os
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 
 from ..drafts.draft import FOLDER_NAME
 from ..qc import Listing, _scan
-from ..shared import atomic_write
+from ..shared import atomic_write, read_json, write_json
 
 CACHE_FOLDER = "cache"
+DRAFTS_FOLDER = "drafts"
+
+# A draft is written once the changes pause this long
+DRAFT_DELAY_MS = 500
 
 # How much a download copies at a time, between two progress reports
 CHUNK_BYTES = 4 * 1024 * 1024
@@ -191,6 +203,105 @@ def delete(main_folder: str | Path, folder: str | Path, base=None) -> int:
             break
 
     return freed
+
+
+def draft_path(
+    main_folder: str | Path, group_id: int, step: str, user: str, base=None
+) -> Path:
+    """
+    Where the draft of `user` for `step` of group `group_id` is kept (a
+    step of `odyn.claims.STEPS`: `raw`, `pick`, `approve`, `rois`).
+    """
+    name = f"g{int(group_id)}-{step}-{user}.json"
+
+    return cache_root(main_folder, base) / DRAFTS_FOLDER / name
+
+
+def write_draft(path: Path, version: int, since: Sequence, content: dict) -> None:
+    """
+    Keep `content`, of shape `version`, as the draft at `path`, made after
+    the recorded claims `since` (see the module description).
+    """
+    stamp = datetime.now().isoformat(timespec="seconds")
+    write_json(
+        path, {"version": version, "since": list(since), "saved_at": stamp, **content}
+    )
+
+
+def read_draft(path: Path, version: int, since: None | Sequence = None) -> None | dict:
+    """
+    The draft at `path`, or `None`: none there, unreadable, or of another
+    shape than `version` (left as it is). Given `since`, a draft that
+    follows other recorded claims is deleted: a claim recorded since wins.
+    """
+    try:
+        content = read_json(path)
+    except (OSError, ValueError):
+        return None
+
+    if not isinstance(content, dict) or content.get("version") != version:
+        return None
+
+    if since is not None and content.get("since") != list(since):
+        path.unlink(missing_ok=True)
+        return None
+
+    return content
+
+
+def drop_stale_drafts(
+    main_folder: str | Path,
+    user: str,
+    since: Mapping[tuple[int, str], None | Sequence],
+    base=None,
+) -> list[Path]:
+    """
+    Delete each draft of `user` that follows other recorded claims than
+    `since` has for its group and step (`None`: not known now, kept).
+    Returns those deleted. One listing of the drafts folder, and a read per
+    draft.
+    """
+    folder = cache_root(main_folder, base) / DRAFTS_FOLDER
+
+    try:
+        here = {entry.name for entry in os.scandir(folder)}
+    except OSError:  # no draft yet
+        return []
+
+    deleted = []
+
+    for (group_id, step), claims in since.items():
+        path = draft_path(main_folder, group_id, step, user, base)
+
+        if claims is None or path.name not in here:
+            continue
+
+        try:
+            content = read_json(path)
+        except (OSError, ValueError):
+            continue
+
+        if isinstance(content, dict) and content.get("since") != list(claims):
+            path.unlink(missing_ok=True)
+            deleted.append(path)
+
+    return deleted
+
+
+def move_draft(old: Path, new: Path, since: Sequence) -> None:
+    """
+    Move a draft kept at `old` to `new`, as made after the recorded claims
+    `since`. A draft at `new` already is the newer: `old` is only deleted.
+    """
+    try:
+        content = read_json(old)
+    except (OSError, ValueError):
+        return
+
+    if isinstance(content, dict) and not new.is_file():
+        write_json(new, {**content, "since": list(since)})
+
+    old.unlink(missing_ok=True)
 
 
 def cache_folder(base: None | Path = None) -> Path:

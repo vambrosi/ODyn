@@ -57,7 +57,7 @@ QC_FILE = "qc.json"
 
 # Bumped when the view file changes shape: an app that finds another version
 # builds the view itself instead of misreading it
-QC_VERSION = 4
+QC_VERSION = 5
 
 # The calls that add recordings, the kind each adds, and the output key listing
 # the ids it added
@@ -416,10 +416,10 @@ def _run_numbers(folder: Path, files: dict[str, tuple[int, float]]) -> dict:
     return _NUMBERS[key]
 
 
-def latest_raw_checks(db) -> dict[int, list[int]]:
+def latest_raw_checks(db) -> dict[int, dict]:
     """
     The raw check of each group that stands (`groups.raw_check_standing`):
-    the acquisitions it excluded.
+    its `call_id` and the acquisitions `excluded`.
     """
     calls = db.calls
 
@@ -433,11 +433,7 @@ def latest_raw_checks(db) -> dict[int, list[int]]:
         for group_id, rows in calls.groupby("group_id")
     }
 
-    return {
-        group_id: excluded
-        for group_id, excluded in found.items()
-        if excluded is not None
-    }
+    return {group_id: check for group_id, check in found.items() if check is not None}
 
 
 def my_missing(db, mine: pd.DataFrame) -> pd.DataFrame:

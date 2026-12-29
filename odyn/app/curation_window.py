@@ -48,14 +48,14 @@ basin and the image.
 The wheel zooms at the pointer and a drag pans. The outlines run along the
 edges of the pixels.
 
-The edits are kept on this computer as they are made (a draft, `draft`) and
-picked up when the window opens again on the same candidates. Without one,
-the window starts from the ROIs submitted last for the same candidates, if
-any, and else from the cells Cellpose keeps. Submit, at the foot of the bar,
-hands the ROIs as they stand (`Curated`) to the QC page, which writes them
-beside the candidates and claims them for the cluster, and Mark traces as
-checked hands it the traces file shown, whose check it claims; nothing else
-goes to the share from here. The candidates, the mean image and the ROIs
+The edits are kept on this computer as they are made (a draft, `draft`, see
+`cache`) and picked up when the window opens again on the same candidates.
+Without one, the window starts from the ROIs submitted last for the same
+candidates, if any, and else from the cells Cellpose keeps. Submit, at the
+foot of the bar, hands the ROIs as they stand (`Curated`) to the QC page,
+which writes them beside the candidates and claims them for the cluster, and
+Mark traces as checked hands it the traces file shown, whose check it
+claims; nothing else goes to the share from here. The candidates, the mean image and the ROIs
 submitted before are read from the share, off the main thread.
 """
 
@@ -110,8 +110,7 @@ from PySide6.QtWidgets import (
 from ..groups import newest_roi_traces
 from ..segmentation import FLOOR, THRESHOLD, Candidates, Curation, Edits
 from ..segmentation import curated_edits, curated_sets, fingerprint, read_candidates
-from ..shared import read_json, write_json
-from . import style
+from . import cache, style
 from .canvas import CellCanvas, gray8, levels16, outline
 from .symbols import icon
 from .traces_page import TracesPage
@@ -215,42 +214,37 @@ CARD_WIDTH_PX = 340
 CARD_MARGIN_PX = 12
 
 DRAFT_VERSION = 3
-DRAFT_DELAY_MS = 500  # a draft is written once the edits pause this long
 
 
 def draft_name(group_id: int, user: str) -> str:
-    """The file a draft of `user` for group `group_id` is kept in."""
+    """
+    The name of a draft of `user` for group `group_id` beside the local copy
+    of its candidates, which the QC page moves to `cache.draft_path`.
+    """
     return f"rois_group_{int(group_id)}_{user}.draft.json"
 
 
 def read_draft(path: Path, found: Candidates) -> None | Edits:
     """The edits in the draft at `path`, if it is one for `found`."""
+    content = cache.read_draft(path, DRAFT_VERSION)
+
     try:
-        content = read_json(path)
-
-        if content.get("version") != DRAFT_VERSION:
-            return None
-
-        if content.get("candidates") != fingerprint(found):
+        if content is None or content.get("candidates") != fingerprint(found):
             return None
 
         return Edits.from_json(content["edits"])
 
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return None
 
 
-def write_draft(path: Path, found: Candidates, edits: Edits) -> None:
-    """Keep `edits` on `found` at `path` (`read_draft` reads them back)."""
-    write_json(
-        path,
-        {
-            "version": DRAFT_VERSION,
-            "candidates": fingerprint(found),
-            "saved_at": datetime.now().isoformat(timespec="seconds"),
-            "edits": edits.as_json(),
-        },
-    )
+def write_draft(path: Path, found: Candidates, edits: Edits, since=()) -> None:
+    """
+    Keep `edits` on `found` at `path`, as made after the recorded ROIs
+    `since` (`read_draft` reads them back).
+    """
+    content = {"candidates": fingerprint(found), "edits": edits.as_json()}
+    cache.write_draft(path, DRAFT_VERSION, since, content)
 
 
 def _log_value(value: float, low: float, high: float, steps: int) -> int:
@@ -502,7 +496,8 @@ class CurationWindow(QWidget):
     main folder `main_folder` (of `project`, if any); without it there is
     none. Mark traces as checked calls `check_traces(path)` with the file
     shown there; without `check_traces` there is none. The window opens on
-    `first_step`. `closed` fires as the window closes.
+    `first_step`. The draft notes the recorded ROIs `draft_since` (see
+    `cache`). `closed` fires as the window closes.
     """
 
     closed = Signal()
@@ -520,6 +515,7 @@ class CurationWindow(QWidget):
         project: None | str = None,
         check_traces=None,
         first_step: int = CURATE_STEP,
+        draft_since=(),
     ):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
@@ -529,6 +525,7 @@ class CurationWindow(QWidget):
         self.group_id = int(group_id)
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = Path(draft)
+        self.draft_since = list(draft_since)
         self.submit = submit
         self.check_traces = check_traces
         self.main_folder = None if main_folder is None else Path(main_folder)
@@ -544,7 +541,7 @@ class CurationWindow(QWidget):
         self._card_sized = False  # as wide as its buttons need (`_size_card`)
 
         # The draft is written once the edits pause
-        self.saving = self._timer(DRAFT_DELAY_MS, self.save_draft)
+        self.saving = self._timer(cache.DRAFT_DELAY_MS, self.save_draft)
         # A threshold drag applies the latest position, not every one passed
         self.thresholding = self._timer(0, self._apply_threshold)
         # The area range applies once the typing or the arrows pause
@@ -1645,7 +1642,7 @@ class CurationWindow(QWidget):
             return  # nothing done: no draft
 
         try:
-            write_draft(self.draft, self.found, self.curation.edits)
+            write_draft(self.draft, self.found, self.curation.edits, self.draft_since)
         except OSError as error:
             self.say(f"Could not keep the draft here: {error}")
 

@@ -202,3 +202,92 @@ def test_a_download_tells_its_bytes_and_can_be_stopped(tmp_path, monkeypatch):
     local = cache.local_folder(main, folder, base)
     assert not list(local.glob(".*.partial"))
     assert cache.pending(main, folder, base) == [folder / "summary.csv"]
+
+
+def test_a_draft_is_kept_for_each_group_step_and_user(tmp_path):
+    from odyn.app import cache
+
+    main, base = tmp_path / "share", tmp_path / ".odyn"
+    path = cache.draft_path(main, 3, "raw", "alice", base)
+    assert path.parent == cache.cache_root(main, base) / "drafts"
+    others = {
+        cache.draft_path(main, 4, "raw", "alice", base),
+        cache.draft_path(main, 3, "pick", "alice", base),
+        cache.draft_path(main, 3, "raw", "bob", base),
+    }
+    assert path not in others and len(others) == 3
+
+    # Read back as written, with the recorded claims it follows
+    cache.write_draft(path, 1, [12, None], {"excluded": [5, 2]})
+    found = cache.read_draft(path, 1, [12, None])
+    assert (found["excluded"], found["since"], found["version"]) == (
+        [5, 2],
+        [12, None],
+        1,
+    )
+    assert cache.read_draft(path, 1)["excluded"] == [5, 2]
+    assert cache.read_draft(cache.draft_path(main, 4, "raw", "alice", base), 1) is None
+
+    # Of another shape: not read, and left as it is
+    assert cache.read_draft(path, 2, [12, None]) is None and path.is_file()
+
+    # Made before a claim recorded since: not read, and deleted
+    assert cache.read_draft(path, 1, [15, None]) is None and not path.is_file()
+
+
+def test_drafts_older_than_a_recorded_claim_are_deleted(tmp_path):
+    from odyn.app import cache
+
+    main, base = tmp_path / "share", tmp_path / ".odyn"
+    assert cache.drop_stale_drafts(main, "alice", {(1, "raw"): [None]}, base) == []
+
+    def draft(group_id, step, user, since):
+        path = cache.draft_path(main, group_id, step, user, base)
+        cache.write_draft(path, 1, since, {})
+
+        return path
+
+    current = draft(1, "raw", "alice", [10, None])
+    recorded = draft(1, "pick", "alice", [None, None])
+    unknown = draft(2, "rois", "alice", [7])
+    other_user = draft(1, "pick", "bob", [None, None])
+    not_shown = draft(3, "raw", "alice", [None, None])
+    since = {
+        (1, "raw"): [10, None],
+        (1, "pick"): [20, None],  # a pick recorded since
+        (1, "approve"): [20, None],  # no draft of it
+        (2, "rois"): None,  # being recorded: not known
+    }
+
+    assert cache.drop_stale_drafts(main, "alice", since, base) == [recorded]
+    assert [p.is_file() for p in (current, unknown, other_user, not_shown)] == [
+        True
+    ] * 4
+
+    # Deleting the copy of a test keeps the drafts
+    test = a_test(main)
+    cache.download(main, test, base)
+    cache.delete(main, test, base)
+    assert current.is_file()
+
+
+def test_a_draft_found_elsewhere_moves_to_the_drafts_folder(tmp_path):
+    import json
+
+    from odyn.app import cache
+
+    main, base = tmp_path / "share", tmp_path / ".odyn"
+    old = tmp_path / "elsewhere" / "rois_group_1_alice.draft.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"version": 3, "edits": {"threshold": -1.0}}))
+    new = cache.draft_path(main, 1, "rois", "alice", base)
+
+    cache.move_draft(old, new, [8])
+    assert not old.is_file()
+    assert cache.read_draft(new, 3, [8])["edits"] == {"threshold": -1.0}
+
+    # One here already is the newer: the other only goes
+    old.write_text(json.dumps({"version": 3, "edits": {}}))
+    cache.move_draft(old, new, [9])
+    assert not old.is_file() and cache.read_draft(new, 3, [8]) is not None
+    cache.move_draft(old, new, [9])  # none left: nothing to do

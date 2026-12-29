@@ -188,14 +188,14 @@ def test_a_raw_check_stands_while_its_raw_video_does(tmp_path, caiman):
 
     # One from before Prepare, which then writes the raw video it checks
     group.check_raw()
-    assert latest_raw_checks(db) == {group_id: []}
+    assert latest_raw_checks(db)[group_id]["excluded"] == []
     group.prepare_mcor(test_acqs=4)
     assert latest_raw_checks(db) == {} and group.raw_exclusions() is None
 
     # Prepare again, keeping that video: the check stands
     group.check_raw(exclude_acq_ids=[first])
     group.prepare_mcor(test_acqs=4)
-    assert latest_raw_checks(db) == {group_id: [first]}
+    assert latest_raw_checks(db)[group_id]["excluded"] == [first]
     assert group.raw_exclusions() == [first]
 
     # Its video written again: a check of the earlier one no longer stands

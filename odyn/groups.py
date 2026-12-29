@@ -4270,8 +4270,9 @@ class Group(CallRecorder):
         (`raw_check_standing`); `None` without one.
         """
         calls = self.db.method_calls
+        found = raw_check_standing(calls[calls["group_id"] == self.group_id])
 
-        return raw_check_standing(calls[calls["group_id"] == self.group_id])
+        return None if found is None else found["excluded"]
 
     @record_call
     def approve_mcor_files(self, *, exclude_acq_ids: Sequence[int] = ()) -> None:
@@ -5826,24 +5827,27 @@ def segment_in_name(name: str, stem: str) -> None | tuple[int, int]:
     return first, int(found[2]) - first
 
 
-def raw_check_standing(calls: pd.DataFrame) -> None | list[int]:
+def raw_check_standing(calls: pd.DataFrame) -> None | dict:
     """
-    The acquisitions excluded by the raw check of a group that stands, from
-    its `calls` (rows of `method_calls`): the latest `Group.check_raw` that
-    no `Group.prepare_mcor` followed with a raw video of every acquisition
-    of its own (a check is of the video it played). `None` without one.
+    The raw check of a group that stands, from its `calls` (rows of
+    `method_calls`): the latest `Group.check_raw` that no
+    `Group.prepare_mcor` followed with a raw video of every acquisition of
+    its own (a check is of the video it played), as its `call_id` and the
+    acquisitions `excluded`. `None` without one.
     """
     methods = ["Group.prepare_mcor", "Group.check_raw"]
     standing = None
+    found = calls[calls["method_name"].isin(methods)].sort_index()
 
-    for _, call in calls[calls["method_name"].isin(methods)].sort_index().iterrows():
+    for call_id, call in found.iterrows():
         output = call["call_output"]
 
         if not isinstance(output, dict):  # one that failed
             continue
 
         if call["method_name"] == "Group.check_raw":
-            standing = list(output.get("excluded", []))
+            excluded = list(output.get("excluded", []))
+            standing = {"call_id": int(call_id), "excluded": excluded}
         elif output.get("full_written", True):
             standing = None
 

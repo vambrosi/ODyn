@@ -31,6 +31,12 @@ the check before it is recorded, as the QC page tells the window
 (`why_closed`), and a step not open says why in its tooltip. The window
 opens on the first open step not done.
 
+What is done on a step is kept as a draft until claimed, so closing the
+window loses nothing: the acquisitions excluded on each check, and the runs
+hidden, in order, and starred on the tests. The window hands each draft to
+the QC page a moment after the last change and on closing (`keep`), and
+starts from those it is given (`drafts`).
+
 Every page has the same tools; those of no use on a page are greyed. A
 click selects a tile (the grid's focus), Shift adds one, a double click
 shows it alone; a right click opens the tools for it. The tools: Fit,
@@ -52,11 +58,11 @@ import math
 import numpy as np
 import pandas as pd
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -84,6 +90,7 @@ from ..groups import (
     read_frame_map,
 )
 from . import style
+from .cache import DRAFT_DELAY_MS
 from .player import Video, VideoGrid
 from .plots import RAW_COLOR, Series, ShiftPlots, read_summary, run_color
 from .symbols import icon
@@ -104,6 +111,9 @@ STEP_ACTIONS = (
 
 # Why a step is not open here though its job is done: no videos downloaded
 NOT_HERE = "Not downloaded yet"
+
+# The shape of the drafts of the steps (`McorWindow`, `drafts` and `keep`)
+DRAFT_VERSION = 1
 
 # Where the raw video is in experiment folders from before `raw/`: the
 # sweep's baseline
@@ -304,6 +314,13 @@ class McorWindow(QWidget):
     aside, first to last (none: no picking); `why_closed` says why each
     step is not open (`None` for those open, see `pane_qc._progress`), `at`
     the step to open on; `closed` fires as the window closes.
+
+    `drafts` has, by step, what a draft of it kept: `excluded` (the raw
+    check: every acquisition excluded, in order; the final check: those
+    excluded there), or `hidden` (in order) and `starred` (the tests, by
+    run name). A raw check draft replaces the exclusions `excluded`, and a
+    final check draft adds to them. `keep(step, draft)` gets the draft of a
+    step once its changes pause, and on closing.
     """
 
     closed = Signal()
@@ -321,6 +338,8 @@ class McorWindow(QWidget):
         why_closed: Sequence[None | str] = (None, None, None),
         at: int = RAW_STEP,
         saved_folder: None | Path = None,
+        drafts: None | Mapping[int, dict] = None,
+        keep: None | Callable[[int, dict], None] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -341,7 +360,11 @@ class McorWindow(QWidget):
         # Raw for the raw check, then raw and corrected for the final check
         self.full_videos: list[Video] = []
         self.full_shown: None | int = None  # the step the full grid is set for
-        self.excluded = [int(acq_id) for acq_id in excluded]  # in order
+        drafts = drafts or {}
+        self.keep = keep
+        excluded = drafts.get(RAW_STEP, {}).get("excluded", excluded)
+        excluded = [*excluded, *drafts.get(FINAL_STEP, {}).get("excluded", [])]
+        self.excluded = list(dict.fromkeys(int(acq_id) for acq_id in excluded))
         self.runs: dict[str, Run] = {}  # each tile's run, by the tile's name
         # What Cmd+Z undoes, last last: ("hide", grid, tiles), or
         # ("exclude" or "keep", acquisition id) on the raw or final check
@@ -510,8 +533,23 @@ class McorWindow(QWidget):
         full.activated.connect(self._toggle_full_screen)
 
         self.set_runs(runs)
+        tests = drafts.get(TESTS_STEP, {})
+        self.grid.mark(tests.get("starred", ()), tests.get("hidden", ()))
         self.set_full()
         self.resize(1200, 800)
+
+        # The drafts as kept last, and the steps changed since: each is kept
+        # once the changes pause
+        self.kept = {step: self._draft(step) for step in range(len(STEP_ACTIONS))}
+        self.unsaved: set[int] = set()
+        self.saving = QTimer(self)
+        self.saving.setSingleShot(True)
+        self.saving.setInterval(DRAFT_DELAY_MS)
+        self.saving.timeout.connect(self.save_drafts)
+        self.grid.focus_changed.connect(self._draft_changed)
+
+        if drafts:
+            status(f"Picked up your draft of {title}")
 
     def _approve(self) -> None:
         if self.approve is not None:
@@ -546,6 +584,7 @@ class McorWindow(QWidget):
         layout.addWidget(self.full_missing)
         self.pages.insertWidget(FULL_PAGE, page)
         self.full_frames: None | pd.DataFrame = None  # the frame map
+        self.frame_maps: dict[int, pd.DataFrame] = {}  # of each check
         self.full_x: None | np.ndarray = None
         self.full_data: None | dict[str, np.ndarray] = None
 
@@ -653,6 +692,7 @@ class McorWindow(QWidget):
             self.history.append(("exclude", acq_id))
 
         self._show_exclusions()
+        self._draft_changed()
 
     def _hide(self) -> None:
         """Hide the selected tiles of the page shown (X), for Cmd+Z."""
@@ -715,6 +755,7 @@ class McorWindow(QWidget):
                 self.excluded.append(entry[1])
 
             self._show_exclusions()
+            self._draft_changed()
 
         self._enable()
 
@@ -1099,7 +1140,48 @@ class McorWindow(QWidget):
         else:
             self.showFullScreen()
 
+    # ----------------------------------------------------------------------- #
+    # Drafts
+    # ----------------------------------------------------------------------- #
+
+    def _draft(self, step: int) -> dict:
+        """What a draft of `step` keeps now (see the class description)."""
+        if step == TESTS_STEP:
+            return {
+                "hidden": [video.name for video in self.grid.set_aside],
+                "starred": [video.name for video in self.grid.starred],
+            }
+
+        if step == FINAL_STEP:
+            frames = self.frame_maps.get(FINAL_STEP)
+            shown = set() if frames is None else set(frames["acq_id"].astype(int))
+
+            return {"excluded": [acq_id for acq_id in self.excluded if acq_id in shown]}
+
+        return {"excluded": list(self.excluded)}
+
+    def _draft_changed(self, *_) -> None:
+        """Keep a draft of the step shown, once the changes pause."""
+        if self.keep is not None:
+            self.unsaved.add(self.step)
+            self.saving.start()
+
+    def save_drafts(self) -> None:
+        """Hand `keep` the draft of each step changed since it was kept."""
+        self.saving.stop()
+
+        for step in sorted(self.unsaved):
+            draft = self._draft(step)
+
+            if self.keep is not None and draft != self.kept[step]:
+                self.kept[step] = draft
+                self.keep(step, draft)
+
+        self.unsaved.clear()
+
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        self.save_drafts()
+
         for grid in (self.grid, self.full_grid):
             grid.pause()
             grid.stop_reading()

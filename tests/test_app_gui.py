@@ -1493,6 +1493,20 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
         for approved in ({group_id: {"call_id": 7}}, {group_id: {"call_id": 3}}, None)
     ]
     assert status == ["approved", "correcting with s128", "correcting with s128"]
+
+    # The recorded claims the drafts of its window follow, by step
+    assert experiments.iloc[0]["since"] == [[None, None]] * 3
+    approval = {group_id: {"call_id": 7}}
+    row = my_experiments(
+        tests,
+        db.main_folder,
+        tmp_path / "base",
+        {group_id: pick},
+        checked,
+        approval,
+        raw_check_ids={group_id: 4},
+    ).iloc[0]
+    assert row["since"] == [[4, 7], [5, 7], [5, 7]]
     row = experiments.iloc[0]
     top = db.groups[group_id].mcor_test_folder()
     runs = [top / "rigid", top / "s96_o48_d6"]
@@ -1671,6 +1685,7 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     window, tmp_path, monkeypatch
 ):
     import gc
+    import json
 
     from odyn.app import cache
     from odyn.segmentation import group_files
@@ -1704,16 +1719,29 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     qc.segmentation_view.selectRow(0)
     assert qc.curate.isEnabled()
 
-    # On the files of the group on the share, with the draft kept here
+    # A draft beside the copy of the candidates, as older versions kept it
+    main, base = qc.main_folder, window.context.cache_base
+    mean, candidates = group_files(main, "20260304/m1/e1", group_id)
+    old = cache.local_folder(main, candidates.parent, base) / (
+        f"rois_group_{group_id}_tester.draft.json"
+    )
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"version": 3, "candidates": "x", "edits": {}}))
+    qc.reload()
+    settle(window.context)
+    assert qc.segmentation["draft here"].tolist() == ["yes"]
+    qc.segmentation_view.selectRow(0)
+
+    # On the files of the group on the share, with the draft kept here:
+    # moved to the drafts folder, as following no ROIs recorded yet
     qc.curate.click()
     [rois] = qc.curations.values()
     rois.loader.wait()
     QApplication.processEvents()
-    main = (tmp_path / "data").resolve()
-    mean, candidates = group_files(main, "20260304/m1/e1", group_id)
     assert (rois.mean, rois.candidates) == (mean, candidates)
-    here = cache.local_folder(main, candidates.parent, window.context.cache_base)
-    assert rois.draft == here / f"rois_group_{group_id}_tester.draft.json"
+    assert rois.draft == cache.draft_path(main, group_id, "rois", "tester", base)
+    assert not old.is_file()
+    assert json.loads(rois.draft.read_text())["since"] == rois.draft_since == [None]
     assert f"cellpose --group {group_id}" in rois.canvas.message  # none yet
 
     # Opened again, the same window comes up; closed, it goes
@@ -1721,6 +1749,17 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert list(qc.curations.values()) == [rois]
     rois.close()
     assert qc.curations == {}
+
+    # ROIs recorded since: the draft goes
+    recorded = {**made, "call_id": made["call_id"] + 1, "count": 3}
+    monkeypatch.setattr(
+        "odyn.qc.segmentation_states",
+        lambda db: {group_id: {"candidates": made, "rois": recorded}},
+    )
+    qc.reload()
+    settle(window.context)
+    assert not rois.draft.is_file()
+    assert qc.segmentation["draft here"].tolist() == [""]
 
 
 def test_the_added_recordings_show_their_groups():
@@ -2265,6 +2304,112 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
     assert mcor.final_action.isEnabled() and mcor.final_action.isChecked()
     assert mcor.raw_action.isEnabled() and mcor.tests_action.isEnabled()
     mcor.close()
+
+
+def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
+    window, tmp_path, monkeypatch
+):
+    import gc
+    import json
+
+    from odyn.app import cache
+    from odyn.cluster import TickReport, apply_claims, cluster_folder
+    from odyn.groups import frame_map_path, write_frame_map
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
+    top = db.groups[group_id].mcor_test_folder()
+    first, second = [int(i) for i in db.groups[group_id].acquisitions.index[:2]]
+    del db
+    gc.collect()
+    a_prepare_job(main, group_id, "finished")
+    video = top / "full" / "G_e1_raw.avi"
+    a_video(video)
+    write_frame_map(frame_map_path(video), [first, first, second, second], [0, 1] * 2)
+    monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
+
+    window.context.set_user("tester")
+    qc = window.qc
+    window.show_page(qc)
+    qc.reload()
+    settle(window.context)
+    qc.tests_view.selectRow(0)
+    qc.download.click()
+    wait_until(lambda: qc.downloads is None)
+    settle(window.context)
+
+    def status() -> str:
+        return qc.experiments["status"].iloc[0]
+
+    def draft(step: str, user: str = "tester"):
+        base = window.context.cache_base
+
+        return cache.draft_path(qc.main_folder, group_id, step, user, base)
+
+    def opened():
+        qc.tests_view.selectRow(0)
+        qc.compare.click()
+
+        return next(iter(qc.windows.values()))
+
+    def recorded():
+        apply_claims(main, None, TickReport())
+        qc.reload()
+        settle(window.context)
+
+    # The raw check: a draft once changed, for this user alone, read when
+    # the window opens again
+    mcor = opened()
+    assert mcor.raw_action.isChecked()
+    mcor.exclude_action.trigger()  # the first acquisition
+    mcor.close()
+    found = json.loads(draft("raw").read_text())
+    assert (found["excluded"], found["since"]) == ([first], [None, None])
+    cache.write_draft(draft("raw", "bob"), 1, [None, None], {"excluded": [second]})
+    mcor = opened()
+    assert mcor.excluded == [first]
+
+    # Claimed, then refused: kept, to claim again
+    mcor.check_action.trigger()
+    wait_until(lambda: status() == "ready to pick")
+    claimed = cluster_folder(main) / "claims" / f"g{group_id}-raw.json"
+    claimed.write_text(json.dumps({**json.loads(claimed.read_text()), "failed": "no"}))
+    qc.reload()
+    wait_until(lambda: status() == "raw check by tester refused: no")
+    assert draft("raw").is_file() and mcor.raw_action.isChecked()
+
+    # Claimed again and recorded: gone, the draft of bob kept
+    mcor.check_action.trigger()
+    wait_until(lambda: status() == "ready to pick")
+    assert draft("raw").is_file()
+    recorded()
+    assert not draft("raw").is_file() and draft("raw", "bob").is_file()
+
+    # A draft from before the claim recorded: the claim wins
+    mcor.close()
+    cache.write_draft(draft("raw"), 1, [None, None], {"excluded": [second]})
+    mcor = opened()
+    assert mcor.excluded == [first] and not draft("raw").is_file()
+
+    # The tests: the runs hidden, until the pick is recorded
+    assert mcor.tests_action.isChecked()
+    tiles = {tile.video.name: tile for tile in mcor.grid.tiles}
+    tiles["s96_o48_d6"].clicked.emit(False)
+    mcor.aside_action.trigger()
+    mcor.close()
+    assert json.loads(draft("pick").read_text())["hidden"] == ["s96_o48_d6"]
+    mcor = opened()
+    assert [video.name for video in mcor.grid.set_aside] == ["s96_o48_d6"]
+    tiles = {tile.video.name: tile for tile in mcor.grid.tiles}
+    tiles["rigid"].clicked.emit(False)
+    mcor.pick_action.trigger()
+    wait_until(lambda: status().startswith("rigid picked by tester"))
+    assert draft("pick").is_file()
+    recorded()
+    assert not draft("pick").is_file()
+    mcor.close()
+    assert not draft("pick").is_file()  # nothing changed since
 
 
 def test_an_experiment_with_only_prepare_is_checked_and_run_again(

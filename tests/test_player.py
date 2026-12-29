@@ -794,6 +794,107 @@ def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
     window.close()
 
 
+def test_each_check_keeps_a_draft_and_starts_from_it(app, tmp_path):
+    from PySide6.QtTest import QTest
+
+    from odyn.app.cache import DRAFT_DELAY_MS
+    from odyn.app.mcor_window import FINAL_STEP, RAW_STEP, TESTS_STEP, McorWindow, Run
+    from odyn.groups import frame_map_path, write_frame_map
+
+    # Raw: acquisitions 4, 9 and 12; corrected: 4 and 12; two runs
+    a_video(tmp_path / "raw" / "e1_raw.avi")
+    full = tmp_path / "full"
+    raw = a_video(full / "G_e1_raw.avi", frames=9)
+    corrected = a_video(full / "G_e1_mcor.avi", frames=6)
+    write_frame_map(frame_map_path(raw), [4] * 3 + [9] * 3 + [12] * 3, [0, 1, 2] * 3)
+    write_frame_map(frame_map_path(corrected), [4] * 3 + [12] * 3, [0, 1, 2] * 2)
+    runs = [Run(name, tmp_path / name) for name in ("rigid", "s128")]
+
+    for run in runs:
+        a_video(run.folder / "e1_test.avi")
+
+    kept = []
+
+    def window(**drafts):
+        return McorWindow(
+            "e1",
+            tmp_path,
+            runs,
+            print,
+            check_raw=print,
+            approve=print,
+            drafts=drafts.get("drafts"),
+            keep=lambda step, draft: kept.append((step, draft)),
+        )
+
+    # The raw check: kept a moment after the last change
+    mcor = window()
+    assert mcor.raw_action.isChecked()
+    loaded(mcor.full_grid)
+    mcor.full_grid.seek(3)  # acquisition 9
+    mcor.exclude_action.trigger()
+    assert kept == [] and mcor.saving.isActive()
+    mcor.full_grid.seek(0)
+    mcor.exclude_action.trigger()
+    QTest.qWait(DRAFT_DELAY_MS // 2)
+    assert kept == []  # the last change restarts the wait
+    deadline = time.monotonic() + 5
+
+    while not kept and time.monotonic() < deadline:
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
+
+    assert kept == [(RAW_STEP, {"excluded": [9, 4]})]
+
+    # The tests: the runs hidden, in order, and starred, kept on closing
+    mcor.tests_action.trigger()
+    names = [tile.video.name for tile in mcor.grid.tiles]
+    tiles = dict(zip(names, mcor.grid.tiles))
+    tiles["s128"].clicked.emit(False)
+    mcor.aside_action.trigger()
+    tiles["raw"].clicked.emit(False)
+    mcor.aside_action.trigger()
+    tiles["rigid"].clicked.emit(False)
+    mcor.star_action.trigger()
+    mcor.close()
+    assert kept[1:] == [(TESTS_STEP, {"hidden": ["s128", "raw"], "starred": ["rigid"]})]
+
+    # The final check: only the acquisitions excluded there; undone, kept
+    # again
+    kept.clear()
+    mcor = window()
+    mcor.final_action.trigger()
+    assert mcor.final_action.isChecked()
+    loaded(mcor.full_grid)
+    mcor.full_grid.seek(0)  # acquisition 4, left in by the raw check
+    mcor.exclude_action.trigger()
+    mcor.exclude_action.trigger()
+    mcor.full_grid.seek(3)  # acquisition 12
+    mcor.exclude_action.trigger()
+    mcor.close()
+    assert kept == [(FINAL_STEP, {"excluded": [12]})]
+
+    # Opened again from its drafts: as left, and nothing kept until changed
+    kept.clear()
+    drafts = {
+        RAW_STEP: {"excluded": [9, 4]},
+        TESTS_STEP: {"hidden": ["s128", "raw", "gone"], "starred": ["rigid"]},
+        FINAL_STEP: {"excluded": [12]},
+    }
+    mcor = window(drafts=drafts)
+    assert mcor.excluded == [9, 4, 12]
+    assert [video.name for video in mcor.grid.set_aside] == ["s128", "raw"]
+    assert [video.name for video in mcor.grid.starred] == ["rigid"]
+    mcor.close()
+    assert kept == []
+
+    # A final check draft adds to the exclusions recorded
+    mcor = McorWindow(
+        "e1", tmp_path, runs, print, excluded=[9], drafts={FINAL_STEP: drafts[2]}
+    )
+    assert mcor.excluded == [9, 12]
+    mcor.close()
+
+
 def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     from PySide6.QtGui import QDesktopServices
 
