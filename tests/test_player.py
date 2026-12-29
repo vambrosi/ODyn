@@ -310,14 +310,16 @@ def test_the_qc_window_looks_as_the_main_window(app, tmp_path):
     window = McorWindow("e1", tmp_path, [], print)
     assert window.styleSheet() == style.window_stylesheet()
 
-    # The steps at the left; without a full run, only the tests
+    # The steps at the left; without a full run, only the tests, the others
+    # saying why
     steps = [a for a in window.left.actions() if not a.isSeparator()]
     assert [a.toolTip() for a in steps] == [
         f"{name} ({QKeySequence(key).toString(QKeySequence.SequenceFormat.NativeText)})"
-        for name, key in (
-            ("Raw check", "Ctrl+1"),
-            ("Tests", "Ctrl+2"),
-            ("Final check", "Ctrl+3"),
+        + why
+        for name, key, why in (
+            ("Raw check", "Ctrl+1", "\nNot downloaded yet"),
+            ("Tests", "Ctrl+2", ""),
+            ("Final check", "Ctrl+3", "\nNot downloaded yet"),
         )
     ]
     assert [a.isEnabled() for a in steps] == [False, True, False]
@@ -521,9 +523,12 @@ def test_the_full_run_page_streams_every_acquisition(app, tmp_path):
     )
 
     # Opened on the raw check, as it comes first: the raw video alone
-    window = McorWindow("e1", tmp_path, [], print)
+    window = McorWindow(
+        "e1", tmp_path, [], print, why_closed=(None, None, "Pick a candidate first")
+    )
     assert window.raw_action.isEnabled() and window.raw_action.isChecked()
     assert not window.final_action.isEnabled()
+    assert window.final_action.toolTip().endswith(")\nPick a candidate first")
     assert window.pages.currentIndex() == FULL_PAGE
     grid = window.current_grid()
     assert grid is window.full_grid
@@ -574,7 +579,7 @@ def test_without_a_full_run_the_window_opens_on_the_tests(app, tmp_path):
 
 
 def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_path):
-    from odyn.app.mcor_window import FULL_PAGE, McorWindow
+    from odyn.app.mcor_window import FINAL_STEP, FULL_PAGE, McorWindow
     from odyn.groups import frame_map_path, write_frame_map
 
     raw = a_video(tmp_path / "full" / "G_e1_raw.avi", frames=6)
@@ -588,21 +593,23 @@ def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_pat
     assert window.check_action.isVisible() and window.exclude_action.isEnabled()
     assert "No per-frame numbers" in window.full_missing.text()
 
-    # No final check without the corrected video
+    # No final check without the corrected video, done or not: the open
+    # step before it
     assert not window.final_action.isEnabled()
-    window.final_check()
+    window.set_status("ready for final check", (None, None, None), FINAL_STEP)
     assert not window.final_action.isEnabled() and window.tests_action.isChecked()
+    assert window.final_action.toolTip().endswith("\nNot downloaded yet")
     window.close()
 
-    window = McorWindow("e1", tmp_path, [], print, final_ready=True)
-    assert window.raw_action.isChecked() and not window.final_action.isEnabled()
+    window = McorWindow("e1", tmp_path, [], print, at=FINAL_STEP)
+    assert window.tests_action.isChecked() and not window.final_action.isEnabled()
     window.close()
 
 
 def test_acquisitions_are_excluded_on_the_full_run(app, tmp_path):
     from PySide6.QtTest import QTest
 
-    from odyn.app.mcor_window import McorWindow
+    from odyn.app.mcor_window import TESTS_STEP, McorWindow
     from odyn.groups import frame_map_path, write_frame_map
     from odyn.mcor_report import write_shifts_summary
 
@@ -621,10 +628,20 @@ def test_acquisitions_are_excluded_on_the_full_run(app, tmp_path):
     )
     checked = []
 
-    # Opened with the exclusions recorded before
+    # Opened with the exclusions recorded before; the tests wait for the
+    # raw check
+    closed = (None, "Finish the raw check first", "Pick a candidate first")
     window = McorWindow(
-        "e1", tmp_path, [], print, check_raw=checked.append, excluded=[12]
+        "e1",
+        tmp_path,
+        [],
+        print,
+        check_raw=checked.append,
+        excluded=[12],
+        why_closed=closed,
     )
+    assert not window.tests_action.isEnabled()
+    assert window.tests_action.toolTip().endswith("\nFinish the raw check first")
     window.show()
     window.activateWindow()
     loaded(window.full_grid)
@@ -644,17 +661,18 @@ def test_acquisitions_are_excluded_on_the_full_run(app, tmp_path):
     assert window.excluded == [12]
     QTest.keyClick(window, Qt.Key.Key_E)
 
-    # Finished: what is excluded goes to the record, sorted; once recorded,
+    # Finished: what is excluded goes to the record, sorted; once claimed,
     # on to the tests
     window.check_action.trigger()
     assert checked == [[9, 12]]
-    window.raw_check_done()
-    assert window.tests_action.isChecked() and window.current_grid() is window.grid
+    window.set_status("ready to pick", (None, None, closed[2]), TESTS_STEP)
+    assert window.tests_action.isEnabled() and window.tests_action.isChecked()
+    assert window.current_grid() is window.grid
     window.close()
 
 
 def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
-    from odyn.app.mcor_window import McorWindow
+    from odyn.app.mcor_window import FINAL_STEP, TESTS_STEP, McorWindow
     from odyn.groups import frame_map_path, write_frame_map
 
     full = tmp_path / "full"
@@ -670,19 +688,23 @@ def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
         check_raw=checked.append,
         excluded=[9],
         approve=approved.append,
-        raw_checked=True,
+        why_closed=(None, None, "The final correction is still running"),
+        at=TESTS_STEP,
     )
 
     # Raw check done, nothing saved yet: the tests, no final check
     assert window.tests_action.isChecked()
     assert window.raw_action.isEnabled() and not window.final_action.isEnabled()
 
-    # Back to the raw check: its own button, not Approve
+    # Back to the raw check: its own button, not Approve; the work at the
+    # same step, it stays there
     window.raw_action.trigger()
     assert window.check_action.isVisible() and not window.approve_action.isVisible()
+    window.set_status("correcting", window.why_closed, TESTS_STEP)
+    assert window.raw_action.isChecked()
 
     # The picked correction saved: raw | corrected, Approve, same exclusions
-    window.final_check()
+    window.set_status("ready for final check", (None, None, None), FINAL_STEP)
     assert window.final_action.isEnabled() and window.final_action.isChecked()
     tiles = window.full_grid.tiles
     assert [tile.video.name for tile in tiles] == ["raw", "corrected"]
@@ -707,14 +729,14 @@ def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
     window.close()
 
     # Opened once saved: on the final check
-    window = McorWindow("e1", tmp_path, [], print, final_ready=True)
+    window = McorWindow("e1", tmp_path, [], print, at=FINAL_STEP)
     assert window.final_action.isChecked()
     assert len(window.full_grid.tiles) == 2
     window.close()
 
 
 def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
-    from odyn.app.mcor_window import McorWindow
+    from odyn.app.mcor_window import FINAL_STEP, McorWindow
     from odyn.groups import frame_map_path, write_frame_map
     from odyn.mcor_report import write_shifts_summary
 
@@ -736,8 +758,7 @@ def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
         print,
         excluded=[9],
         approve=approved.append,
-        final_ready=True,
-        raw_checked=True,
+        at=FINAL_STEP,
     )
     window.show()
     grid = window.full_grid

@@ -178,6 +178,34 @@ def test_prepare_again_keeps_what_is_there_and_writes_what_is_not(tmp_path, caim
     }
 
 
+def test_a_raw_check_stands_while_its_raw_video_does(tmp_path, caiman):
+    from odyn.groups import FULL_FOLDER
+    from odyn.qc import latest_raw_checks
+
+    db, group_id = a_loop(tmp_path)
+    group = db.groups[group_id]
+    first = int(group.acquisitions.index[0])
+
+    # One from before Prepare, which then writes the raw video it checks
+    group.check_raw()
+    assert latest_raw_checks(db) == {group_id: []}
+    group.prepare_mcor(test_acqs=4)
+    assert latest_raw_checks(db) == {} and group.raw_exclusions() is None
+
+    # Prepare again, keeping that video: the check stands
+    group.check_raw(exclude_acq_ids=[first])
+    group.prepare_mcor(test_acqs=4)
+    assert latest_raw_checks(db) == {group_id: [first]}
+    assert group.raw_exclusions() == [first]
+
+    # Its video written again: a check of the earlier one no longer stands
+    for video in (group.mcor_test_folder() / FULL_FOLDER).glob("*_raw.*"):
+        video.unlink()
+
+    group.prepare_mcor(test_acqs=4)
+    assert latest_raw_checks(db) == {} and group.raw_exclusions() is None
+
+
 def test_prepare_takes_the_test_acquisitions_of_the_tests_before(tmp_path, caiman):
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]

@@ -8,8 +8,8 @@ what can be done about each: add it now, submit it again, or take it back to
 edit. The recordings (experiments, z-stacks) the cluster added for
 this user, with what processing their sync file found, and a way to process an
 experiment's again. The required annotations still empty on them. Their
-experiments' motion corrections, one row per experiment: its status (from
-its test jobs: the cluster's own test and the runs of sweeps), a way to
+experiments' motion corrections, one row per experiment: its status (the
+step it is at, from its jobs and checks: see `my_experiments`), a way to
 download its test files to this computer (`cache`) and to open its folder and
 its window (`mcor_window`) from there: played from the share, a video is
 slow. Nothing is downloaded unless asked. And the segmentation of each
@@ -56,7 +56,7 @@ from PySide6.QtCore import QElapsedTimer, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
 from ..claims import STEPS, ClaimTaken, claim, pending_claims
-from ..cluster import ENDED, FINAL_STEP, send_request
+from ..cluster import ENDED, FINAL_STEP, PREPARE_STEP, SWEEP_STEP, send_request
 from ..groups import FULL_FOLDER
 from ..utils import get_user
 from ..qc import (
@@ -85,7 +85,7 @@ from .curation_window import (
     draft_name,
 )
 from ..drafts.draft import Draft
-from .mcor_window import McorWindow, Run
+from .mcor_window import RAW_STEP, McorWindow, Run
 from .models import FrameModel, fit_columns, sortable
 from .style import text_style
 from ..drafts.submissions import add_now, queued, submit_again, take_back
@@ -116,16 +116,21 @@ EXPERIMENT_HIDDEN = [
     "excluded",
     "stopped",
     "correcting",
+    "closed",
+    "at",
     "user",
 ]
 
-# An experiment's status, from its tests (later steps add their own)
-WAITING = "waiting for the cluster"
-STOPPED = "stopped"
-
 # A job's states once it ended without finishing (`squeue`'s and ours)
 STOPPED_STATES = ("stopped", "failed", "timeout", "cancelled", "out_of_memory")
-READY = "ready to compare"
+
+# An experiment's status: the step it is at (`_progress`)
+PREPARING = "preparing"
+PREPARE_STOPPED = "prepare stopped"
+RAW_CHECK = "ready for raw check"
+TESTING = "testing"
+SWEEP_STOPPED = "sweep stopped"
+READY = "ready to pick"
 CORRECTING = "correcting with {run}"
 CORRECTION_STOPPED = "correction with {run} stopped"
 FINAL_CHECK = "ready for final check"
@@ -209,47 +214,37 @@ def my_experiments(
 ) -> pd.DataFrame:
     """
     One row per experiment of `tests` (from `my_tests`, with the same
-    `listing` to look at each folder once), in its order: its
-    status (after a test was picked, from `picks`: see
-    `cluster.latest_picks`), its raw check (from `checks`, see
-    `latest_raw_checks`; the acquisitions excluded hidden in `excluded`;
-    "approved" once approved after the latest pick, from `approvals`, see
-    `latest_approvals`),
-    how many of its tests finished, whether its
+    `listing` to look at each folder once), in its order: its status (the
+    step it is at, see `_progress`, from its jobs, its latest pick in
+    `picks`, see `cluster.latest_picks`, and its latest approval in
+    `approvals`, see `latest_approvals`), its raw check (from `checks`, see
+    `latest_raw_checks`; the acquisitions excluded hidden in `excluded`),
+    how many of its test runs and final corrections finished, whether its
     files are downloaded (`local copy`: "no", "yes", "partly" or "newer on
     server") and how much downloading them copies (`size`). Hidden:
     `folder`, where its tests are; `folders`, those with files to download
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
     `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the rigid run first; not the final corrections.
+    share), the rigid run first; `stopped`, its jobs to run again; `closed`
+    and `at`, the steps of its window (see `_progress`).
     """
     listing = listing or Listing()
     rows = []
 
-    for group_id, runs in tests.groupby("group_id", sort=False):
-        top = Path(runs["experiment_folder"].iloc[0])
-        finals = runs[runs["step"] == FINAL_STEP]
+    for group_id, jobs in tests.groupby("group_id", sort=False):
+        top = Path(jobs["experiment_folder"].iloc[0])
+        runs = jobs[jobs["step"] != PREPARE_STEP]  # the test runs and finals
+        finals = jobs[jobs["step"] == FINAL_STEP]
         done = runs[runs["state"] == "finished"]
-        stopped = runs[runs["state"].isin(STOPPED_STATES)]
-        states = set(runs["state"])
-
-        if len(done):
-            status = READY
-        elif states <= {"stopped", "failed"}:
-            status = STOPPED
-        else:
-            status = WAITING
-
+        stopped = jobs[jobs["state"].isin(STOPPED_STATES)]
         pick = (picks or {}).get(int(group_id))
-
-        if pick is not None:
-            status = _picked_status(pick, finals)
-
         approved = (approvals or {}).get(int(group_id), {}).get("call_id")
-
-        if approved is not None and (pick is None or approved > pick["call_id"]):
-            status = APPROVED
-
+        status, closed, at = _progress(
+            jobs,
+            int(group_id) in (checks or {}),
+            pick,
+            approved is not None and (pick is None or approved > pick["call_id"]),
+        )
         finished = [
             Run(
                 name=str(run["run"]),
@@ -259,8 +254,10 @@ def my_experiments(
             for _, run in done.iterrows()
             # A final correction repeats a test (rigid (all) is rigid): the
             # final check shows it
-            if run["step"] != FINAL_STEP
+            if run["step"] == SWEEP_STEP
         ]
+        counts = [f"{len(done)} of {len(runs)} finished"] if len(runs) else []
+        counts += [f"{len(stopped)} stopped"] if len(stopped) else []
         candidates = [top, *(top / name for name in EXPERIMENT_FOLDERS)]
         candidates += [run.folder for run in finished]
         folders = [folder for folder in candidates if listing.files(folder)]
@@ -278,13 +275,12 @@ def my_experiments(
 
         rows.append(
             {
-                "submitted_at": runs["submitted_at"].iloc[0],
-                "user": runs["user"].iloc[0],
-                "path": runs["path"].iloc[0],
+                "submitted_at": jobs["submitted_at"].iloc[0],
+                "user": jobs["user"].iloc[0],
+                "path": jobs["path"].iloc[0],
                 "status": status,
                 "raw check": _raw_check_line((checks or {}).get(int(group_id))),
-                "runs": f"{len(done)} of {len(runs)} finished"
-                + (f", {len(stopped)} stopped" if len(stopped) else ""),
+                "runs": ", ".join(counts),
                 "local copy": local,
                 "size": cache.human_size(size) if folders else "",
                 "group": int(group_id),
@@ -299,6 +295,8 @@ def my_experiments(
                 ],
                 # A final correction not over: picking again waits for it
                 "correcting": bool((~finals["state"].isin(ENDED)).any()),
+                "closed": closed,
+                "at": at,
             }
         )
 
@@ -309,8 +307,8 @@ def group_column(added: pd.DataFrame, experiments: pd.DataFrame) -> list:
     """
     The groups of each recording of `added` (from `my_recordings`), by the
     paths of each group of `experiments` (from `my_experiments`, which has
-    the groups with a test): the id, the ids of several ("3, 12"), or
-    blank (a z-stack, or an experiment with no test yet).
+    the groups with a job): the id, the ids of several ("3, 12"), or
+    blank (a z-stack, or an experiment with no job yet).
     """
     groups: dict[str, list[int]] = {}
 
@@ -338,6 +336,66 @@ def _raw_check_line(excluded: None | list[int]) -> str:
 def _value(value):
     """A number of a table row, `None` when missing (NaN)."""
     return None if value is None or pd.isna(value) else value
+
+
+def _progress(
+    jobs: pd.DataFrame, checked: bool, pick: None | dict, approved: bool
+) -> tuple[str, list[None | str], int]:
+    """
+    Where an experiment is, from its `jobs` (its rows of `my_tests`),
+    whether its raw check is done (`checked`), its latest `pick` and
+    whether it was `approved` since: its status, why each step of its
+    window (`mcor_window.RAW_STEP`, `TESTS_STEP`, `FINAL_STEP`) is not
+    open (`None` for one open), and the step its window opens on: the first
+    open one not done, else the last open one.
+
+    One rule orders the steps: a check opens when the job before it is done
+    and the check before it is recorded. The raw check opens once Prepare
+    finished (with no Prepare job, the raw video is from before Prepare
+    was a job of its own), the tests once a run finished and the raw check
+    is done, the final check once the final correction of the pick finished.
+    The status is that of the first step not open.
+    """
+    prepare = jobs.loc[jobs["step"] == PREPARE_STEP, "state"].tolist()[-1:]
+    runs = jobs.loc[jobs["step"] == SWEEP_STEP, "state"]
+    finals = jobs[jobs["step"] == FINAL_STEP]
+    picked = None if pick is None else _picked_status(pick, finals)
+
+    # Each step not open: the status it leaves the experiment at, and why
+    if prepare in ([], ["finished"]):
+        raw = None
+    elif prepare[0] in STOPPED_STATES:
+        raw = PREPARE_STOPPED, "Prepare stopped"
+    else:
+        raw = PREPARING, "Prepare is still running"
+
+    if not checked:
+        tests = RAW_CHECK, "Finish the raw check first"
+    elif (runs == "finished").any():
+        tests = None
+    elif len(runs) and runs.isin(STOPPED_STATES).all():
+        tests = SWEEP_STOPPED, "The sweep stopped"
+    else:
+        tests = TESTING, "The sweep is still running"
+
+    if picked is None:
+        final = READY, "Pick a candidate first"
+    elif picked == FINAL_CHECK:
+        final = None
+    elif picked == CORRECTION_STOPPED.format(run=pick["run"]):
+        final = picked, "The final correction stopped"
+    else:
+        final = picked, "The final correction is still running"
+
+    steps = [raw, tests, final]
+    status = APPROVED if approved else next((s[0] for s in steps if s), FINAL_CHECK)
+    closed = [None if step is None else step[1] for step in steps]
+    done = [checked, pick is not None, approved]
+    opened = [step for step, reason in enumerate(closed) if reason is None]
+    last = opened[-1] if opened else RAW_STEP
+    at = next((step for step in opened if not done[step]), last)
+
+    return status, closed, at
 
 
 def _picked_status(pick: dict, finals: pd.DataFrame) -> str:
@@ -533,12 +591,18 @@ def qc_view(
     def by_group(name):
         return {int(group): value for group, value in summary[name].items()}
 
+    # A raw check claimed counts as done: the steps after it open at once
+    checks = by_group("raw_checks") | {
+        group: list(found.get("excluded") or [])
+        for (group, step), found in (claimed or {}).items()
+        if step == "raw" and not found.get("failed")
+    }
     experiments = my_experiments(
         tests,
         main,
         base,
         by_group("picks"),
-        by_group("raw_checks"),
+        checks,
         by_group("approvals"),
         listing,
     )
@@ -1129,7 +1193,7 @@ class QcPane(QWidget):
         for _, row in self.experiments.iterrows():
             if str(row["folder"]) in self.windows:
                 self.windows[str(row["folder"])].set_status(
-                    _window_status(row), row["status"] == FINAL_CHECK
+                    _window_status(row), row["closed"], int(row["at"])
                 )
 
     def _show_rows(self) -> None:
@@ -1265,7 +1329,7 @@ class QcPane(QWidget):
         tip = "" if one else " (download it first)"
         self.show_folder.setEnabled(one)
         self.show_folder.setStatusTip("Open the experiment's test folder" + tip)
-        # A test run to compare, or the full run to check (no sweep yet)
+        # A test run to compare, or the full run to check (no run yet)
         ready = one and (
             bool(len(picked[0][1]["finished"]))
             or str(Path(picked[0][1]["folder"]) / FULL_FOLDER)
@@ -1281,7 +1345,7 @@ class QcPane(QWidget):
         self.compare.setEnabled(ready)
         self.compare.setStatusTip(
             "Check the full run, and compare the raw video and each test"
-            + (tip or ("" if ready else " (once a test finished)"))
+            + (tip or ("" if ready else " (once Prepare finished)"))
         )
         row = self._selected(self.segmentation_view, self.segmentation_shown)
         self.curate.setEnabled(row is not None and bool(row["curatable"]))
@@ -1333,8 +1397,8 @@ class QcPane(QWidget):
             check_raw=lambda excluded: self._check_raw(key, excluded),
             excluded=row["excluded"],
             approve=lambda excluded: self._approve(key, excluded),
-            final_ready=row["status"] == FINAL_CHECK,
-            raw_checked=row["raw check"] != "not yet",
+            why_closed=row["closed"],
+            at=int(row["at"]),
             saved_folder=saved_folder(self.main_folder, row["path"]),
         )
         window.set_status(_window_status(row))
@@ -1616,8 +1680,8 @@ class QcPane(QWidget):
         ):
             return
 
+        # The reload after it moves the window on to the tests, once open
         def checked():
-            window.raw_check_done()  # on to the tests
             self.context.status.emit(
                 f"Raw check of {row['path']} done"
                 + (f" ({len(excluded)} excluded)" if excluded else "")

@@ -13,8 +13,7 @@ every frame. Two steps show it, on the same page:
 **Raw check** shows the raw video alone, which is there before any
 correction. E excludes the acquisition shown; Finished raw check, at the
 foot of the bar, claims the list (the cluster records it as
-`Group.check_raw`) and goes on to the tests. The window opens on it until
-the raw check is done.
+`Group.check_raw`).
 
 **Final check** shows raw | corrected, once the picked correction is saved:
 the frames of the corrected video alone, so the acquisitions the raw check
@@ -26,6 +25,11 @@ side, playing in step (`player`), each with its numbers, and Pick
 candidate, which has every acquisition corrected with the selected run
 settings, recording the runs hidden, in order (see
 `cluster.pick_candidate`).
+
+The steps go in that order: a step opens when the job before it is done and
+the check before it is recorded, as the QC page tells the window
+(`why_closed`), and a step not open says why in its tooltip. The window
+opens on the first open step not done.
 
 Every page has the same tools; those of no use on a page are greyed. A
 click selects a tile (the grid's focus), Shift adds one, a double click
@@ -90,6 +94,16 @@ from .symbols import icon
 # raw | corrected
 RAW_STEP, TESTS_STEP, FINAL_STEP = 0, 1, 2
 FULL_PAGE, TESTS_PAGE = 0, 1
+
+# Each step on the left bar: its symbol, name and shortcut
+STEP_ACTIONS = (
+    ("full-run", "Raw check", "Ctrl+1"),
+    ("tests", "Tests", "Ctrl+2"),
+    ("final", "Final check", "Ctrl+3"),
+)
+
+# Why a step is not open here though its job is done: no videos downloaded
+NOT_HERE = "Not downloaded yet"
 
 # Where the raw video is in experiment folders from before `raw/`: the
 # sweep's baseline
@@ -287,8 +301,9 @@ class McorWindow(QWidget):
     The motion correction of one experiment, from its local `folder`, and
     its finished `runs` (see the module description). `status` gets the
     window messages; `pick` gets the name of the picked run and those set
-    aside, first to last (none: no picking); `closed` fires as the window
-    closes.
+    aside, first to last (none: no picking); `why_closed` says why each
+    step is not open (`None` for those open, see `pane_qc._progress`), `at`
+    the step to open on; `closed` fires as the window closes.
     """
 
     closed = Signal()
@@ -303,8 +318,8 @@ class McorWindow(QWidget):
         check_raw: None | Callable[[list[int]], None] = None,
         excluded: Sequence[int] = (),
         approve: None | Callable[[list[int]], None] = None,
-        final_ready: bool = False,
-        raw_checked: bool = False,
+        why_closed: Sequence[None | str] = (None, None, None),
+        at: int = RAW_STEP,
         saved_folder: None | Path = None,
         parent=None,
     ):
@@ -318,8 +333,8 @@ class McorWindow(QWidget):
         self.pick = pick
         self.check_raw = check_raw
         self.approve = approve
-        self.final_ready = final_ready  # the picked correction is saved
-        self.raw_checked = raw_checked
+        self.why_closed = list(why_closed)
+        self.at = at
         # Where the experiment's corrected files and reference are, on the share
         self.saved_folder = saved_folder
         self.step = TESTS_STEP
@@ -347,25 +362,17 @@ class McorWindow(QWidget):
 
         # The steps, in the order of the work
         self.steps = QActionGroup(self)
-        self.raw_action = self._action(
-            self.left, "full-run", "Raw check", "Ctrl+1", checkable=True
-        )
-        self.tests_action = self._action(
-            self.left, "tests", "Tests", "Ctrl+2", checkable=True
-        )
-        self.final_action = self._action(
-            self.left, "final", "Final check", "Ctrl+3", checkable=True
-        )
+        self.step_actions = [
+            self._action(self.left, symbol, title, key, checkable=True)
+            for symbol, title, key in STEP_ACTIONS
+        ]
+        self.raw_action, self.tests_action, self.final_action = self.step_actions
 
-        for action in (self.raw_action, self.tests_action, self.final_action):
+        for step, action in enumerate(self.step_actions):
             self.steps.addAction(action)
+            action.triggered.connect(lambda _=False, step=step: self.show_step(step))
 
         self.tests_action.setChecked(True)
-        self.raw_action.setEnabled(False)
-        self.final_action.setEnabled(False)
-        self.raw_action.triggered.connect(lambda: self.show_step(RAW_STEP))
-        self.tests_action.triggered.connect(lambda: self.show_step(TESTS_STEP))
-        self.final_action.triggered.connect(lambda: self.show_step(FINAL_STEP))
         self._build_full_page()
 
         tests = QWidget()
@@ -546,18 +553,15 @@ class McorWindow(QWidget):
         """
         Read the full run from `full/` in the local folder, when there (the
         raw video, and the corrected one for the final check), and open on
-        the step the work is at: the raw check until it is done, the final
-        check once the picked correction is saved, else the tests.
+        the step the work is at (`at`).
         """
         folder = self.folder / FULL_FOLDER
         raw = next(iter(_videos(folder, "raw")), None)
         corrected = next(iter(_videos(folder, "mcor")), None)
-        self.raw_action.setEnabled(raw is not None)
-        self.final_action.setEnabled(
-            raw is not None and corrected is not None and self.final_ready
-        )
 
         if raw is None:
+            self._show_steps()
+            self.show_step(self.at)
             return
 
         self.full_videos = [
@@ -600,13 +604,8 @@ class McorWindow(QWidget):
             self.full_plots.show_runs(["corrected"])
             self.full_missing.setText("")
 
-        if self.final_ready and corrected is not None:
-            self.show_step(FINAL_STEP)
-        elif not self.raw_checked:
-            self.show_step(RAW_STEP)
-        else:
-            self.show_step(self.step)
-
+        self._show_steps()
+        self.show_step(self.at)
         self._show_exclusions()
 
     def _shown_acquisition(self) -> None | int:
@@ -756,18 +755,48 @@ class McorWindow(QWidget):
         """The grid of the page shown."""
         return self.full_grid if self.pages.currentIndex() == FULL_PAGE else self.grid
 
+    def _reasons(self) -> list[None | str]:
+        """
+        Why each step is not open (`None` for those open): the reason the QC
+        page gave (`why_closed`), or its videos not here.
+        """
+        here = (bool(self.full_videos), True, self._corrected_there())
+
+        return [
+            reason or (None if there else NOT_HERE)
+            for reason, there in zip(self.why_closed, here)
+        ]
+
+    def _open(self, step: int) -> int:
+        """
+        `step` if open, else the last open one before it, else the first
+        open one (the tests when none is).
+        """
+        opened = [s for s, reason in enumerate(self._reasons()) if reason is None]
+
+        if not opened:
+            return TESTS_STEP
+
+        return max((s for s in opened if s <= step), default=opened[0])
+
+    def _show_steps(self) -> None:
+        """The steps open enabled, the others greyed with why in their tip."""
+        for action, (_, title, key), reason in zip(
+            self.step_actions, STEP_ACTIONS, self._reasons()
+        ):
+            action.setEnabled(reason is None)
+            action.setToolTip(self._tip(title, key) + (f"\n{reason}" if reason else ""))
+
     def show_step(self, step: int) -> None:
         """
-        Show `step`: the raw check (the raw video alone), the tests, or the
-        final check (raw | corrected), the last two on the same page.
+        Show `step`, or the open step nearest before it (see `_open`): the
+        raw check (the raw video alone), the tests, or the final check
+        (raw | corrected), the first and the last on the same page.
         """
         for grid in (self.grid, self.full_grid):
             grid.pause()
 
-        if (step == RAW_STEP and not self.full_videos) or (
-            step == FINAL_STEP and not self._corrected_there()
-        ):
-            step = TESTS_STEP
+        step = self._open(step)
 
         if step != TESTS_STEP and step != self.full_shown:
             self.full_shown = step
@@ -927,29 +956,30 @@ class McorWindow(QWidget):
 
         return self.runs.get(picked[0].name)
 
-    def set_status(self, text: str, final_ready: None | bool = None) -> None:
+    def set_status(
+        self,
+        text: str,
+        why_closed: None | Sequence[None | str] = None,
+        at: None | int = None,
+    ) -> None:
         """
-        Show the experiment status (see `pane_qc.my_experiments`), and
-        whether its picked correction is saved (Approve then, not the raw
-        check), when given.
+        Show the experiment status (see `pane_qc.my_experiments`), and when
+        given (both), why each step is not open (`why_closed`) and the step
+        the work is at (`at`), shown when it moved on, or when the step shown
+        closed.
         """
         self.state.setText(f"Status: {text}")
 
-        if final_ready is not None and final_ready != self.final_ready:
-            self.final_ready = final_ready
-            self.final_action.setEnabled(final_ready and self._corrected_there())
-            self._enable()
+        if why_closed is None or at is None:
+            return
 
-    def raw_check_done(self) -> None:
-        """The raw check is recorded: on to the tests."""
-        self.raw_checked = True
-        self.show_step(TESTS_STEP)
+        moved = at != self.at
+        self.why_closed, self.at = list(why_closed), at
+        self._show_steps()
+        step = self._open(self.at if moved else self.step)
 
-    def final_check(self) -> None:
-        """The picked correction is saved: on to the final check."""
-        self.final_ready = True
-        self.final_action.setEnabled(self._corrected_there())
-        self.show_step(FINAL_STEP)
+        if step != self.step:
+            self.show_step(step)
 
     def _corrected_there(self) -> bool:
         """Whether the full run has its corrected video, for the final check."""

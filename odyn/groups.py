@@ -3267,9 +3267,10 @@ class Group(CallRecorder):
             self.save_preview_movie(
                 grid=["raw"], save_folder=str(video.parent), size=FULL_SIZE, title="raw"
             )
-            levels = self.preview_levels
+            levels, wrote_full = self.preview_levels, True
         else:
             logger.info(f"Keeping the raw video of every acquisition, {video}")
+            wrote_full = False
 
         content = {
             "group_id": self.group_id,
@@ -3292,11 +3293,14 @@ class Group(CallRecorder):
             write_json(path, content)
             self.add_output_file(path)
 
+        # A raw check of an earlier video stands only if this one is the same
+        # (`raw_check_standing`)
         self.set_output(
             {
                 "file": path.relative_to(self.db.main_folder).as_posix(),
                 "acq_ids": acq_ids,
                 **({} if segments is None else {"segments": segments}),
+                "full_written": wrote_full,
             }
         )
 
@@ -4261,18 +4265,13 @@ class Group(CallRecorder):
         return excluded
 
     def raw_exclusions(self) -> None | list[int]:
-        """The acquisitions the latest `check_raw` left out; `None` before one."""
+        """
+        The acquisitions the raw check that stands left out
+        (`raw_check_standing`); `None` without one.
+        """
         calls = self.db.method_calls
-        mine = calls[
-            (calls["method_name"] == "Group.check_raw")
-            & (calls["group_id"] == self.group_id)
-            & calls["call_output"].map(lambda output: isinstance(output, dict))
-        ]
 
-        if mine.empty:
-            return None
-
-        return list(mine.sort_index()["call_output"].iloc[-1].get("excluded", []))
+        return raw_check_standing(calls[calls["group_id"] == self.group_id])
 
     @record_call
     def approve_mcor_files(self, *, exclude_acq_ids: Sequence[int] = ()) -> None:
@@ -5825,6 +5824,30 @@ def segment_in_name(name: str, stem: str) -> None | tuple[int, int]:
     first = int(found[1]) - 1
 
     return first, int(found[2]) - first
+
+
+def raw_check_standing(calls: pd.DataFrame) -> None | list[int]:
+    """
+    The acquisitions excluded by the raw check of a group that stands, from
+    its `calls` (rows of `method_calls`): the latest `Group.check_raw` that
+    no `Group.prepare_mcor` followed with a raw video of every acquisition
+    of its own (a check is of the video it played). `None` without one.
+    """
+    methods = ["Group.prepare_mcor", "Group.check_raw"]
+    standing = None
+
+    for _, call in calls[calls["method_name"].isin(methods)].sort_index().iterrows():
+        output = call["call_output"]
+
+        if not isinstance(output, dict):  # one that failed
+            continue
+
+        if call["method_name"] == "Group.check_raw":
+            standing = list(output.get("excluded", []))
+        elif output.get("full_written", True):
+            standing = None
+
+    return standing
 
 
 def mcor_test_folder(db, group_id: int, acquisitions: pd.DataFrame) -> Path:

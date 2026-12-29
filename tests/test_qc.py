@@ -321,3 +321,138 @@ def test_the_view_says_how_far_each_segmentation_is(tmp_path, monkeypatch):
     assert states["jobs"]["traces"]["state"] == "finished"
     assert "means" not in states and "cellpose" not in states["jobs"]
     assert qc_summary(db)["segmentation"][str(group_id)] == states  # JSON keys
+
+
+def test_each_experiment_has_the_status_of_the_step_it_is_at():
+    import pandas as pd
+    import pytest
+
+    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    from odyn.app.pane_qc import _progress
+
+    def jobs(prepare=None, runs=(), final=None, pick_call_id=5):
+        rows = [] if prepare is None else [("prepare", prepare, None)]
+        rows += [("sweep", state, None) for state in runs]
+        rows += [] if final is None else [("final", final, pick_call_id)]
+
+        return pd.DataFrame(rows, columns=["step", "state", "pick_call_id"])
+
+    pick = {"call_id": 5, "run": "rigid"}
+    raw_first, no_pick = "Finish the raw check first", "Pick a candidate first"
+
+    # Prepare: running, stopped, then done with the raw check open
+    assert _progress(jobs("running"), False, None, False) == (
+        "preparing",
+        ["Prepare is still running", raw_first, no_pick],
+        0,
+    )
+    assert _progress(jobs("stopped"), False, None, False)[:2] == (
+        "prepare stopped",
+        ["Prepare stopped", raw_first, no_pick],
+    )
+    assert _progress(jobs("finished"), False, None, False) == (
+        "ready for raw check",
+        [None, raw_first, no_pick],
+        0,
+    )
+
+    # The sweep done, the raw check not: the tests wait for it
+    swept = jobs("finished", ["finished", "running"])
+    assert _progress(swept, False, None, False)[:2] == (
+        "ready for raw check",
+        [None, raw_first, no_pick],
+    )
+
+    # The raw check done: the sweep running, stopped, then a run finished
+    assert _progress(jobs("finished", ["waiting"]), True, None, False) == (
+        "testing",
+        [None, "The sweep is still running", no_pick],
+        0,
+    )
+    assert _progress(jobs("finished"), True, None, False)[0] == "testing"
+    ended = jobs("finished", ["stopped", "timeout"])
+    assert _progress(ended, True, None, False)[:2] == (
+        "sweep stopped",
+        [None, "The sweep stopped", no_pick],
+    )
+    assert _progress(swept, True, None, False) == (
+        "ready to pick",
+        [None, None, no_pick],
+        1,
+    )
+
+    # Picked: the final correction, sent, stopped, then done; approved
+    assert _progress(swept, True, pick, False) == (
+        "correcting with rigid",
+        [None, None, "The final correction is still running"],
+        1,
+    )
+    running = jobs("finished", ["finished"], "running")
+    assert _progress(running, True, pick, False)[0] == "correcting with rigid"
+    stopped = jobs("finished", ["finished"], "stopped")
+    assert _progress(stopped, True, pick, False)[:2] == (
+        "correction with rigid stopped",
+        [None, None, "The final correction stopped"],
+    )
+    corrected = jobs("finished", ["finished"], "finished")
+    assert _progress(corrected, True, pick, False) == (
+        "ready for final check",
+        [None, None, None],
+        2,
+    )
+    assert _progress(corrected, True, pick, True) == ("approved", [None] * 3, 2)
+
+    # The final correction of an earlier pick is not that of the latest
+    earlier = jobs("finished", ["finished"], "finished", pick_call_id=3)
+    assert _progress(earlier, True, pick, False)[0] == "correcting with rigid"
+
+    # With no Prepare job (from before it was one), the raw check is open
+    assert _progress(jobs(None, ["finished"]), False, None, False)[1][0] is None
+
+
+def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):
+    import pytest
+
+    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    from odyn.app.pane_qc import my_experiments
+    from odyn.cluster import cluster_folder
+    from odyn.qc import my_recordings, my_tests
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    db, group_id = a_tested_experiment(tmp_path)
+    records = cluster_folder(tmp_path) / "mcor" / str(group_id)
+
+    for sweep in records.glob("sweep-*.json"):
+        sweep.unlink()
+
+    def prepared(state):
+        record = {
+            "step": "prepare",
+            "group_id": group_id,
+            "job_name": f"odyn-prepare-main-g{group_id}",
+            "job_id": "40",
+            "user": "tester",
+            "submitted_at": "2026-10-13 08:00:00",
+            "state": state,
+        }
+        (records / "prepare-1.json").write_text(json.dumps(record))
+        tests = my_tests(db, "tester", my_recordings(db, "tester"))
+
+        return tests, my_experiments(tests, db.main_folder, tmp_path / "base")
+
+    tests, experiments = prepared("running")
+    assert tests[["run", "state", "job", "step"]].values.tolist() == [
+        ["prepare", "running", "prepare", "prepare"]
+    ]
+    row = experiments.iloc[0]
+    assert (row["status"], row["runs"], row["stopped"]) == ("preparing", "", [])
+    assert row["finished"] == [] and row["at"] == 0
+
+    # Finished: the raw check opens at once, before any sweep
+    row = prepared("finished")[1].iloc[0]
+    assert row["status"] == "ready for raw check" and row["closed"][0] is None
+
+    # Stopped: run again by name
+    row = prepared("timeout")[1].iloc[0]
+    assert row["status"] == "prepare stopped"
+    assert (row["runs"], row["stopped"]) == ("1 stopped", [("prepare", "prepare")])

@@ -1,8 +1,8 @@
 """
 What the QC page shows, built where the share is quick to list (the cluster):
 the recordings each user submitted, the required annotations still empty,
-and each experiment's motion correction tests with their state, numbers and
-files. `qc_summary` puts all of it, for every user, in one view file
+and the motion correction jobs of each experiment with their state, numbers
+and files. `qc_summary` puts all of it, for every user, in one view file
 (`qc.json`, see `write_qc_summary`), so the page reads a few KB instead of
 listing hundreds of folders. The page then picks one user's rows and checks
 its downloads against the file lists in it (`Listing(seen, scan=False)`).
@@ -28,6 +28,7 @@ import pandas as pd
 
 from .cluster import (
     FINAL_STEP,
+    PREPARE_STEP,
     SWEEP_STEP,
     ClusterConfig,
     cluster_folder,
@@ -41,7 +42,12 @@ from .cluster import (
     step_jobs,
 )
 from .database import SyncFlag
-from .groups import FULL_FOLDER, RAW_PREVIEW_FOLDER, mcor_test_folder
+from .groups import (
+    FULL_FOLDER,
+    RAW_PREVIEW_FOLDER,
+    mcor_test_folder,
+    raw_check_standing,
+)
 from .locking import file_lock
 from .mcor_sweep import run_numbers
 from .shared import read_json, write_json
@@ -51,7 +57,7 @@ QC_FILE = "qc.json"
 
 # Bumped when the view file changes shape: an app that finds another version
 # builds the view itself instead of misreading it
-QC_VERSION = 3
+QC_VERSION = 4
 
 # The calls that add recordings, the kind each adds, and the output key listing
 # the ids it added
@@ -278,13 +284,14 @@ def my_tests(
     listing: None | Listing = None,
 ) -> pd.DataFrame:
     """
-    The test motion corrections of `user`'s experiments (`everyone`: of every
+    The motion correction jobs of `user`'s experiments (`everyone`: of every
     user's), each with its `user`: who added the experiment (not who ran a job
     of it since), the newest submitted first (as in `mine`, from
-    `my_recordings`): the last job of each run of its sweeps (the rigid run
-    first, see `last_runs`) and its last final correction (its report in
-    `full/`), with the job's state and, once a report is there, a few of its
-    numbers. `step` says which, `job` what `Group.run_again` calls it.
+    `my_recordings`): its last Prepare, the last job of each run of its
+    sweeps (the rigid run first, see `last_runs`) and its last final
+    correction (its report in `full/`), with the job's state and, once a
+    report is there, a few of its numbers. `step` says which, `job` what
+    `Group.run_again` calls it.
     `folder` is where the report is, `bytes` what downloading it copies,
     `experiment_folder` where the experiment's tests are; `local` is left
     for the app (`cache.state`). `listing` keeps what was seen of each folder
@@ -299,12 +306,15 @@ def my_tests(
         for (kind, row_id), who in mine["user"].items()
         if kind == "experiment"
     }
-    sweeps = step_jobs(db.main_folder, db.project, SWEEP_STEP)
-    finals = step_jobs(db.main_folder, db.project, FINAL_STEP)
+    prepares, sweeps, finals = (
+        step_jobs(db.main_folder, db.project, step)
+        for step in (PREPARE_STEP, SWEEP_STEP, FINAL_STEP)
+    )
     jobs = [
         job
-        for group_id in sorted(set(sweeps) | set(finals))
+        for group_id in sorted(set(prepares) | set(sweeps) | set(finals))
         for job in [
+            *prepares.get(group_id, [])[-1:],
             *last_runs(sweeps.get(group_id, [])),
             *finals.get(group_id, [])[-1:],
         ]
@@ -337,13 +347,20 @@ def my_tests(
             tops[group_id] = mcor_test_folder(db, group_id, acquisitions)
 
         top = tops[group_id]
-        final = job["step"] == FINAL_STEP
-        folder = top / (FULL_FOLDER if final else job["run"])
+        step, run = job["step"], job.get("run")
+
+        if step == PREPARE_STEP:  # no report: the test folder, no numbers
+            folder, run = top, PREPARE_STEP
+        elif step == FINAL_STEP:
+            folder, run = top / FULL_FOLDER, f"{run} (all)"
+        else:
+            folder = top / run
+
         times = [submitted[i] for i in exp_ids if i in submitted]
         row = {
             "submitted_at": max(times) if times else None,
             "path": ", ".join(str(paths.get(i, i)) for i in exp_ids),
-            "run": f"{job['run']} (all)" if final else job["run"],
+            "run": run,
             "state": TEST_STATES.get(job["state"], job["state"]),
             "local": "",
             **dict.fromkeys(TEST_NUMBERS),
@@ -353,12 +370,13 @@ def my_tests(
             "group_id": group_id,
             "experiment_folder": str(top),
             "pick_call_id": job.get("pick_call_id"),
-            "job": FINAL_STEP if final else job["run"],
-            "step": job["step"],
+            "job": job["run"] if step == SWEEP_STEP else step,
+            "step": step,
             "user": owner or job["user"],  # (added before calls were recorded)
         }
 
-        files = listing.files(folder) if job["state"] == "finished" else {}
+        finished = job["state"] == "finished" and step != PREPARE_STEP
+        files = listing.files(folder) if finished else {}
 
         if "metrics.json" in files:
             numbers = _run_numbers(folder, files)
@@ -399,22 +417,27 @@ def _run_numbers(folder: Path, files: dict[str, tuple[int, float]]) -> dict:
 
 
 def latest_raw_checks(db) -> dict[int, list[int]]:
-    """Each group's latest `check_raw`: the acquisitions it excluded."""
+    """
+    The raw check of each group that stands (`groups.raw_check_standing`):
+    the acquisitions it excluded.
+    """
     calls = db.calls
 
     if calls.empty:
         return {}
 
-    checks = calls[calls["method_name"] == "Group.check_raw"].sort_index()
-    latest: dict[int, list[int]] = {}
+    methods = ["Group.prepare_mcor", "Group.check_raw"]
+    calls = calls[calls["method_name"].isin(methods)]
+    found = {
+        int(group_id): raw_check_standing(rows)
+        for group_id, rows in calls.groupby("group_id")
+    }
 
-    for _, call in checks.iterrows():
-        output = call["call_output"]
-
-        if isinstance(output, dict):  # not one that failed
-            latest[int(call["group_id"])] = list(output.get("excluded", []))
-
-    return latest
+    return {
+        group_id: excluded
+        for group_id, excluded in found.items()
+        if excluded is not None
+    }
 
 
 def my_missing(db, mine: pd.DataFrame) -> pd.DataFrame:

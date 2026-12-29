@@ -1480,10 +1480,15 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     assert len(experiments) == 1
 
     # Approved after the latest pick: approved; a pick after it: not
-    pick = {"call_id": 5, "run": "s128"}
+    pick, checked = {"call_id": 5, "run": "s128"}, {group_id: []}
     status = [
         my_experiments(
-            tests, db.main_folder, tmp_path / "base", {group_id: pick}, None, approved
+            tests,
+            db.main_folder,
+            tmp_path / "base",
+            {group_id: pick},
+            checked,
+            approved,
         )["status"].iloc[0]
         for approved in ({group_id: {"call_id": 7}}, {group_id: {"call_id": 3}}, None)
     ]
@@ -1530,14 +1535,14 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     assert row["folder"] == str(top / "full")
     assert (row["user"], row["job"], row["pick_call_id"]) == ("tester", "final", 5)
     row = my_experiments(
-        tests, db.main_folder, tmp_path / "base", {group_id: pick}
+        tests, db.main_folder, tmp_path / "base", {group_id: pick}, checked
     ).iloc[0]
     assert row["status"] == "correcting with s128" and row["correcting"]
     jobs = cluster_folder(tmp_path) / "jobs"
     (jobs / f"odyn-final-main-g{group_id}-30.out").write_text("...\nfinished now\n")
     tests = my_tests(db, "tester", my_recordings(db, "tester"))
     row = my_experiments(
-        tests, db.main_folder, tmp_path / "base", {group_id: pick}
+        tests, db.main_folder, tmp_path / "base", {group_id: pick}, checked
     ).iloc[0]
     assert row["status"] == "ready for final check" and not row["correcting"]
 
@@ -1596,7 +1601,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
 
     # One row for the experiment, whatever its tests
     rows = qc.experiments[["path", "status", "runs", "local copy"]].values.tolist()
-    assert rows == [["20260304/m1/e1", "ready to compare", "2 of 3 finished", "no"]]
+    assert rows == [["20260304/m1/e1", "ready for raw check", "2 of 3 finished", "no"]]
     assert qc.experiments["size"].iloc[0].endswith("B")
     assert qc.download_all.text().startswith("Download all (1 experiment, ")
 
@@ -1883,6 +1888,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
 
     monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
     db, group_id = a_tested_experiment(tmp_path / "data")
+    db.groups[group_id].check_raw()  # the tests open after it
     del db
     gc.collect()
     asked = []
@@ -1907,7 +1913,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     qc.tests_view.selectRow(0)
     qc.compare.click()
     mcor = next(iter(qc.windows.values()))
-    assert mcor.state.text() == "Status: ready to compare; raw check: not yet"
+    assert mcor.state.text() == "Status: ready to pick; raw check: done"
 
     # One run picked, never raw; another set aside first
     assert not mcor.pick_action.isEnabled()
@@ -2007,7 +2013,7 @@ def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
     settle(window.context)
     row = qc.experiments.iloc[0]
     assert [row["status"], row["runs"], row["local copy"]] == [
-        "waiting for the cluster",
+        "ready for raw check",
         "0 of 3 finished",
         "",
     ]
@@ -2147,6 +2153,185 @@ def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monke
     mcor = next(iter(qc.windows.values()))
     assert mcor.raw_action.isChecked()
     assert "No test run finished yet" in mcor.missing.text()
+    mcor.close()
+
+
+def a_prepare_job(main, group_id, state) -> None:
+    """The Prepare job of `group_id`, in the `state` the tick recorded."""
+    import json
+
+    from odyn.cluster import cluster_folder
+
+    record = cluster_folder(main) / "mcor" / str(group_id) / "prepare-1.json"
+    record.write_text(
+        json.dumps(
+            {
+                "step": "prepare",
+                "group_id": group_id,
+                "job_name": f"odyn-prepare-main-g{group_id}",
+                "job_id": "40",
+                "user": "tester",
+                "submitted_at": "2026-10-13 08:00:00",
+                "state": state,
+            }
+        )
+    )
+
+
+def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
+    import gc
+    import json
+
+    from odyn import Database
+    from odyn.cluster import TickReport, apply_claims, cluster_folder, latest_picks
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
+    top = db.groups[group_id].mcor_test_folder()
+    del db
+    gc.collect()
+    a_prepare_job(main, group_id, "finished")
+    a_video(top / "full" / "G_e1_raw.avi")
+    monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
+
+    window.context.set_user("tester")
+    qc = window.qc
+    window.show_page(qc)
+    qc.reload()
+    settle(window.context)
+
+    def status() -> str:
+        return qc.experiments["status"].iloc[0]
+
+    def download_and_open():
+        qc.tests_view.selectRow(0)
+        qc.download.click()
+        wait_until(lambda: qc.downloads is None)
+        settle(window.context)
+        qc.tests_view.selectRow(0)
+        qc.compare.click()
+
+        return next(iter(qc.windows.values()))
+
+    # The sweep done, the raw check not: on the raw check, the tests shut
+    assert status() == "ready for raw check"
+    mcor = download_and_open()
+    assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
+    assert mcor.tests_action.toolTip().endswith("\nFinish the raw check first")
+    assert mcor.final_action.toolTip().endswith("\nPick a candidate first")
+
+    # The raw check claimed: the tests open, and the window goes on to them
+    mcor.check_action.trigger()
+    wait_until(lambda: status() == "ready to pick")
+    assert mcor.tests_action.isEnabled() and mcor.tests_action.isChecked()
+
+    # Recorded, then a pick: the final check waits for its correction
+    apply_claims(main, None, TickReport())
+    names = [tile.video.name for tile in mcor.grid.tiles]
+    mcor.grid.tiles[names.index("rigid")].clicked.emit(False)
+    mcor.pick_action.trigger()
+    wait_until(lambda: status().startswith("rigid picked by tester"))
+    apply_claims(main, None, TickReport())
+    final = {
+        "step": "final",
+        "group_id": group_id,
+        "job_name": f"odyn-final-main-g{group_id}",
+        "job_id": "30",
+        "user": "tester",
+        "submitted_at": "2026-10-14 09:00:00",
+        "state": "running",
+        "run": "rigid",
+        "settings": {},
+        "pick_call_id": latest_picks(Database(main))[group_id]["call_id"],
+    }
+    record = cluster_folder(main) / "mcor" / str(group_id) / "final-1.json"
+    record.write_text(json.dumps(final))
+    qc.reload()
+    wait_until(lambda: status() == "correcting with rigid")
+    assert not mcor.final_action.isEnabled()
+    assert mcor.final_action.toolTip().endswith(
+        "\nThe final correction is still running"
+    )
+
+    # Done: open once its corrected video is here, and opened on it
+    record.write_text(json.dumps({**final, "state": "finished"}))
+    a_video(top / "full" / "G_e1_mcor.avi")
+    qc.reload()
+    wait_until(lambda: status() == "ready for final check")
+    assert mcor.final_action.toolTip().endswith("\nNot downloaded yet")
+    mcor.close()
+    mcor = download_and_open()
+    assert mcor.final_action.isEnabled() and mcor.final_action.isChecked()
+    assert mcor.raw_action.isEnabled() and mcor.tests_action.isEnabled()
+    mcor.close()
+
+
+def test_an_experiment_with_only_prepare_is_checked_and_run_again(
+    window, tmp_path, monkeypatch
+):
+    import gc
+    import json
+
+    from odyn import Database
+    from odyn.cluster import TickReport, apply_claims, cluster_folder
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
+    top = db.groups[group_id].mcor_test_folder()
+    del db
+    gc.collect()
+    records = cluster_folder(main) / "mcor" / str(group_id)
+
+    for sweep in records.glob("sweep-*.json"):
+        sweep.unlink()
+
+    a_prepare_job(main, group_id, "timeout")
+    monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
+
+    window.context.set_user("tester")
+    qc = window.qc
+    window.show_page(qc)
+    qc.reload()
+    settle(window.context)
+
+    def row():
+        return qc.experiments.iloc[0]
+
+    # A row before any sweep; Prepare stopped, run again by name
+    assert (row()["status"], row()["runs"]) == ("prepare stopped", "1 stopped")
+    qc.tests_view.selectRow(0)
+    assert qc.run_again.isEnabled()
+    qc.run_again.click()
+    wait_until(lambda: row()["status"].startswith("run again by tester"))
+    claimed = cluster_folder(main) / "claims" / f"g{group_id}-again.json"
+    assert json.loads(claimed.read_text())["runs"] == ["prepare"]
+    apply_claims(main, None, TickReport())
+    runs = Database(main).latest_calls("run_again")["output_runs"]
+    assert runs.iloc[0] == ["prepare"]
+
+    # Finished: the raw check opens at once
+    a_prepare_job(main, group_id, "finished")
+    a_video(top / "full" / "G_e1_raw.avi")
+    qc.reload()
+    wait_until(lambda: row()["status"] == "ready for raw check")
+    assert row()["runs"] == ""
+    qc.tests_view.selectRow(0)
+    assert not qc.run_again.isEnabled()
+    qc.download.click()
+    wait_until(lambda: qc.downloads is None)
+    settle(window.context)
+    qc.tests_view.selectRow(0)
+    qc.compare.click()
+    mcor = next(iter(qc.windows.values()))
+    assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
+
+    # Claimed, the tests wait for the sweep, and the window stays
+    mcor.check_action.trigger()
+    wait_until(lambda: row()["status"] == "testing")
+    assert mcor.raw_action.isChecked()
+    assert mcor.tests_action.toolTip().endswith("\nThe sweep is still running")
     mcor.close()
 
 
