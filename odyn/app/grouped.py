@@ -236,6 +236,7 @@ class GroupedTable(QTreeWidget):
         """Select the row of `key`, if it is shown, without saying so."""
         self.selected = key
         self.fill(self.columns, self.groups)
+        self.scrollToItem(self.currentItem())
 
     # ----------------------------------------------------------------- #
     # The headings: drawn across the columns, folded and followed here

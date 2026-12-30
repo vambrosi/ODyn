@@ -397,6 +397,58 @@ def test_the_mouse_and_the_day_are_links(page):
     assert page.counts[-1] == "5 recordings of 2 mice"
 
 
+def test_the_card_leads_to_what_goes_with_a_recording(page, monkeypatch):
+    def said():
+        rows = [row for row in page.card.linked.rows if not row[0].isHidden()]
+
+        return {
+            name.text(): QTextDocumentFragment.fromHtml(value.text()).toPlainText()
+            for name, value in rows
+        }
+
+    page.rows[STACK]["mouse_id"] = 1  # another day of the mouse
+    page.show_view({}, LINKED)
+    pick(page, E1)
+    assert said() == {
+        "Conditions": "baseline (1-80), ket/xyl (81-160)",
+        "Programs": "passive (1-80, 81-160)",
+        "Odor panel": "16 Odors, made 3 days before",
+        "Pupil videos": "160",
+        "Same day": "e2 grab",
+        "Other days": f"{show_day('2026-01-02')} z-stack (e1)",
+    }
+
+    # To the page of the panels, to the videos, and to another recording, even
+    # if the search or a folded heading hides it
+    panels, opened = [], []
+    page.panel_wanted.connect(panels.append)
+    monkeypatch.setattr(
+        "odyn.app.card.QDesktopServices.openUrl",
+        lambda url: opened.append(Path(url.toLocalFile())) or True,
+    )
+    page.card.linked.followed.emit("panel")
+    page.card.linked.followed.emit("videos")
+    assert panels == ["16 Odors"]
+    assert opened == [page.context.main_folder / "20260101/m1/camera"]
+
+    page.search.setText("deep cells")
+    page.table.folded.add("m1")
+    page.card.linked.followed.emit("experiment:2")
+    settle(page)
+    assert page.card.key == page.table.selected == E2 and not page.search.text()
+    row = page.table.currentItem()
+    assert row.parent().isExpanded() and page.table.visualItemRect(row).height()
+
+    # What was typed is not lost on the way
+    page.card.sections["experiment"].form.rows["goal"].editor.setText("typed")
+    monkeypatch.setattr(page.context, "confirm", lambda *_: False)
+    page.card.linked.followed.emit("experiment:1")
+    assert page.card.key == page.table.selected == E2
+
+    page.show_view({}, {})
+    assert list(said()) == ["Same day", "Other days"]
+
+
 def test_the_card_writes_what_changed_and_nothing_else(page):
     card, today = page.card, show_day(date.today())
     assert not card.save_changes.isEnabled()  # nothing is shown yet

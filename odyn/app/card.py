@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 
 from collections.abc import Mapping
+from html import escape
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
@@ -74,9 +75,19 @@ READ_AFTER_MS = 200
 def dim(text: str = "") -> QLabel:
     label = QLabel(text)
     label.setStyleSheet(text_style("computed"))
-    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    by_mouse = Qt.TextInteractionFlag.TextSelectableByMouse
+    label.setTextInteractionFlags(
+        by_mouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
+    )
 
     return label
+
+
+def link(target: str, text: str) -> str:
+    """A link for a label, which says `target` once it is clicked."""
+    plain = f"{text_style('info')} text-decoration: none"
+
+    return f'<a href="{escape(target)}" style="{plain}">{escape(text)}</a>'
 
 
 class NoteBox(QTextEdit):
@@ -232,7 +243,12 @@ class Section(QWidget):
 
 
 class ReadOnly(QWidget):
-    """What is known and cannot be changed here, by name, without the blanks."""
+    """
+    What is known and cannot be changed here, by name, without the blanks. The
+    values can have a `link`, and `followed` says which one was clicked.
+    """
+
+    followed = Signal(str)
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
@@ -254,6 +270,7 @@ class ReadOnly(QWidget):
         for n in range(len(self.rows), len(said)):
             self.rows.append((QLabel(), dim()))
             self.rows[n][1].setWordWrap(True)
+            self.rows[n][1].linkActivated.connect(self.followed)
 
             for column, label in enumerate(self.rows[n]):
                 self.grid.addWidget(label, n, column, Qt.AlignmentFlag.AlignTop)
@@ -352,7 +369,8 @@ class Card(QWidget):
     """
     One row of `browse.recordings`, by `show_row`: at once, from the row, and
     then who wrote each thing on it, from the database. `buttons` go at the foot
-    of the card, and `followed` fires with "mouse" or "day" as one is clicked.
+    of the card, and `followed` fires with the target of a link clicked: "mouse",
+    "day", or one of those given to `show_linked`.
 
     Nothing is written before `save`, and then only what changed, as annotations
     of what they are about (`Database.add_annotations`). Another row can be shown
@@ -408,9 +426,11 @@ class Card(QWidget):
         self.below = QVBoxLayout()
         self.below.setSpacing(style.SECTIONS_PX)
         layout.addLayout(self.below)
-        self.metadata, self.progress = ReadOnly("Metadata"), ProgressList()
+        self.metadata, self.linked = ReadOnly("Metadata"), ReadOnly("Linked")
+        self.linked.followed.connect(self.followed)
+        self.progress = ProgressList()
 
-        for part in (self.metadata, self.progress):
+        for part in (self.metadata, self.linked, self.progress):
             layout.addWidget(part)
             part.hide()
 
@@ -418,7 +438,7 @@ class Card(QWidget):
 
         self.show_folder = QPushButton("Show folder")
         self.show_folder.setStatusTip("Open its folder on the server")
-        self.show_folder.clicked.connect(self._show_folder)
+        self.show_folder.clicked.connect(lambda: self.open_folder())
         self.save_changes = QPushButton("Save changes")
         self.save_changes.clicked.connect(self.save)
         self.buttons = QHBoxLayout()
@@ -573,6 +593,11 @@ class Card(QWidget):
 
         return files | annotated | mouse
 
+    def show_linked(self, values: Mapping[str, str]) -> None:
+        """What goes with the recording, by name, with a `link` in some."""
+        self.linked.set_values(values)
+        self.linked.setVisible(any(values.values()))
+
     def show_progress(self, pipeline: None | Pipeline) -> None:
         """How far the pipeline is on the experiment, if it has it."""
         self.progress.setVisible(pipeline is not None)
@@ -696,9 +721,10 @@ class Card(QWidget):
         job = self.context.run(write, saved, label, writes=True, one_lock=True)
         job.failed.connect(failed)
 
-    def _show_folder(self) -> None:
+    def open_folder(self, inside: str = "") -> None:
+        """Open the folder of the recording, or one `inside` it."""
         folder = self.context.main_folder / str(self.row["path"])
-        folder = folder if folder.is_dir() else folder.parent
+        folder = (folder if folder.is_dir() else folder.parent) / inside
 
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
             self.context.status.emit(f"Could not open {folder}")
@@ -706,12 +732,11 @@ class Card(QWidget):
 
 def _path(row: Mapping[str, Any]) -> str:
     """The mouse, the day (links, both) and the name of a recording, in a line."""
-    link = f'style="{text_style("info")} text-decoration: none"'
     between = f'<span style="{text_style("computed")}">&nbsp;›&nbsp;</span>'
     parts = (
-        f'<a href="mouse" {link}>m{int(row["mouse_id"])}</a>',
-        f'<a href="day" {link}>{show_day(row["day"], year=True)}</a>',
-        f'<b>{row["name"]}</b>',
+        link("mouse", f"m{int(row['mouse_id'])}"),
+        link("day", show_day(row["day"], year=True)),
+        f"<b>{row['name']}</b>",
     )
 
     return between.join(parts)

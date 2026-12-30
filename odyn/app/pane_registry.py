@@ -917,7 +917,10 @@ class PanelsPane(QWidget):
         context.follow_changes(self, self.reload)
         self.reload()
 
-    def reload(self) -> None:
+    def reload(self, show: None | str = None) -> None:
+        """Read the panels again, then `show` one of them, if there is it."""
+        self.added = show or self.added
+
         def load(db):
             vials = db.vials.join(db.panels["panel_name"], on="panel_id")
             vials = vials.join(db.odors["odor_name"], on="odor_id")

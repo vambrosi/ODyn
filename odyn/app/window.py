@@ -312,6 +312,7 @@ class MainWindow(QMainWindow):
         self.qc.viewed.connect(self.experiments.show_view)
         self.experiments.progress_wanted.connect(lambda: self.qc.reload(build=False))
         self.experiments.mouse_wanted.connect(self._show_mouse)
+        self.experiments.panel_wanted.connect(self._show_panel)
         self.sessions.part_added.connect(
             lambda name: self.open_part(self.context.draft, name)
         )
@@ -552,6 +553,10 @@ class MainWindow(QMainWindow):
     def _show_mouse(self, mouse_id: int) -> None:
         self.show_page(self.mice)
         self.mice.reload(show=mouse_id)
+
+    def _show_panel(self, name: str) -> None:
+        self.show_page(self.panels)
+        self.panels.reload(show=name)
 
     # ----------------------------------------------------------------- #
     # The bottom bar

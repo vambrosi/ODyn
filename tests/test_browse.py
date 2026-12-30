@@ -14,6 +14,7 @@ from odyn.browse import (
     Pipeline,
     annotation,
     facts,
+    linked,
     flagged,
     mice,
     notes,
@@ -104,6 +105,17 @@ def test_every_column_of_the_files_and_the_mouse_has_a_name(tmp_path):
     # Only what joins the tables is left out, and what names a recording
     joins = {"session_id", "exp_id", "mouse_id", "exp_number", "day", "name"}
     assert set(table.columns) - Reads.read == joins
+
+
+def test_the_age_of_the_vials_is_in_words():
+    def said(made_on):
+        return linked({"panel": "16 Odors", "made_on": made_on}, "2026-01-05")
+
+    assert said("2026-01-05")["Odor panel"] == "16 Odors, made the same day"
+    assert said("2026-01-04")["Odor panel"] == "16 Odors, made 1 day before"
+    assert said("2026-01-07")["Odor panel"] == "16 Odors, made 2 days after"
+    assert linked({"panel": "Old"}, "2026-01-05")["Odor panel"] == "Old"
+    assert not any(linked({}, "2026-01-05").values())
 
 
 def test_a_new_project_has_no_recordings(tmp_path):

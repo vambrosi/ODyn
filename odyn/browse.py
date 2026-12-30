@@ -18,6 +18,7 @@ No Qt in here: the Experiments page shows it, and a notebook can read it.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -266,6 +267,30 @@ def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) ->
         said += [f"group {int(row['group_id'])}"] if row["group_id"] > 0 else []
 
     return ", ".join(said)
+
+
+def linked(links: Mapping[str, Any], day: str) -> dict[str, str]:
+    """
+    What goes with an experiment of `day` (its `links`, by `LINKS`), in words: with
+    the TIFF numbers of each condition and program, and how old the vials were.
+    """
+    said = {}
+
+    for name in ("Conditions", "Programs"):
+        runs = links.get(LINKS[name], {}).items()
+        said[name] = ", ".join(f"{one} ({numbers})" for one, numbers in runs)
+
+    said["Odor panel"] = links.get("panel", "")
+
+    if "made_on" in links:
+        days = (date.fromisoformat(day) - date.fromisoformat(links["made_on"])).days
+        apart = "1 day" if abs(days) == 1 else f"{abs(days)} days"
+        apart += " before" if days > 0 else " after"
+        said["Odor panel"] += f", made {apart if days else 'the same day'}"
+
+    said["Pupil videos"] = str(links.get("videos", ""))
+
+    return said
 
 
 def notes(kind: str, row: Mapping[str, Any]) -> str:

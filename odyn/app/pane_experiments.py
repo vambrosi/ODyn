@@ -36,6 +36,7 @@ from ..browse import (
     Pipeline,
     annotation,
     flagged,
+    linked,
     notes,
     recordings,
     where,
@@ -43,7 +44,7 @@ from ..browse import (
 from ..drafts.fields import TEXT, Field, registry_fields
 from ..utils import show_day
 from .bars import line
-from .card import FLAG, NOTE, TITLES, Card
+from .card import FLAG, NOTE, TITLES, Card, link
 from .context import Context
 from .grouped import GroupedTable, Heading, Mark, Row
 from .models import blank, show
@@ -151,6 +152,7 @@ class ExperimentsPane(QWidget):
 
     progress_wanted = Signal()  # answered with `show_view`
     mouse_wanted = Signal(int)
+    panel_wanted = Signal(str)
     counted = Signal(str)  # how many recordings the table has, in words
 
     def __init__(self, context: Context, parent=None):
@@ -241,7 +243,9 @@ class ExperimentsPane(QWidget):
 
         if self.isVisible():
             self._show()
-            self.card.show_progress(self._pipeline(self.card.key))
+
+            if self.card.key in self.rows:
+                self._show_known(self.card.key)
 
     def _pipeline(self, key: None | tuple[str, int]) -> None | Pipeline:
         """How far the experiment `key` is (`None` for a z-stack, or before any job)."""
@@ -252,7 +256,34 @@ class ExperimentsPane(QWidget):
 
     def _show_card(self, key: tuple[str, int]) -> None:
         self.card.show_row(key, self.rows[key])
+        self._show_known(key)
+
+    def _show_known(self, key: tuple[str, int]) -> None:
+        """On the card, what goes with the recording `key`, and its progress."""
+        row = self.rows[key]
+        said = linked(self._links(row), row["day"])
+
+        for name, target in (("Odor panel", "panel"), ("Pupil videos", "videos")):
+            said[name] = link(target, said[name]) if said[name] else ""
+
+        self.card.show_linked(said | self._around(key))
         self.card.show_progress(self._pipeline(key))
+
+    def _around(self, key: tuple[str, int]) -> dict[str, str]:
+        """Links to the other recordings of the mouse of `key`."""
+        row, around = self.rows[key], {"Same day": [], "Other days": []}
+
+        for (kind, row_id), one in self.rows.items():
+            if one["mouse_id"] != row["mouse_id"] or (kind, row_id) == key:
+                continue
+
+            today = one["day"] == row["day"]
+            text = _name(one) if today else f"{show_day(one['day'])} {_name(one)}"
+            text = text.replace(" ", "\N{NO-BREAK SPACE}")
+            near = around["Same day" if today else "Other days"]
+            near.append(link(f"{kind}:{row_id}", text))
+
+        return {name: ", ".join(links) for name, links in around.items()}
 
     def _answers(self) -> dict[str, dict[str, list[str]]]:
         """The texts given before for each field, the most used first."""
@@ -286,8 +317,7 @@ class ExperimentsPane(QWidget):
         cells: Cells = {
             "Day": lambda row: date.fromisoformat(row["day"]),
             "Mouse": lambda row: f"m{int(row['mouse_id'])}",
-            "Exp": lambda row: row["name"]
-            + (" grab" if row["exp_type"] == "grab" else ""),
+            "Exp": _name,
             "Goal": _goal,
             "Obj": METADATA["Objective"],
             "QC": self._qc,
@@ -304,8 +334,8 @@ class ExperimentsPane(QWidget):
                 cell = partial(annotation, target=target, key=field.key)
                 columns[f"{target}_{field.key}" if around else field.key] = title, cell
 
-        linked = {name: partial(self._linked, of=of) for name, of in LINKS.items()}
-        read = METADATA | linked | MOUSE_DATA
+        links = {name: partial(self._linked, of=of) for name, of in LINKS.items()}
+        read = METADATA | links | MOUSE_DATA
         columns |= {name: (name, cell) for name, cell in read.items()}
         columns["Notes"] = "Notes", lambda row: notes(row["kind"], row)
 
@@ -346,10 +376,13 @@ class ExperimentsPane(QWidget):
 
         return "" if pipeline is None else pipeline.status
 
+    def _links(self, row: dict) -> dict:
+        """What goes with an experiment (`qc.recording_links`)."""
+        return self.links.get(str(row["id"]), {}) if row["kind"] == EXPERIMENT else {}
+
     def _linked(self, row: dict, of: str) -> Any:
-        """What goes with an experiment, one of `LINKS`, or the names of several."""
-        links = self.links.get(str(row["id"]), {}) if row["kind"] == EXPERIMENT else {}
-        found = links.get(of)
+        """One of `LINKS` for a row of the table: only the names of several."""
+        found = self._links(row).get(of)
 
         return ", ".join(found) if isinstance(found, dict) else found
 
@@ -382,13 +415,23 @@ class ExperimentsPane(QWidget):
 
         return Heading(f"m{name}", known, _count(len(rows)))
 
-    def _follow(self, link: str) -> None:
-        """Go where the title of the card points: to the mouse, or the day."""
-        if link == "mouse":
+    def _follow(self, target: str) -> None:
+        """Go where a link of the card points."""
+        kind, _, row_id = target.partition(":")
+
+        if target == "mouse":
             self.mouse_wanted.emit(self.card.targets[MOUSE])
-        else:
+        elif target == "day":
             self.search.clear()
             self.grouping.setCurrentText(BY_DAY)
+        elif target == "panel":
+            self.panel_wanted.emit(self._links(self.card.row)["panel"])
+        elif target == "videos":
+            self.card.open_folder("camera")
+        elif self.let_go():
+            self.search.clear()  # it may hide the row
+            self.table.select((kind, int(row_id)))
+            self._show_card((kind, int(row_id)))
 
     def _pick(self, key: tuple[str, int]) -> None:
         if self.let_go():
@@ -410,6 +453,10 @@ class ExperimentsPane(QWidget):
 
 def _count(rows: int) -> str:
     return "1 recording" if rows == 1 else f"{rows} recordings"
+
+
+def _name(row: dict) -> str:
+    return row["name"] + (" grab" if row["exp_type"] == "grab" else "")
 
 
 def _said(value: Any) -> bool:

@@ -2213,9 +2213,10 @@ def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch)
     assert "rigid" in [run.name for run in qc.experiments.iloc[0]["finished"]]
 
 
-def test_the_experiments_page_leads_to_the_mice(window, tmp_path):
+def test_the_experiments_page_leads_to_the_mice_and_the_panels(window, tmp_path):
     db = Database(tmp_path / "data", user="tester")
     db.set_mouse(mouse_id=9, sex="M")
+    db.add_panel(panel_name="16 Odors", positions={1: 1})
     window.show_page(window.experiments)
     settle(window.context)
     assert window.resting.text() == "0 recordings of 0 mice"
@@ -2225,6 +2226,11 @@ def test_the_experiments_page_leads_to_the_mice(window, tmp_path):
     assert window.pages.currentWidget() is window.mice
     assert window.mice.form.values() == {"mouse_id": 9, "sex": "M"}
     assert window.resting.text() == ""
+
+    window.experiments.panel_wanted.emit("16 Odors")
+    settle(window.context)
+    assert window.pages.currentWidget() is window.panels
+    assert window.panels.form.values()["panel_name"] == "16 Odors"
 
 
 def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monkeypatch):
