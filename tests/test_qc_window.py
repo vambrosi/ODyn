@@ -1,0 +1,131 @@
+"""
+`odyn.app.qc_window`, offscreen: what the windows opened from the QC page
+share, seen in both (the motion correction and the ROIs): the same buttons in
+the same place, and the card of the shortcuts of the page shown.
+"""
+
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Needs Qt and the system libraries it loads: skipped where either is missing
+try:
+    from PySide6.QtWidgets import QApplication, QLabel
+
+except ImportError as error:  # a missing library, not a missing module
+    pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
+
+from odyn.app.curation_window import CurationWindow  # noqa: E402
+from odyn.app.mcor_window import McorWindow, Run  # noqa: E402
+from test_curation_window import files, press  # noqa: E402
+from test_player import a_video  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def windows(app, tmp_path):
+    """Each window with something to show, and with its decisions."""
+    a_video(tmp_path / "raw" / "e1_raw.avi")
+    a_video(tmp_path / "e1_test.avi")
+    mean, candidates = files(tmp_path)
+    opened = [
+        McorWindow(
+            "20260304/m1/e1",
+            tmp_path,
+            [Run("test", tmp_path)],
+            print,
+            pick=lambda run, hidden: None,
+        ),
+        CurationWindow(
+            "20260304/m1/e1",
+            1,
+            mean,
+            candidates,
+            submit=lambda curated, counts: None,
+            main_folder=tmp_path,
+        ),
+    ]
+
+    for window in opened:
+        window.show()
+
+    opened[1].loader.wait()
+    app.processEvents()
+    app.processEvents()
+
+    yield opened
+
+    for window in opened:
+        window.close()
+
+
+def on_card(window) -> dict[str, str]:
+    """What the shortcuts card lists: what each key, and the mouse, does."""
+    texts = [label.text() for label in window.help.rows.findChildren(QLabel)]
+
+    return dict(zip(texts[::2], texts[1::2]))
+
+
+def test_the_buttons_both_windows_have_are_in_the_same_place(windows):
+    def named(bar) -> list[tuple[str, str]]:
+        return [(a.text(), a.data()) for a in bar.actions() if a.isVisible()]
+
+    mcor, rois = windows
+    assert [named(w.right)[:2] for w in windows] == [
+        [("Zoom to fit", "0"), ("Clear selection", "Esc")]
+    ] * 2
+    first = [action.text() for action in (mcor.fit_action, mcor.select_action)]
+    assert first == [action.text() for action in (rois.fit_action, rois.select_action)]
+
+    # A line, the shortcuts, a line, and what ends the step
+    assert [named(w.foot)[1] for w in windows] == [("Shortcuts", "?")] * 2
+    assert [named(w.foot)[-1] for w in windows] == [
+        ("Pick candidate", "Ctrl+Return"),
+        ("Submit the ROIs", "Ctrl+Return"),
+    ]
+
+
+def test_the_foot_stays_in_view_in_a_short_window(app, windows):
+    for window in windows:
+        window.resize(1000, 420)
+        app.processEvents()
+
+        def seen(bar) -> list[bool]:
+            shown = [action for action in bar.actions() if action.isVisible()]
+            return [bar.widgetForAction(action).isVisible() for action in shown]
+
+        assert all(seen(window.foot)) and not all(seen(window.right))
+
+
+def test_the_shortcuts_card_lists_the_page_shown(windows):
+    mcor, rois = windows
+    press(mcor, "?")
+    assert mcor.help.isVisible()
+    listed = on_card(mcor)
+    assert listed["Space"] == "Play or pause" and listed["S"] == "Star"
+    assert listed["Click on plots"] == "Go to frame"
+    assert "Pick candidate" in listed.values()
+    assert "Approve corrected files" not in listed.values()  # of another step
+
+    # Esc puts it away, and leaves what is selected
+    mcor.grid.tiles[1].clicked.emit(False)
+    press(mcor, "Esc")
+    assert not mcor.help.isVisible() and len(mcor.grid.focused) == 1
+    press(mcor, "Esc")
+    assert mcor.grid.focused == []
+
+    # Another page has others, and showing it puts the card away
+    press(rois, "?")
+    assert on_card(rois)["B"] == "Switch between basin and image"
+    assert "Back to average" not in on_card(rois).values()
+    rois.steps.actions()[1].trigger()
+    assert not rois.help.isVisible()
+    press(rois, "?")
+    assert on_card(rois)["A"] == "Back to average"
+    assert "Switch between basin and image" not in on_card(rois).values()

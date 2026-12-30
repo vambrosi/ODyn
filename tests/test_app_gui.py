@@ -168,9 +168,9 @@ def test_window_opens_on_users_with_every_page_in_the_left_bar(window):
     assert window.pages.currentWidget() is window.tables
     assert window.view == "page"
 
-    # no session yet: the right bar holds only the day's actions
-    assert window.today == {}
-    assert [a.toolTip() for a in window.right.actions() if a.toolTip()] == [
+    # no session yet: the right bar has only the day's actions, at its foot
+    assert window.today == {} and window.right.actions() == []
+    assert [a.toolTip() for a in window.foot.actions() if a.toolTip()] == [
         "Add session",
         "Add experiment",
         "Add z-stacks",
@@ -185,7 +185,7 @@ def test_window_opens_on_users_with_every_page_in_the_left_bar(window):
     assert not window.selection.isVisibleTo(window)
 
     # the recorder sits right after the Add buttons, a line between it and Undo
-    actions = window.right.actions()
+    actions = window.foot.actions()
     at = actions.index(window.page_actions[window.recorder])
     assert actions[at - 1].toolTip() == "Add z-stacks"
     assert actions[at + 1].isSeparator() and actions[at + 2] is window.undo_action

@@ -353,8 +353,14 @@ QToolBar {{
 }}
 QToolBar::separator {{
     background: {c['line']};
+}}
+QToolBar::separator:vertical {{
     height: 1px;
     margin: 6px 4px;
+}}
+QToolBar::separator:horizontal {{
+    width: 1px;
+    margin: 4px 6px;
 }}
 QToolBar QToolButton {{
     border: 1px solid transparent;
@@ -372,6 +378,23 @@ QToolBar QToolButton:checked {{
 QToolBar QToolButton:checked:disabled {{
     background: transparent;
     border-color: transparent;
+}}
+QToolBar QToolButton#qt_toolbar_ext_button {{
+    /* Qt's button for what a short bar has no room for: only 12 px tall, so
+       with the padding of the others nothing is left of it */
+    padding: 0px;
+}}
+QFrame#card {{
+    /* floats over an image or a page */
+    background: palette(window);
+    border: 1px solid palette(mid);
+    border-radius: {RADIUS}px;
+}}
+QLabel#key {{
+    background: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 4px;
+    padding: 0px 5px;
 }}
 QLabel#tip {{
     border: 1px solid palette(highlight);

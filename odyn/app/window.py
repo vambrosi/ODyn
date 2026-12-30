@@ -26,17 +26,15 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QScrollArea,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QToolBar,
-    QToolButton,
-    QVBoxLayout,
     QWidget,
 )
 
 from ..utils import logger
 from . import style
+from .bars import button, foot, side_bar
 from .cache import cache_folder, cache_size, human_size
 from .context import Context
 from ..drafts.draft import FOLDER_OF, Draft, drafts_folder
@@ -191,7 +189,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.sessions.no_session_page)
 
         # Left: registries and browsing
-        self.left = self._bar("Pages")
+        self.left = side_bar("Pages", self.row)
         self.row.addWidget(line(vertical=True))
         self.row.addWidget(middle, 1)
         self.row.addWidget(line(vertical=True))
@@ -215,8 +213,8 @@ class MainWindow(QMainWindow):
 
         # Right: the day's sessions (rebuilt as they change), the day's
         # actions at the foot
-        self.right = self._bar("Today")
-        self.today_foot = self._foot(self.right)
+        self.right = side_bar("Today", self.row)
+        self.foot = foot(self.right)
         self.today: dict[tuple[int, None | str], QAction] = {}
         self.today_extras: list[QAction] = []
 
@@ -234,17 +232,16 @@ class MainWindow(QMainWindow):
             ("submit-session", "Submit session", self.sessions.submit),
         ):
             if entry is None:
-                self.right.addSeparator()
+                self.foot.addSeparator()
                 continue
 
             key, tip, action = entry
 
             if isinstance(action, QWidget):  # a page, like the left bar's
-                self.commands.append(self._page_action(self.right, key, tip, action))
+                self.commands.append(self._page_action(self.foot, key, tip, action))
                 continue
 
-            command = self._command(self.right, icon(key), tip)
-            command.triggered.connect(lambda _=False, a=action: a())
+            command = button(self.foot, key, tip, action)
             self.commands.append(command)
 
             if key == "undo":
@@ -332,7 +329,7 @@ class MainWindow(QMainWindow):
                     {},
                 ),
                 (
-                    self.right,
+                    self.foot,
                     self.commands,
                     {
                         self.undo_action: "Undo the last remove",
@@ -521,100 +518,38 @@ class MainWindow(QMainWindow):
 
         for position, draft in enumerate(self.sessions.drafts):
             if position:
-                separator = QAction(self)
-                separator.setSeparator(True)
-                self.right.insertAction(self.today_foot, separator)
-                self.today_extras.append(separator)
+                self.today_extras.append(self.right.addSeparator())
 
-            session = self._today_action(
+            self.today[(id(draft), None)] = button(
+                self.right,
                 label_icon(self.sessions.label(draft)),
                 draft.where,
-                lambda _=False, d=draft: self.open_session(d),
+                lambda d=draft: self.open_session(d),
+                group=self.group,
             )
-            self.today[(id(draft), None)] = session
 
             for entry in draft.parts:
                 name = str(entry["name"])
-                self.today[(id(draft), name)] = self._today_action(
+                self.today[(id(draft), name)] = button(
+                    self.right,
                     # Experiments by their name; the z-stacks by a picture
                     icon(name) if entry.get("kind") in FOLDER_OF else label_icon(name),
                     f"{draft.where}/{name}",
-                    lambda _=False, d=draft, n=name: self.open_part(d, n),
+                    lambda d=draft, n=name: self.open_part(d, n),
+                    group=self.group,
                 )
 
         self._highlight()
 
-    def _today_action(self, symbol: QIcon, tip: str, opened) -> QAction:
-        action = QAction(symbol, "", self)
-        action.setToolTip(tip)
-        action.setStatusTip(tip)
-        action.setCheckable(True)
-        action.triggered.connect(opened)
-        self.group.addAction(action)
-        self.right.insertAction(self.today_foot, action)
-        self._shape(self.right, action)
-
-        return action
-
-    # ----------------------------------------------------------------- #
-    # Building the bars
-    # ----------------------------------------------------------------- #
-
-    def _bar(self, name: str) -> QToolBar:
-        """A vertical bar of icons in its own margins, added to the row."""
-        bar = QToolBar(name)
-        bar.setOrientation(Qt.Orientation.Vertical)
-        bar.setMovable(False)
-        bar.setIconSize(QSize(style.BAR_ICON_PX, style.BAR_ICON_PX))
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        holder = QWidget()
-        holder_layout = QVBoxLayout(holder)
-        holder_layout.setContentsMargins(*style.BAR_MARGINS)
-        holder_layout.addWidget(bar)
-        self.row.addWidget(holder)
-
-        return bar
-
-    def _foot(self, bar: QToolBar) -> QAction:
-        """Push what follows to the bottom of the bar, under a separator."""
-        filler = QWidget()
-        filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        foot = bar.addWidget(filler)
-        bar.addSeparator()
-
-        return foot
-
     def _page_action(
         self, bar: QToolBar, key: str, title: str, pane: QWidget
     ) -> QAction:
+        """A button on `bar` that shows `pane`, a page added here."""
         self.pages.addWidget(pane)
-        action = QAction(icon(key), "", self)
-        action.setToolTip(title)
-        action.setStatusTip(title)
-        action.setCheckable(True)
-        action.triggered.connect(lambda: self.show_page(pane))
-        self.group.addAction(action)
-        bar.addAction(action)
-        self._shape(bar, action)
+        action = button(bar, key, title, lambda: self.show_page(pane), group=self.group)
         self.page_actions[pane] = action
 
         return action
-
-    def _command(self, bar: QToolBar, symbol: QIcon, tip: str) -> QAction:
-        """A plain (not checkable) bar button."""
-        action = QAction(symbol, "", self)
-        action.setToolTip(tip)
-        action.setStatusTip(tip)
-        bar.addAction(action)
-        self._shape(bar, action)
-
-        return action
-
-    def _shape(self, bar: QToolBar, action: QAction) -> None:
-        button = bar.widgetForAction(action)
-
-        if isinstance(button, QToolButton):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     # ----------------------------------------------------------------- #
     # The bottom bar

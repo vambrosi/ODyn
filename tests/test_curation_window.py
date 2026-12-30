@@ -21,7 +21,7 @@ try:
     from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
     from PySide6.QtGui import QKeySequence, QWheelEvent
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLabel, QToolBar
+    from PySide6.QtWidgets import QApplication, QLabel
 
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
@@ -189,21 +189,28 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
     legend = [label.text() for label in window.findChildren(QLabel)]
     assert all(text in legend for text in LEGEND.values())
 
-    # The bar: undo and redo, what is shown, the image, the selection, the
-    # time, and the plot ranges of the trace page, and the shortcuts; Submit
-    # and the check of the traces at its foot (with nothing to hand them to,
-    # hidden)
-    groups = [[]]
-    bars = window.findChildren(QToolBar)
-    bar = next(bar for bar in bars if bar.windowTitle() == "ROIs")
+    # The bar: the view, the edits, what is shown, and the time and the plot
+    # ranges of the trace page; at its foot the shortcuts, then Submit and the
+    # check of the traces (with nothing to hand them to, hidden)
+    def groups(bar) -> list[list[str]]:
+        found = [[]]
 
-    for action in bar.actions():
-        if action.isSeparator():
-            groups.append([])
-        elif action.text():  # not the room above Submit
-            groups[-1].append(action.text())
+        for action in bar.actions():
+            if action.isSeparator():
+                found.append([])
+            else:
+                found[-1].append(action.text())
 
-    assert groups == [
+        return found
+
+    assert groups(window.right) == [
+        [
+            "Zoom to fit",
+            "Clear selection",
+            "Select all",
+            "Brightness and gamma",
+            "Show mean image",
+        ],
         ["Undo", "Redo"],
         [
             "Show outlines",
@@ -211,22 +218,25 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
             "Show cells excluded by area",
             "Show cells excluded by Cellpose",
         ],
-        ["Show whole image", "Brightness and gamma", "Show mean image"],
         [
-            "Select all ROIs",
-            "Clear selection",
             "Back to average",
             "Fit plot ranges to what they show",
             "Fit plot ranges to all ROI means",
             "Fit heatmap colors",
         ],
-        ["Shortcuts", "Submit the ROIs", "Mark traces as checked"],
     ]
+    assert groups(window.foot) == [
+        [],
+        ["Shortcuts"],
+        ["Submit the ROIs", "Mark traces as checked"],
+    ]
+    assert not window.submit_action.isVisible()
+    assert not window.check_action.isVisible()
 
     # The steps at the left: no traces to read without the main folder
-    steps = next(bar for bar in bars if bar.windowTitle() == "Steps")
-    assert [action.text() for action in steps.actions()] == ["Curate ROIs", "Traces"]
-    assert [action.isEnabled() for action in steps.actions()] == [True, False]
+    steps = window.left.actions()
+    assert [action.text() for action in steps] == ["Curate ROIs", "Traces"]
+    assert [action.isEnabled() for action in steps] == [True, False]
     window.close()
 
 
@@ -511,15 +521,17 @@ def test_the_whole_image_shows_again(app, tmp_path):
 
 def test_the_shortcuts_card_shows_in_the_middle_until_put_away(app, tmp_path):
     window = opened(app, tmp_path)
-    canvas, card = window.canvas, window.help
+    card, shown = window.help, window.help.action
     window.click(10, 10)
 
+    def in_the_middle() -> bool:
+        off = card.geometry().center() - window.rect().center()
+        return max(abs(off.x()), abs(off.y())) <= 1
+
     press(window, "?")
-    assert card.isVisible() and window.help_action.isChecked()
-    middle = card.geometry().center() - canvas.rect().center()
-    assert abs(middle.x()) <= 1 and abs(middle.y()) <= 1
-    keys = [label.text() for label in card.findChildren(QLabel)]
-    assert "Shortcuts" in keys and "Decrease cell area by 1 px" in keys
+    assert card.isVisible() and shown.isChecked() and in_the_middle()
+    window.resize(1000, 700)
+    assert in_the_middle()
 
     # Esc puts it away first, then lets the cell go
     press(window, "Esc")
@@ -528,10 +540,10 @@ def test_the_shortcuts_card_shows_in_the_middle_until_put_away(app, tmp_path):
     assert window.selected is None
 
     # A click on it puts it away too, and is not a click on the image
-    window.help_action.trigger()
+    shown.trigger()
     assert card.isVisible()
     QTest.mouseClick(card, Qt.MouseButton.LeftButton)
-    assert not card.isVisible() and not window.help_action.isChecked()
+    assert not card.isVisible() and not shown.isChecked()
     assert window.selected is None and window.curation.edits == Edits()
     window.close()
 

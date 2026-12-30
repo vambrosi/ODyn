@@ -21,7 +21,8 @@ pixel under it, shown between the black and white levels set on the histogram
 below it (`Histogram`), which counts the part of the image in the window
 (zoomed to the ROI, the ROI). The levels change only what the window shows,
 never what is recorded; at first they are 0 and 255, the image as it is. The
-wheel zooms at the pointer.
+wheel zooms at the pointer. The last button lists the shortcuts, as in the
+other windows.
 """
 
 from __future__ import annotations
@@ -31,9 +32,8 @@ import threading
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QAction,
     QActionGroup,
     QColor,
     QPainter,
@@ -47,7 +47,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QToolBar,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -55,6 +54,7 @@ from PySide6.QtWidgets import (
 from ..camera_video import to_8bit
 from ..utils import logger
 from . import style
+from .bars import ShortcutsCard, button, icon_bar, keys_of, tip
 from .camera import Camera
 from .canvas import COLORS, MAX_ZOOM, ZOOM_STEP, CellCanvas
 from .symbols import icon
@@ -80,20 +80,10 @@ GRAB_PX = 6
 LABEL_GAP_PX = 4  # between a line and its label
 AUTO_PERCENTILES = (0.5, 99.5)
 
-# The tools of the bar: what each does, and its key
-TOOLS = {
-    "play": ("Live view", "Space"),
-    "zoom-in": ("Zoom in", "+"),
-    "zoom-out": ("Zoom out", "-"),
-    "fit": ("Fit image", "0"),
-    "pan": ("Drag to pan", "H"),
-    "draw-roi": ("Draw ROI", "R"),
-    "reset-roi": ("Clear ROI", "Backspace"),
-    "fit-roi": ("Fit to ROI", "F"),
-    "auto-levels": ("Auto B/W levels", "A"),
-    "full-levels": ("Full B/W levels", "W"),
-    "histogram": ("Show histogram", "G"),
-}
+PLAY_KEY = "Space"
+
+# What the mouse does, for the shortcuts card
+MOUSE = [("Drag", "Pan or draw the ROI"), ("Wheel", "Zoom")]
 
 
 class Histogram(QWidget):
@@ -364,6 +354,7 @@ class CameraWindow(QWidget):
     def __init__(self, camera: Camera, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("Camera")
+        self.setStyleSheet(style.window_stylesheet())  # as the main window
         self.camera = camera
         self.recording = False
         self.ready = False  # the camera opened
@@ -392,37 +383,48 @@ class CameraWindow(QWidget):
         self.resize(*WINDOW_PX)
 
     def _toolbar(self) -> QToolBar:
-        bar = QToolBar("Camera")
-        bar.setMovable(False)
-        bar.setIconSize(QSize(style.BAR_ICON_PX, style.BAR_ICON_PX))
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.play = self._action(bar, "play", self._toggle_live)
+        bar = icon_bar("Camera")
+        self.play = button(bar, "play", "Live view", self._toggle_live, PLAY_KEY)
         bar.addSeparator()
-        self._action(bar, "zoom-in", lambda: self.canvas.zoom_by(ZOOM_STEP))
-        self._action(bar, "zoom-out", lambda: self.canvas.zoom_by(1 / ZOOM_STEP))
-        self._action(bar, "fit", self.canvas_fit)
+        button(bar, "zoom-in", "Zoom in", lambda: self.canvas.zoom_by(ZOOM_STEP), "+")
+        button(
+            bar, "zoom-out", "Zoom out", lambda: self.canvas.zoom_by(1 / ZOOM_STEP), "-"
+        )
+        button(bar, "fit", "Zoom to fit", self.canvas_fit, "0")
         bar.addSeparator()
 
         # A drag pans or draws the ROI, one at a time
-        self.modes = QActionGroup(self)
-        self.pan = self._action(bar, "pan", lambda: self._set_drawing(False))
-        self.draw = self._action(bar, "draw-roi", lambda: self._set_drawing(True))
-
-        for action in (self.pan, self.draw):
-            action.setCheckable(True)
-            self.modes.addAction(action)
-
+        self.modes = modes = QActionGroup(self)
+        self.pan = button(
+            bar,
+            "pan",
+            "Drag to pan",
+            lambda: self._set_drawing(False),
+            "H",
+            group=modes,
+        )
+        self.draw = button(
+            bar,
+            "draw-roi",
+            "Draw ROI",
+            lambda: self._set_drawing(True),
+            "R",
+            group=modes,
+        )
         self.pan.setChecked(True)
-        self.reset_roi = self._action(bar, "reset-roi", self.clear_roi)
-        self.fit_roi = self._action(bar, "fit-roi", self._fit_roi)
+        self.reset_roi = button(
+            bar, "reset-roi", "Clear ROI", self.clear_roi, "Backspace"
+        )
+        self.fit_roi = button(bar, "fit-roi", "Zoom to ROI", self._fit_roi, "F")
         bar.addSeparator()
-        self._action(bar, "auto-levels", self.auto_levels)
-        self._action(bar, "full-levels", self.full_levels)
-        self.show_histogram = self._action(bar, "histogram", lambda: None)
-        self.show_histogram.setCheckable(True)
-        self.show_histogram.setChecked(True)
-        self.show_histogram.toggled.connect(self.histogram.setVisible)
+        button(bar, "auto-levels", "Auto B/W levels", self.auto_levels, "A")
+        button(bar, "full-levels", "Full B/W levels", self.full_levels, "W")
+        self.show_histogram = button(
+            bar, "histogram", "Show histogram", self.histogram.setVisible, "G", on=True
+        )
         self.show_histogram.toggled.connect(lambda _: self._count_shown())
+        bar.addSeparator()
+        self.help = ShortcutsCard(self, bar, lambda: (keys_of(bar), [], MOUSE))
         bar.addSeparator()
 
         bar.addWidget(QLabel(" Exposure "))
@@ -436,22 +438,6 @@ class CameraWindow(QWidget):
         bar.addWidget(self.exposure)
 
         return bar
-
-    def _action(self, bar: QToolBar, name: str, then) -> QAction:
-        """A bar button doing `then`, its icon, tooltip and key in `TOOLS`."""
-        title, key = TOOLS[name]
-        action = QAction(icon(name), title, self)
-        action.setToolTip(f"{title} ({key})")
-        action.setShortcut(key)
-        action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        action.triggered.connect(lambda _=False: then())
-        bar.addAction(action)
-        button = bar.widgetForAction(action)
-
-        if isinstance(button, QToolButton):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        return action
 
     # ----------------------------------------------------------------- #
     # Opening and closing
@@ -600,7 +586,7 @@ class CameraWindow(QWidget):
         self.play.setEnabled(free)
         self.play.setIcon(icon("pause" if live else "play"))
         self.play.setText("Pause Live view" if live else "Live view")
-        self.play.setToolTip(f"{self.play.text()} ({TOOLS['play'][1]})")
+        self.play.setToolTip(tip(self.play.text(), PLAY_KEY))
         self.exposure.setEnabled(free)
 
         # The ROI is drawn on the whole sensor, which a recording does not show

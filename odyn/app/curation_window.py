@@ -2,10 +2,10 @@
 The window the ROIs of a group are curated in, opened from the QC page for
 an approved experiment: the Cellpose candidates of the group
 (`odyn.segmentation`) over its mean image, as cells to keep, resize, add and
-reject (`Curation`). As the motion correction window, it has its steps on a
-bar at the left, a page each: Curate ROIs, described here, and Traces, what
-the ROIs submitted do (`traces_page`), once the cluster has their traces
-(where the QC page opens it then).
+reject (`Curation`). As the motion correction window (both are a `QcWindow`),
+it has its steps on a bar at the left, a page each: Curate ROIs, described
+here, and Traces, what the ROIs submitted do (`traces_page`), once the
+cluster has their traces (where the QC page opens it then).
 
 The cells start as Cellpose keeps them at its defaults. The cells kept have
 solid outlines; those not kept are dashed and hidden unless shown, in three
@@ -28,14 +28,13 @@ basin and the image.
   one white; Cellpose cyan, resized pink, added from a basin green, and
   added from the image amber; rejected red, excluded by area gray, and
   excluded by Cellpose violet, dashed.
-- **The bar at the right**, as in the other windows: undo and redo; the
-  outlines and each dashed set, shown or hidden; fit, and the brightness and
-  gamma of the image; the mean image shown or not, Select all, Clear
-  selection, Back to average, the two fits of the plot ranges, and the fit
-  of the heatmap colors, of the trace page; the shortcuts (`KEYS`, on
-  a card in the middle of the image); and at its foot Submit, or on the
-  trace page, while its traces wait for a check, Mark traces as checked.
-  The tools of the other page are hidden.
+- **The bar at the right**, after the tools every window has: the brightness
+  and gamma of the image; undo and redo; the outlines and each dashed set,
+  shown or hidden; for the trace page, the mean image shown or not, Back to
+  average, the two fits of the plot ranges, and the fit of the heatmap
+  colors; and at its foot Submit, or on the trace page, while its traces wait
+  for a check, Mark traces as checked. The tools of the other page are
+  hidden.
 - **Under the image**, for all cells: the threshold of every cell without a
   size of its own (to the right, lower: every cell larger), the area range
   (um2: cells outside it are excluded), and the counts.
@@ -78,12 +77,10 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QThread,
-    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
     QAction,
-    QActionGroup,
     QColor,
     QKeySequence,
     QPainter,
@@ -94,13 +91,10 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
-    QSizePolicy,
     QSlider,
-    QStackedWidget,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -112,7 +106,9 @@ from ..groups import newest_roi_traces
 from ..segmentation import FLOOR, THRESHOLD, Candidates, Curation, Edits
 from ..segmentation import curated_edits, curated_sets, fingerprint, read_candidates
 from . import cache, style
+from .bars import button, tip
 from .canvas import CellCanvas, gray8, levels16, outline
+from .qc_window import QcWindow
 from .symbols import icon
 from .traces_page import TracesPage
 
@@ -148,63 +144,23 @@ LEGEND = {
 # The dashed set of each reason not to keep a cell (`Cell.excluded_by`)
 DASHED = {"rejected": "rejected", "area": "excluded", "cellpose": "dropped"}
 
-# The shortcuts, as the tooltips and the shortcuts card name them (on the
-# card in this order, then what the mouse does)
-KEYS = {
-    "smaller": ("[", "Decrease cell area by 1 px"),
-    "larger": ("]", "Increase cell area by 1 px"),
-    "follow": ("T", "Follow the global threshold"),
-    "basin": ("B", "Switch between basin and image"),
-    "reject": ("Backspace, Delete", "Reject, restore, or delete the cell"),
-    "deselect": ("Esc", "Deselect the cell"),
-    "undo": ("Ctrl+Z", "Undo"),
-    "redo": ("Ctrl+Shift+Z", "Redo"),
-    "outlines": ("O", "Show outlines"),
-    "show-rejected": ("R", "Show rejected cells"),
-    "show-excluded": ("E", "Show cells excluded by area"),
-    "show-dropped": ("C", "Show cells excluded by Cellpose"),
-    "fit": ("0", "Show whole image"),
-    "image": ("I", "Brightness and gamma"),
-    "help": ("?", "Shortcuts"),
-    "submit": ("Ctrl+Return", "Submit the ROIs"),
-}
-MOUSE = (
-    ("Click", "Select a cell, or add the one there"),
+# What the mouse does on each page, for the shortcuts card
+MOUSE = [
+    ("Click", "Select a cell or add one there"),
     ("Drag", "Pan"),
     ("Wheel", "Zoom"),
-)
-
-# The steps, and the tools of the trace page: its card lists these, the
-# tools it has of `KEYS` (`SHARED`), and what the mouse does there
-STEPS = {
-    "curate": ("Ctrl+1", "Curate ROIs"),
-    "traces": ("Ctrl+2", "Traces"),
-}
-TRACE_KEYS = {
-    "select-all": ("Ctrl+A", "Select all ROIs"),
-    "clear-focus": ("Esc", "Clear selection"),
-    "odors": ("Up, Down", "Previous or next odor"),
-    "frames": ("Left, Right", "Previous or next frame"),
-    "average": ("A", "Back to average"),
-    "fit-shown": ("F", "Fit plot ranges to what they show"),
-    "fit-all": ("Shift+F", "Fit plot ranges to all ROI means"),
-    "fit-colors": ("H", "Fit heatmap colors"),
-    "mean-image": ("M", "Show mean image"),
-    "check-traces": ("Ctrl+Return", "Mark traces as checked"),
-}
-SHARED = ("outlines", "fit", "image", "help")
-TRACE_MOUSE = (
+]
+TRACE_MOUSE = [
     ("Click", "Select a ROI, on map or heatmap"),
     ("Shift+click", "Add or remove a ROI"),
     ("Shift+drag", "Add ROIs in a rectangle"),
     ("Click on plots", "Show that time on map"),
     ("Wheel on plots", "Zoom their range"),
-    ("Drag their numbers", "Move their range"),
+    ("Drag axis numbers", "Move their range"),
     ("Double-click a number", "Type it (plots and color bar)"),
     ("Drag", "Pan the map"),
     ("Wheel", "Zoom the map"),
-)
-ALL_KEYS = {**KEYS, **STEPS, **TRACE_KEYS}
+]
 
 # The area range applies once its typing or its arrows pause this long
 AREA_DELAY_MS = 300
@@ -332,11 +288,6 @@ def submitted_last(
     return None
 
 
-def _native(key: str) -> str:
-    """A key as this system writes it (on a Mac, Ctrl+Z is ⌘Z)."""
-    return QKeySequence(key).toString(QKeySequence.SequenceFormat.NativeText)
-
-
 @contextmanager
 def _quiet(widget: QObject):
     """`widget` set without its signals firing."""
@@ -391,15 +342,6 @@ class _Swatch(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(5, 3.5, -5, -3.5), 3, 3)
         painter.end()
-
-
-class _Help(QFrame):
-    """The shortcuts card: a click on it puts it away."""
-
-    dismissed = Signal()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        self.dismissed.emit()
 
 
 def count_lines(cells) -> list[str]:
@@ -475,7 +417,7 @@ def cell_state(cell) -> str:
     return "".join(parts)
 
 
-class CurationWindow(QWidget):
+class CurationWindow(QcWindow):
     """
     The ROIs of group `group_id` (see the module description): the
     candidates in the file `candidates`, over the mean image in the file
@@ -489,10 +431,8 @@ class CurationWindow(QWidget):
     main folder `main_folder` (of `project`, if any); without it there is
     none. Mark traces as checked calls `check_traces(path)` with the file
     shown there; without `check_traces` there is none. The window opens on
-    `first_step`. `closed` fires as the window closes.
+    `first_step`.
     """
-
-    closed = Signal()
 
     def __init__(
         self,
@@ -509,11 +449,7 @@ class CurationWindow(QWidget):
         draft: None | dict = None,
         keep=None,
     ):
-        super().__init__(parent)
-        self.setWindowFlag(Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(f"ROIs: {title}")
-        self.setStyleSheet(style.window_stylesheet())  # as the main window
+        super().__init__(f"ROIs: {title}", parent)
         self.group_id = int(group_id)
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = draft
@@ -546,32 +482,20 @@ class CurationWindow(QWidget):
         self.canvas.clicked.connect(self.click)
         self.canvas.viewed.connect(self._place_card)
         self.card = self._card(self.canvas)  # floats over the image
-        self.help = self._help_card(self.canvas)  # over the card too
-        self.canvas.viewed.connect(self._place_help)
         self.line = QLabel("")  # what the last click did, or what went wrong
         self.line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.traces = TracesPage()
         self.traces.changed.connect(self._enable)
-        self.trace_help = self._help_card(self.traces, trace_page=True)
-        self.traces.canvas.viewed.connect(self._place_help)
-
-        self.pages = QStackedWidget()
         self.pages.addWidget(self._curate_page())
         self.pages.addWidget(self.traces)
-        middle = QHBoxLayout()
-        middle.setContentsMargins(0, 0, 0, 0)
-        middle.setSpacing(0)
-        middle.addWidget(self._steps())
-        middle.addWidget(self.pages, stretch=1)
-        middle.addWidget(self._toolbar())
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 6)
-        layout.addLayout(middle, stretch=1)
 
+        # Traces only with a main folder to read them from
+        self._add_step("curate", "Curate ROIs").setChecked(True)
+        self._add_step("traces", "Traces").setEnabled(self.main_folder is not None)
+        self._add_tools()
         self._shortcuts()
         self._show_image()  # the trace page takes the look of the image
         self.show_step(first_step)
-        self.resize(1300, 850)
 
         self.loader = _Loader(self.mean, self.candidates, self.group_id, self)
         self.loader.loaded.connect(self._loaded)
@@ -580,14 +504,6 @@ class CurationWindow(QWidget):
     # ----------------------------------------------------------------- #
     # Building
     # ----------------------------------------------------------------- #
-
-    def _timer(self, delay_ms: int, then) -> QTimer:
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.setInterval(delay_ms)
-        timer.timeout.connect(then)
-
-        return timer
 
     def _curate_page(self) -> QWidget:
         """The image and its legend, its controls under it, and the status."""
@@ -605,143 +521,87 @@ class CurationWindow(QWidget):
 
         return page
 
-    @staticmethod
-    def _bar(name: str) -> tuple[QToolBar, QWidget]:
-        """A vertical bar of icons, as the other windows have them."""
-        bar = QToolBar(name)
-        bar.setOrientation(Qt.Orientation.Vertical)
-        bar.setMovable(False)
-        bar.setIconSize(QSize(style.BAR_ICON_PX, style.BAR_ICON_PX))
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        holder = QWidget()
-        column = QVBoxLayout(holder)
-        column.setContentsMargins(*style.BAR_MARGINS)
-        column.addWidget(bar)
+    def _add_tools(self) -> None:
+        """
+        The tools of both pages, those of the other page hidden (`_enable`),
+        and what ends each step at the foot.
+        """
+        tools, page = self.right, self.traces
 
-        return bar, holder
-
-    def _steps(self) -> QWidget:
-        """The steps, on a bar at the left (Traces only with a main folder)."""
-        bar, holder = self._bar("Steps")
-        self.steps = QActionGroup(self)
-
-        for step, name in ((CURATE_STEP, "curate"), (TRACES_STEP, "traces")):
-            action = self._action(bar, name, lambda step=step: self.show_step(step))
-            action.setCheckable(True)
-            self.steps.addAction(action)
-
-        self.steps.actions()[CURATE_STEP].setChecked(True)
-        self.steps.actions()[TRACES_STEP].setEnabled(self.main_folder is not None)
-
-        return holder
-
-    def _toolbar(self) -> QWidget:
-        """The tools, on a bar at the right, as the other windows have them."""
-        bar, holder = self._bar("ROIs")
-        self.undo_action = self._action(bar, "undo", self.undo)
-        self.redo_action = self._action(bar, "redo", self.redo)
-        undo_gap = bar.addSeparator()
-        self.outlines = self._action(
-            bar, "outlines", self._outlines_toggled, checked=True
-        )
-        self.show_rejected = self._action(
-            bar, "show-rejected", lambda _: self.redraw(), checked=False
-        )
-        self.show_excluded = self._action(
-            bar, "show-excluded", lambda _: self.redraw(), checked=False
-        )
-        self.show_dropped = self._action(
-            bar, "show-dropped", lambda _: self.redraw(), checked=False
-        )
-        bar.addSeparator()
-        self._action(bar, "fit", self.fit)
         # A menu, which I opens too (`_shortcuts`)
-        self.image_action = self._action(bar, "image", None)
+        self.image_action = button(tools, "image", "Brightness and gamma", key="I")
         self.image_action.setMenu(self._image_menu())
-        self.image_button = bar.widgetForAction(self.image_action)
+        self.image_button = tools.widgetForAction(self.image_action)
         self.image_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.image_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
-        self.mean_action = self._action(
-            bar, "mean-image", self.traces.show_mean, checked=True
+        self.mean_action = button(
+            tools, "mean-image", "Show mean image", page.show_mean, "M", on=True
         )
-        trace_gap = bar.addSeparator()
-        self.select_action = self._action(bar, "select-all", self.traces.select_all)
-        # Esc has a shortcut of its own (`_escape`), so none here
-        self.clear_action = self._action(bar, "clear-focus", None)
-        self.clear_action.triggered.connect(
-            lambda _=False: self.traces.clear_selection()
+        undo_gap = tools.addSeparator()
+        self.undo_action = button(tools, "undo", "Undo", self.undo, "Ctrl+Z")
+        self.redo_action = button(tools, "redo", "Redo", self.redo, "Ctrl+Shift+Z")
+        tools.addSeparator()
+        self.outlines = button(
+            tools, "outlines", "Show outlines", self._outlines_toggled, "O", on=True
         )
-        self.average_action = self._action(bar, "average", self.traces.show_window)
-        self.fit_shown_action = self._action(bar, "fit-shown", self.traces.fit_shown)
-        self.fit_all_action = self._action(bar, "fit-all", self.traces.fit_all)
-        self.fit_colors_action = self._action(bar, "fit-colors", self.traces.fit_colors)
-        bar.addSeparator()
-        self.help_action = self._action(bar, "help", self._show_help, checked=False)
-
-        # The decision at the foot, as in the other windows, one per page
-        filler = QWidget()
-        filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        bar.addWidget(filler)
-        self.submit_action = self._action(bar, "submit", self._submit)
-        self.check_action = self._action(bar, "check-traces", self._check_traces)
+        self.show_rejected, self.show_excluded, self.show_dropped = [
+            button(tools, name, title, lambda _: self.redraw(), key, on=False)
+            for name, title, key in (
+                ("show-rejected", "Show rejected cells", "R"),
+                ("show-excluded", "Show cells excluded by area", "E"),
+                ("show-dropped", "Show cells excluded by Cellpose", "C"),
+            )
+        ]
+        trace_gap = tools.addSeparator()
+        self.average_action = button(
+            tools, "average", "Back to average", page.show_window, "A"
+        )
+        self.fit_shown_action = button(
+            tools,
+            "fit-shown",
+            "Fit plot ranges to what they show",
+            page.fit_shown,
+            "F",
+        )
+        self.fit_all_action = button(
+            tools,
+            "fit-all",
+            "Fit plot ranges to all ROI means",
+            page.fit_all,
+            "Shift+F",
+        )
+        self.fit_colors_action = button(
+            tools, "fit-colors", "Fit heatmap colors", page.fit_colors, "H"
+        )
+        self.submit_action = button(
+            self.foot, "submit", "Submit the ROIs", self._submit, "Ctrl+Return"
+        )
+        self.check_action = button(
+            self.foot,
+            "check-traces",
+            "Mark traces as checked",
+            self._check_traces,
+            "Ctrl+Return",
+        )
 
         # The tools of one page, hidden on the other (`_enable`)
         self.curate_tools = [
+            undo_gap,
             self.undo_action,
             self.redo_action,
-            undo_gap,
             self.show_rejected,
             self.show_excluded,
             self.show_dropped,
         ]
         self.trace_tools = [
+            self.select_action,
             self.mean_action,
             trace_gap,
-            self.select_action,
-            self.clear_action,
             self.average_action,
             self.fit_shown_action,
             self.fit_all_action,
             self.fit_colors_action,
         ]
-
-        return holder
-
-    def _action(
-        self,
-        bar: QToolBar,
-        name: str,
-        then,
-        checked: None | bool = None,
-        title: str = "",
-    ) -> QAction:
-        """
-        A bar button doing `then`, with the icon `name` and its shortcut and
-        title in `ALL_KEYS` (or `title`, with no shortcut), both in its
-        tooltip; a toggle when `checked` says how it starts.
-        """
-        key, title = ALL_KEYS.get(name, ("", title))
-        action = QAction(icon(name), title, self)
-        action.setToolTip(self._tip(name) if key else title)
-
-        if key and then is not None:
-            action.setShortcut(QKeySequence(key))
-            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-
-        if checked is not None:
-            action.setCheckable(True)
-            action.setChecked(checked)
-            action.toggled.connect(then)
-        elif then is not None:
-            action.triggered.connect(lambda _=False: then())
-
-        bar.addAction(action)
-        button = bar.widgetForAction(action)
-
-        if isinstance(button, QToolButton):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        return action
 
     def _image_menu(self) -> QMenu:
         """Brightness and gamma of the mean image, under the image tool."""
@@ -807,59 +667,6 @@ class CurationWindow(QWidget):
 
         return row
 
-    def _help_card(self, parent: QWidget, trace_page: bool = False) -> QFrame:
-        """
-        The shortcuts and what the mouse does, in the middle of `parent`:
-        of the curation (over its image), or with `trace_page`, of the
-        traces (over the whole page, as its list is longer).
-        """
-        card = _Help(parent)
-        card.setObjectName("help")
-        card.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
-        card.installEventFilter(self.no_wheel)
-        card.setStyleSheet(
-            "QFrame#help { background: palette(window); border: 1px solid "
-            f"palette(mid); border-radius: {style.RADIUS}px; }}"
-            "QLabel#key { background: palette(base); border: 1px solid "
-            "palette(mid); border-radius: 4px; padding: 0px 5px; }"
-        )
-        column = QVBoxLayout(card)
-        column.setContentsMargins(18, 12, 18, 14)
-        column.setSpacing(10)
-        title = QLabel("Shortcuts")
-        title.setStyleSheet("font-weight: bold;")
-        column.addWidget(title)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(5)
-        if trace_page:
-            shown = [*TRACE_KEYS.values(), *(KEYS[name] for name in SHARED)]
-            shown += STEPS.values()
-        else:
-            shown = [*KEYS.values(), *STEPS.values()]
-
-        keys = [(_native(key), text, "key") for key, text in shown]
-        mouse = [
-            (word, text, "") for word, text in (TRACE_MOUSE if trace_page else MOUSE)
-        ]
-
-        for row, entry in enumerate([*keys, None, *mouse]):
-            if entry is None:  # a gap between the keys and the mouse
-                grid.setRowMinimumHeight(row, 4)
-                continue
-
-            key, text, kind = entry
-            name = QLabel(key)
-            name.setObjectName(kind)
-            grid.addWidget(name, row, 0, alignment=Qt.AlignmentFlag.AlignLeft)
-            grid.addWidget(QLabel(text), row, 1)
-
-        column.addLayout(grid)
-        card.dismissed.connect(lambda: self.help_action.setChecked(False))
-        card.hide()
-
-        return card
-
     def _status(self) -> QHBoxLayout:
         """What the last click did, or what went wrong; the counts."""
         row = QHBoxLayout()
@@ -882,10 +689,6 @@ class CurationWindow(QWidget):
         # the wheel is for zooming, not for resizing a cell by accident)
         card.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
         card.installEventFilter(self.no_wheel)
-        card.setStyleSheet(
-            "QFrame#card { background: palette(window); border: 1px solid "
-            f"palette(mid); border-radius: {style.RADIUS}px; }}"
-        )
         card.setFixedWidth(CARD_WIDTH_PX)  # until it is shown (`_size_card`)
         column = QVBoxLayout(card)
         column.setContentsMargins(12, 8, 12, 4)
@@ -925,13 +728,10 @@ class CurationWindow(QWidget):
         tools.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.use_basin = QAction(icon("use-basin"), "Using Cellpose basin", self)
         self.use_basin.setCheckable(True)
-        self.use_basin.setToolTip(self._tip("basin"))
         self.use_basin.triggered.connect(self._use_basin)
         self.follow = QAction(icon("follow-threshold"), "Follow threshold", self)
-        self.follow.setToolTip(self._tip("follow"))
         self.follow.triggered.connect(lambda _=False: self.follow_threshold())
         self.reject = QAction(icon("reject"), "Reject", self)
-        self.reject.setToolTip(self._tip("reject"))
         self.reject.triggered.connect(lambda _=False: self.toggle_rejection())
         tools.addAction(self.use_basin)
         tools.addAction(self.follow)
@@ -948,13 +748,6 @@ class CurationWindow(QWidget):
         label.setStyleSheet(style.text_style("computed"))
 
         return label
-
-    @staticmethod
-    def _tip(name: str) -> str:
-        """The tooltip of `ALL_KEYS[name]`: what it does, and its key."""
-        key, title = ALL_KEYS[name]
-
-        return f"{title} ({_native(key)})"
 
     def _area_box(self, empty: str) -> QDoubleSpinBox:
         """A bound of the area range, in um2; `empty` is how 0 shows."""
@@ -985,37 +778,51 @@ class CurationWindow(QWidget):
 
     def _shortcuts(self) -> None:
         """
-        The keys of no button: all but Esc and I only curate, and the arrows
-        only step the odor and the time of the trace page (`_enable`).
+        The keys of no button of the bar, each only on its page (`_enable`):
+        the arrows step the odor and the time of the trace page, and the
+        others change the selected cell, some as the buttons of its card.
         """
-        self.curate_keys = []
-        self.trace_keys = []
+        QShortcut(QKeySequence("I"), self).activated.connect(self.image_button.showMenu)
+        page = self.traces
+        self.trace_keys = [
+            *self._add_key(
+                "Up, Down",
+                "Previous or next odor",
+                lambda: page.step_odor(-1),
+                lambda: page.step_odor(1),
+            ),
+            *self._add_key(
+                "Left, Right",
+                "Previous or next frame",
+                lambda: page.step_moment(-1),
+                lambda: page.step_moment(1),
+            ),
+        ]
+        self.curate_keys = [
+            *self._add_key("[", "Decrease cell area by 1 px", lambda: self.nudge(-1)),
+            *self._add_key("]", "Increase cell area by 1 px", lambda: self.nudge(1)),
+        ]
 
-        for key, do in (
-            ("Up", lambda: self.traces.step_odor(-1)),
-            ("Down", lambda: self.traces.step_odor(1)),
-            ("Left", lambda: self.traces.step_moment(-1)),
-            ("Right", lambda: self.traces.step_moment(1)),
+        for action, key, title, do in (
+            (self.follow, "T", "Follow the global threshold", self.follow_threshold),
+            (
+                self.use_basin,
+                "B",
+                "Switch between basin and image",
+                self.use_basin.trigger,
+            ),
+            (
+                self.reject,
+                "Backspace, Delete",
+                "Reject, restore, or delete the cell",
+                self.toggle_rejection,
+            ),
         ):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.activated.connect(do)
-            self.trace_keys.append(shortcut)
+            action.setToolTip(tip(title, key))
+            self.curate_keys += self._add_key(key, title, do)
 
-        for key, do in (
-            ("Esc", self._escape),
-            ("I", self.image_button.showMenu),
-            ("Delete", self.toggle_rejection),
-            ("Backspace", self.toggle_rejection),
-            ("[", lambda: self.nudge(-1)),
-            ("]", lambda: self.nudge(1)),
-            ("T", self.follow_threshold),
-            ("B", self.use_basin.trigger),
-        ):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.activated.connect(do)
-
-            if key not in ("Esc", "I"):
-                self.curate_keys.append(shortcut)
+    def _mouse(self) -> list[tuple[str, str]]:
+        return TRACE_MOUSE if self._tracing() else MOUSE
 
     # ----------------------------------------------------------------- #
     # Loading
@@ -1092,10 +899,24 @@ class CurationWindow(QWidget):
 
         return f"Could not read the candidates: {text}"
 
+    def _tracing(self) -> bool:
+        """Whether the page shown is that of the traces."""
+        return self.pages.currentIndex() == TRACES_STEP
+
     def fit(self) -> None:
         """Show the whole image of the page shown."""
-        tracing = self.pages.currentIndex() == TRACES_STEP
-        (self.traces.canvas if tracing else self.canvas).fit()
+        (self.traces.canvas if self._tracing() else self.canvas).fit()
+
+    def clear_selection(self) -> None:
+        """Let go of the selected cell, or on the trace page, of every ROI."""
+        if self._tracing():
+            self.traces.clear_selection()
+        else:
+            self.select(None)
+
+    def select_all(self) -> None:
+        """Every ROI of the trace page (one cell at a time is curated)."""
+        self.traces.select_all()
 
     def _show_image(self) -> None:
         """The mean image, on both pages, at the gamma and brightness set."""
@@ -1173,18 +994,6 @@ class CurationWindow(QWidget):
 
         self.selected = made
         self.changed()
-
-    def _escape(self) -> None:
-        """
-        Esc: put the shortcuts away, or else let the selected cell go (on
-        the trace page, every ROI selected).
-        """
-        if self.help_action.isChecked():
-            self.help_action.setChecked(False)
-        elif self.pages.currentIndex() == TRACES_STEP:
-            self.traces.clear_selection()
-        else:
-            self.select(None)
 
     def select(self, basin: None | int) -> None:
         self.selected = basin
@@ -1508,24 +1317,6 @@ class CurationWindow(QWidget):
         self.card.setFixedWidth(max(CARD_WIDTH_PX, width + 2))  # and its border
         self._card_sized = True
 
-    def _show_help(self, on: bool) -> None:
-        """The shortcuts card of the page shown (`trace_help` or `help`)."""
-        tracing = self.pages.currentIndex() == TRACES_STEP
-        self.help.setVisible(on and not tracing)
-        self.trace_help.setVisible(on and tracing)
-        self._place_help()
-
-    def _place_help(self) -> None:
-        """The shortcuts card, in the middle of its image or page."""
-        for card in (self.help, self.trace_help):
-            if card.isVisible():
-                canvas = card.parentWidget()
-                card.adjustSize()
-                x = (canvas.width() - card.width()) // 2
-                y = (canvas.height() - card.height()) // 2
-                card.move(max(x, 0), max(y, 0))
-                card.raise_()
-
     def show_step(self, step: int) -> None:
         """
         Show `step`: the curation, or the traces, read from the newest file
@@ -1534,7 +1325,6 @@ class CurationWindow(QWidget):
         if step == TRACES_STEP and self.main_folder is None:
             step = CURATE_STEP
 
-        self.help_action.setChecked(False)
         self.pages.setCurrentIndex(step)
         self.steps.actions()[step].setChecked(True)
 
@@ -1553,7 +1343,7 @@ class CurationWindow(QWidget):
         The tools of the page shown, each as what it shows allows; those of
         the other page hidden.
         """
-        curating = self.pages.currentIndex() == CURATE_STEP
+        curating = not self._tracing()
         tracing = not curating and self.traces.traces is not None
 
         for action in self.curate_tools:
@@ -1567,7 +1357,6 @@ class CurationWindow(QWidget):
         self.check_action.setVisible(not curating and checking)
         self.check_action.setEnabled(tracing and checking)
         self.select_action.setEnabled(tracing)
-        self.clear_action.setEnabled(tracing and bool(self.traces.selected))
         self.average_action.setEnabled(tracing and self.traces.moment is not None)
         self.fit_shown_action.setEnabled(tracing)
         self.fit_all_action.setEnabled(tracing)
@@ -1590,6 +1379,7 @@ class CurationWindow(QWidget):
         for control in (self.brightness, self.gamma):
             control.setEnabled(ready or tracing)
 
+        self.clear_action.setEnabled(picked or (tracing and bool(self.traces.selected)))
         own = picked and self.selected in self.curation.edits.sizes
         grown = picked and self.curation.from_image(self.selected)
         self.size.setEnabled(picked)
@@ -1656,5 +1446,4 @@ class CurationWindow(QWidget):
         self.save_draft()
         self.loader.wait()
         self.traces.wait()
-        self.closed.emit()
         super().closeEvent(event)

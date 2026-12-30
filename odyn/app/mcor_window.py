@@ -1,8 +1,8 @@
 """
 The window an experiment's motion correction is checked in, opened from the
-QC page. As the main window: the steps on a bar at the left (Raw check,
-Tests, Final check), a page each, and the tools of the page on a bar at the
-right, each with its shortcut (in its tooltip).
+QC page (a `QcWindow`): the steps on a bar at the left (Raw check, Tests,
+Final check), and the tools on a bar at the right, each with its shortcut
+(in its tooltip, and on the card of the shortcuts, ?).
 
 The full run (`full/`) has every acquisition raw (from
 `Group.prepare_mcor`) and those the raw check kept as corrected and saved
@@ -11,9 +11,8 @@ they play (too long to hold), with the acquisition shown and the plots over
 every frame. Two steps show it, on the same page:
 
 **Raw check** shows the raw video alone, which is there before any
-correction. E excludes the acquisition shown; Finished raw check, at the
-foot of the bar, claims the list (the cluster records it as
-`Group.check_raw`).
+correction. E excludes the acquisition shown; Finish raw check, at the foot
+of the bar, claims the list (the cluster records it as `Group.check_raw`).
 
 **Final check** shows raw | corrected, once the picked correction is saved:
 the frames of the corrected video alone, so the acquisitions the raw check
@@ -41,13 +40,13 @@ starts from those it is given (`drafts`).
 
 Every page has the same tools; those of no use on a page are greyed. A
 click selects a tile (the grid's focus), Shift adds one, a double click
-shows it alone; a right click opens the tools for it. The tools: Fit,
-Mirrored pointer (off at first), Show selected (narrower each time),
-Show all, Select all, Clear selection, Star, Hide (into a strip under the
-grid, in order; the raw video too), Undo (the last hide, or exclusion),
-Exclude (the checks), the plots, and the report of the selected run (the
-tests). A click on the plots goes to that frame. Space plays, the arrows
-step (Shift: 10 frames), `[` and `]` change the speed.
+shows it alone; a right click opens the tools for it. The tools, after those
+every window has: Show selected (narrower each time), Show all, Mirrored
+pointer (off at first), Undo (the last hide, or exclusion), Star, Hide (into
+a strip under the grid, in order; the raw video too), Exclude (the checks),
+the plots, and the report of the selected run (the tests). A click on the
+plots goes to that frame. Space plays, the arrows step (Shift: 10 frames),
+`[` and `]` change the speed.
 
 Everything is opened from the experiment's local copy (`cache`): played from
 the share, a video is slow.
@@ -64,26 +63,9 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (
-    QAction,
-    QActionGroup,
-    QDesktopServices,
-    QKeySequence,
-    QShortcut,
-)
-from PySide6.QtWidgets import (
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QSizePolicy,
-    QSplitter,
-    QStackedWidget,
-    QToolBar,
-    QToolButton,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QLabel, QMenu, QSplitter, QVBoxLayout, QWidget
 
 from ..groups import (
     FULL_FOLDER,
@@ -93,11 +75,12 @@ from ..groups import (
 )
 from ..mcor_sweep import run_numbers
 from ..qc import TEST_NUMBERS, test_numbers
-from . import style
+from .bars import button, tip
 from .cache import DRAFT_DELAY_MS
 from .player import Video, VideoGrid
 from .plots import RAW_COLOR, Series, ShiftPlots, read_summary, run_color
-from .symbols import icon
+from .qc_window import QcWindow
+from .style import STATUS_INSET_PX
 
 # The pages, in the order of the steps on the left bar
 # The steps of the work, and the pages they show: the raw check and the final
@@ -106,12 +89,19 @@ from .symbols import icon
 RAW_STEP, TESTS_STEP, FINAL_STEP = 0, 1, 2
 FULL_PAGE, TESTS_PAGE = 0, 1
 
-# Each step on the left bar: its symbol, name and shortcut
-STEP_ACTIONS = (
-    ("full-run", "Raw check", "Ctrl+1"),
-    ("tests", "Tests", "Ctrl+2"),
-    ("final", "Final check", "Ctrl+3"),
-)
+# Each step on the left bar: its symbol and name
+STEPS = (("full-run", "Raw check"), ("tests", "Tests"), ("final", "Final check"))
+
+# What the mouse does over the videos and the plots, for the shortcuts card
+MOUSE = [
+    ("Click", "Select a video"),
+    ("Shift+click", "Select one more"),
+    ("Double-click", "Show a video alone"),
+    ("Right-click", "Tools for a video"),
+    ("Drag", "Pan"),
+    ("Wheel", "Zoom"),
+    ("Click on plots", "Go to frame"),
+]
 
 # Why a step is not open here though its job is done: no videos downloaded
 NOT_HERE = "Not downloaded yet"
@@ -353,14 +343,14 @@ def frame_positions(
     )
 
 
-class McorWindow(QWidget):
+class McorWindow(QcWindow):
     """
     The motion correction of one experiment, from its local `folder`, and
     its finished `runs` (see the module description). `status` gets the
     window messages; `pick` gets the name of the picked run and those set
     aside, first to last (none: no picking); `why_closed` says why each
     step is not open (`None` for those open, see `pane_qc._progress`), `at`
-    the step to open on; `closed` fires as the window closes.
+    the step to open on.
 
     `left_out` are the acquisitions the recorded raw check excluded, which
     the tests leave out (none without one).
@@ -372,8 +362,6 @@ class McorWindow(QWidget):
     final check draft adds to them. `keep(step, draft)` gets the draft of a
     step once its changes pause, and on closing.
     """
-
-    closed = Signal()
 
     def __init__(
         self,
@@ -393,11 +381,7 @@ class McorWindow(QWidget):
         left_out: Collection[int] = (),
         parent=None,
     ):
-        super().__init__(parent)
-        self.setWindowFlag(Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(f"Motion correction: {title}")
-        self.setStyleSheet(style.window_stylesheet())  # as the main window
+        super().__init__(f"Motion correction: {title}", parent)
         self.folder = folder
         self.status = status
         self.pick = pick
@@ -424,30 +408,13 @@ class McorWindow(QWidget):
         self.history: list[tuple] = []
 
         self.state = QLabel("")
-        self.pages = QStackedWidget()
-        middle = QHBoxLayout()
-        middle.setContentsMargins(0, 0, 0, 0)
-        middle.setSpacing(0)
-        self.left = self._bar("Steps", middle)
-        middle.addWidget(self.pages, stretch=1)
-        self.right = self._bar("Tools", middle)
+        self.state.setContentsMargins(STATUS_INSET_PX, 0, STATUS_INSET_PX, 0)
+        self.layout().insertWidget(0, self.state)
 
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.state)
-        layout.addLayout(middle, stretch=1)
+        for symbol, name in STEPS:
+            self._add_step(symbol, name)
 
-        # The steps, in the order of the work
-        self.steps = QActionGroup(self)
-        self.step_actions = [
-            self._action(self.left, symbol, title, key, checkable=True)
-            for symbol, title, key in STEP_ACTIONS
-        ]
-        self.raw_action, self.tests_action, self.final_action = self.step_actions
-
-        for step, action in enumerate(self.step_actions):
-            self.steps.addAction(action)
-            action.triggered.connect(lambda _=False, step=step: self.show_step(step))
-
+        self.raw_action, self.tests_action, self.final_action = self.steps.actions()
         self.tests_action.setChecked(True)
         self._build_full_page()
 
@@ -490,119 +457,115 @@ class McorWindow(QWidget):
         self.pages.addWidget(tests)
         self.pages.setCurrentIndex(TESTS_PAGE)
 
-        # The tools
-        self.fit_action = self._action(self.right, "fit", "Fit (zoom out)", "0")
-        self.fit_action.triggered.connect(lambda: self.current_grid().fit())
-        self.pointer_action = self._action(
-            self.right, "pointer", "Mirrored pointer", "H", checkable=True
-        )
-        self.pointer_action.setChecked(self.grid.view.mirror)
-        self.pointer_action.toggled.connect(self.grid.set_mirror)
-        self.pointer_action.toggled.connect(self.full_grid.set_mirror)
-        # The selection (the grids' focus): none of these stays pressed
-        self.only_action = self._action(
-            self.right, "focused-only", "Show selected", "F"
-        )
-        self.only_action.triggered.connect(
-            lambda: self.current_grid().show_focused_only()
-        )
-        self.all_action = self._action(self.right, "show-all", "Show all", "Shift+F")
-        self.all_action.triggered.connect(lambda: self.current_grid().show_all())
-        self.select_action = self._action(
-            self.right, "select-all", "Select all", "Ctrl+A"
-        )
-        self.select_action.triggered.connect(lambda: self.current_grid().focus_all())
-        self.clear_action = self._action(
-            self.right, "clear-focus", "Clear selection", "Esc"
-        )
-        self.clear_action.triggered.connect(lambda: self.current_grid().clear_focus())
-        self.right.addSeparator()
-        self.star_action = self._action(self.right, "star", "Star", "S")
-        self.star_action.triggered.connect(lambda: self.current_grid().star_focused())
-        self.aside_action = self._action(self.right, "set-aside", "Hide", "X")
-        self.aside_action.triggered.connect(self._hide)
-        self.back_action = self._action(self.right, "undo", "Undo", "Ctrl+Z")
-        self.back_action.triggered.connect(self._undo)
-        self.exclude_action = self._action(
-            self.right, "exclude", "Exclude the acquisition shown (again: keep it)", "E"
-        )
-        self.exclude_action.triggered.connect(self._toggle_exclusion)
-        self.right.addSeparator()
-        self.plots_action = self._action(
-            self.right, "plots", "Plots of the selected runs", "P", checkable=True
-        )
-        self.plots_action.setChecked(True)
-        self.plots_action.toggled.connect(self.plots.setVisible)
-        self.plots_action.toggled.connect(self.full_plots.setVisible)
-        self.report_action = self._action(
-            self.right, "report", "Open the report of the selected run", "R"
-        )
-        self.report_action.triggered.connect(self._show_report)
-        self.saved_action = self._action(
-            self.right, "saved-files", "Show the saved files (reference too)", "O"
-        )
-        self.saved_action.triggered.connect(self._show_saved)
+        self._add_tools()
+        self.pick_action.setVisible(pick is not None)
         self.saved_action.setEnabled(
             saved_folder is not None and Path(saved_folder).is_dir()
         )
-        self._foot(self.right)
-        self.pick_action = self._action(
-            self.right,
-            "pick",
-            "Pick candidate",
-            "Ctrl+Return",
-        )
-        self.pick_action.triggered.connect(self._pick)
-        self.pick_action.setVisible(pick is not None)
-        self.check_action = self._action(
-            self.right,
-            "check-raw",
-            "Finished raw check: record the acquisitions excluded",
-            "Ctrl+Return",
-        )
-        self.check_action.triggered.connect(self._check_raw)
-        self.approve_action = self._action(
-            self.right,
-            "approve",
-            "Approve: the corrected files are used from now on, the excluded "
-            "acquisitions left out",
-            "Ctrl+Return",
-        )
-        self.approve_action.triggered.connect(self._approve)
 
         # The transport, from the keyboard
-        for key, do in (
-            ("Space", lambda: self.current_grid().toggle()),
-            ("Right", lambda: self.current_grid().step_by(1)),
-            ("Left", lambda: self.current_grid().step_by(-1)),
-            ("Shift+Right", lambda: self.current_grid().step_by(10)),
-            ("Shift+Left", lambda: self.current_grid().step_by(-10)),
-            ("]", lambda: self.current_grid().change_speed(1)),
-            ("[", lambda: self.current_grid().change_speed(-1)),
-        ):
-            QShortcut(QKeySequence(key), self).activated.connect(do)
+        def frames(by: int) -> Callable[[], None]:
+            return lambda: self.current_grid().step_by(by)
 
-        full = QShortcut(QKeySequence(QKeySequence.StandardKey.FullScreen), self)
-        full.activated.connect(self._toggle_full_screen)
+        def speed(by: int) -> Callable[[], None]:
+            return lambda: self.current_grid().change_speed(by)
+
+        for keys, does_what, *does in (
+            ("Space", "Play or pause", lambda: self.current_grid().toggle()),
+            ("Left, Right", "Previous or next frame", frames(-1), frames(1)),
+            ("Shift+Left, Shift+Right", "10 frames at a time", frames(-10), frames(10)),
+            ("[, ]", "Slower or faster", speed(-1), speed(1)),
+        ):
+            self._add_key(keys, does_what, *does)
 
         self.set_runs(runs)
         tests = drafts.get(TESTS_STEP, {})
         self.grid.mark(tests.get("starred", ()), tests.get("hidden", ()))
         self.set_full()
-        self.resize(1200, 800)
 
         # The drafts as kept last, and the steps changed since: each is kept
         # once the changes pause
-        self.kept = {step: self._draft(step) for step in range(len(STEP_ACTIONS))}
+        self.kept = {step: self._draft(step) for step in range(len(STEPS))}
         self.unsaved: set[int] = set()
-        self.saving = QTimer(self)
-        self.saving.setSingleShot(True)
-        self.saving.setInterval(DRAFT_DELAY_MS)
-        self.saving.timeout.connect(self.save_drafts)
+        self.saving = self._timer(DRAFT_DELAY_MS, self.save_drafts)
         self.grid.focus_changed.connect(self._draft_changed)
 
         if drafts:
             status(f"Picked up your draft of {title}")
+
+    def _add_tools(self) -> None:
+        """The tools of every step, and what ends each at the foot (`_enable`)."""
+        tools = self.right
+        self.only_action = button(
+            tools,
+            "focused-only",
+            "Show selected",
+            lambda: self.current_grid().show_focused_only(),
+            "F",
+        )
+        self.all_action = button(
+            tools,
+            "show-all",
+            "Show all",
+            lambda: self.current_grid().show_all(),
+            "Shift+F",
+        )
+        self.pointer_action = button(
+            tools,
+            "pointer",
+            "Mirrored pointer",
+            self.grid.set_mirror,
+            "H",
+            on=self.grid.view.mirror,
+        )
+        self.pointer_action.toggled.connect(self.full_grid.set_mirror)
+        tools.addSeparator()
+        self.back_action = button(tools, "undo", "Undo", self._undo, "Ctrl+Z")
+        self.star_action = button(
+            tools, "star", "Star", lambda: self.current_grid().star_focused(), "S"
+        )
+        self.aside_action = button(tools, "set-aside", "Hide", self._hide, "X")
+        self.exclude_action = button(
+            tools, "exclude", "Exclude or keep acquisition", self._toggle_exclusion, "E"
+        )
+        tools.addSeparator()
+        self.plots_action = button(
+            tools, "plots", "Show plots", self.plots.setVisible, "P", on=True
+        )
+        self.plots_action.toggled.connect(self.full_plots.setVisible)
+        self.report_action = button(
+            tools, "report", "Open report of selected run", self._show_report, "R"
+        )
+        self.saved_action = button(
+            tools, "saved-files", "Show saved files", self._show_saved, "O"
+        )
+        self.pick_action = button(
+            self.foot, "pick", "Pick candidate", self._pick, "Ctrl+Return"
+        )
+        self.check_action = button(
+            self.foot, "check-raw", "Finish raw check", self._check_raw, "Ctrl+Return"
+        )
+        self.approve_action = button(
+            self.foot,
+            "approve",
+            "Approve corrected files",
+            self._approve,
+            "Ctrl+Return",
+        )
+
+    def fit(self) -> None:
+        """Zoom out to the whole frame."""
+        self.current_grid().fit()
+
+    def clear_selection(self) -> None:
+        self.current_grid().clear_focus()
+
+    def select_all(self) -> None:
+        """Every tile in view."""
+        self.current_grid().focus_all()
+
+    def _mouse(self) -> list[tuple[str, str]]:
+        return MOUSE
 
     def _approve(self) -> None:
         if self.approve is not None:
@@ -875,11 +838,10 @@ class McorWindow(QWidget):
 
     def _show_steps(self) -> None:
         """The steps open enabled, the others greyed with why in their tip."""
-        for action, (_, title, key), reason in zip(
-            self.step_actions, STEP_ACTIONS, self._reasons()
-        ):
+        for action, reason in zip(self.steps.actions(), self._reasons()):
+            named = tip(action.text(), action.data())
             action.setEnabled(reason is None)
-            action.setToolTip(self._tip(title, key) + (f"\n{reason}" if reason else ""))
+            action.setToolTip(f"{named}\n{reason}" if reason else named)
 
     def show_step(self, step: int) -> None:
         """
@@ -907,62 +869,8 @@ class McorWindow(QWidget):
 
         self.step = step
         self.pages.setCurrentIndex(TESTS_PAGE if step == TESTS_STEP else FULL_PAGE)
-        {
-            RAW_STEP: self.raw_action,
-            TESTS_STEP: self.tests_action,
-            FINAL_STEP: self.final_action,
-        }[step].setChecked(True)
+        self.steps.actions()[step].setChecked(True)
         self._enable()
-
-    # ----------------------------------------------------------------------- #
-    # The bars
-    # ----------------------------------------------------------------------- #
-
-    def _bar(self, name: str, row: QHBoxLayout) -> QToolBar:
-        """A vertical bar of icons, as the main window has them."""
-        bar = QToolBar(name)
-        bar.setOrientation(Qt.Orientation.Vertical)
-        bar.setMovable(False)
-        bar.setIconSize(QSize(style.BAR_ICON_PX, style.BAR_ICON_PX))
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        holder = QWidget()
-        holder_layout = QVBoxLayout(holder)
-        holder_layout.setContentsMargins(*style.BAR_MARGINS)
-        holder_layout.addWidget(bar)
-        row.addWidget(holder)
-
-        return bar
-
-    def _foot(self, bar: QToolBar) -> None:
-        """Push what follows to the bottom of the bar."""
-        filler = QWidget()
-        filler.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        bar.addWidget(filler)
-
-    def _action(
-        self, bar: QToolBar, symbol: str, title: str, key: str, checkable=False
-    ) -> QAction:
-        """A bar button with its shortcut, named in its tooltip."""
-        action = QAction(icon(symbol), "", self)
-        sequence = QKeySequence(key)
-        action.setShortcut(sequence)
-        action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        action.setToolTip(self._tip(title, key))
-        action.setCheckable(checkable)
-        bar.addAction(action)
-        button = bar.widgetForAction(action)
-
-        if isinstance(button, QToolButton):
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        return action
-
-    @staticmethod
-    def _tip(title: str, key: str) -> str:
-        """A tooltip naming its shortcut, as this system writes it."""
-        native = QKeySequence(key).toString(QKeySequence.SequenceFormat.NativeText)
-
-        return f"{title} ({native})"
 
     # ----------------------------------------------------------------------- #
     # Videos
@@ -1163,7 +1071,7 @@ class McorWindow(QWidget):
         last = self._last_undo()
         self.back_action.setEnabled(last is not None)
         self.back_action.setToolTip(
-            self._tip(
+            tip(
                 {
                     None: "Undo",
                     "hide": "Undo last hide",
@@ -1247,12 +1155,6 @@ class McorWindow(QWidget):
         ):
             self.status(f"Could not open {folder}")
 
-    def _toggle_full_screen(self) -> None:
-        if self.isFullScreen():
-            self.showNormal()
-        else:
-            self.showFullScreen()
-
     # ----------------------------------------------------------------------- #
     # Drafts
     # ----------------------------------------------------------------------- #
@@ -1300,5 +1202,4 @@ class McorWindow(QWidget):
             grid.stop_reading()
             grid.close_streams()
 
-        self.closed.emit()
         super().closeEvent(event)
