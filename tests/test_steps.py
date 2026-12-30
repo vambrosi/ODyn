@@ -29,7 +29,7 @@ def job(name, *after):
 
 def test_a_step_follows_all_those_it_waits_for():
     names = [step.name for step in STEPS]
-    assert names[:4] == ["prepare", "raw", "sweep", "pick"]  # two at once
+    assert names[:4] == ["added", "sync", "prepare", "raw"]  # two at once
     assert all(names.index(b) < names.index(s.name) for s in STEPS for b in s.after)
 
     # A step reached early by a short way waits for the long one. Those of a

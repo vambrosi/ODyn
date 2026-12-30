@@ -539,11 +539,11 @@ def test_what_could_not_be_saved_is_still_there(page, monkeypatch):
 
 
 def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
+    e1 = {"group_id": 1, "path": "20260101/m1/e1"}
     done = {"state": "finished", "pick_call_id": None}
     summary = {
-        "tests": [
-            {"group_id": 1, "step": step} | done for step in ("prepare", "sweep")
-        ],
+        "recordings": [e1 | {"user": "ana", "sync": "CLOCK_SKEW"}],
+        "tests": [e1 | {"step": step} | done for step in ("prepare", "sweep")],
         "raw_checks": {"1": {"call_id": 4, "excluded": [81]}},
     }
 
@@ -557,6 +557,7 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
     assert steps() == ["", "", "", "", "ready to pick"]
     said = {name: note.text() for name, (_, note) in page.card.progress.rows.items()}
     assert said["raw"] == "1 excluded" and said["pick"] == "to do"
+    assert (said["added"], said["sync"]) == ("ana", "clock skew")
     assert not page.card.progress.isHidden()
     assert page.card.progress.steps["segmentation"].isHidden()  # not there yet
 

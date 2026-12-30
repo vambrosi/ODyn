@@ -596,6 +596,8 @@ def step_records(
         return [one for one in records if one and one["state"] in STOPPED_STATES]
 
     records = {
+        "added": [{"state": "done"}],  # or it would have no group
+        "sync": [],
         # With no Prepare job, its video is from before it was one
         PREPARE_STEP: [{"state": (states[PREPARE_STEP] or ["finished"])[-1]}],
         "raw": [raw],

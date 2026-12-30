@@ -155,17 +155,29 @@ def test_the_last_value_of_each_key_has_who_wrote_it(tmp_path):
 
 def test_each_experiment_has_the_steps_of_its_pipeline():
     def job(group_id, step, state="finished", **more):
-        return {"group_id": group_id, "step": step, "state": state} | {
+        return {
+            "group_id": group_id,
+            "path": f"20260101/m1/e{group_id}",
+            "step": step,
+            "state": state,
             "pick_call_id": None,
             **more,
         }
 
+    def added(number, sync):
+        path, day = f"20260101/m1/e{number}", "2026-12-01 19:47:46"
+
+        return {"path": path, "sync": sync, "user": "ana", "submitted_at": day}
+
     summary = {
+        "recordings": [added(1, "succeeded"), added(2, "CLOCK_SKEW, NO_CAMERA")]
+        + [added(3, "FAILED, MULTIPLE_SYNC_FILES"), added(4, "not processed")],
         "tests": [
             *[job(1, step) for step in ("prepare", "sweep")],
             job(1, "final", pick_call_id=5),
             *[job(2, step) for step in ("prepare", "sweep")],
             job(3, "prepare", "running"),
+            job(4, "prepare", "running"),
         ],
         "raw_checks": {"1": {"call_id": 4, "excluded": [81]}},
         "picks": {"1": {"call_id": 5, "user": "ben", "run": "s128"}},
@@ -182,13 +194,9 @@ def test_each_experiment_has_the_steps_of_its_pipeline():
     }
     claimed = {(2, "raw"): {"user": "eva", "excluded": [1, 2]}}
 
-    found = pipelines(summary, claimed)
-
-    assert {group_id: one.status for group_id, one in found.items()} == {
-        1: "ready to curate",
-        2: "ready to pick",
-        3: "preparing",
-    }
+    found = [*pipelines(summary, claimed).values()]
+    said_now = ["ready to curate", "ready to pick", "preparing", "preparing"]
+    assert [one.status for one in found] == said_now
 
     def said(pipeline: Pipeline) -> dict:
         about = {step.name: step_note(step, pipeline) for step in STEPS}
@@ -196,22 +204,40 @@ def test_each_experiment_has_the_steps_of_its_pipeline():
         return {name: one for name, one in about.items() if one != ("", False)}
 
     # Who did each, and what came out. The ROIs are older than the approval
-    assert said(found[1]) == {
+    by = f"ana, {show_day('2026-12-01')}", False
+    assert said(found[0]) == {
+        "added": by,
         "raw": ("1 excluded", False),
         "pick": ("s128, ben", False),
         "approve": (f"ana, {show_day('2026-12-09')}", False),
         "rois": (f"316 ROIs, eva, {show_day('2026-11-30')}", True),
     }
-    assert said(found[2]) == {
+    assert said(found[1]) == {
+        "added": by,
+        "sync": ("clock skew, no camera", False),
         "raw": ("2 excluded, eva", False),
         "pick": ("to do", False),
     }
-    assert said(found[3]) == {"prepare": ("running", False)}
+
+    # The sync file holds nothing back, whether it failed or is still to come
+    for one, note in zip(found[2:], ("multiple sync files", "not processed")):
+        assert said(one) == {
+            "added": by,
+            "sync": (note, False),
+            "prepare": ("running", False),
+        }
+
+    assert [one.parts["recording"] for one in found] == [
+        *("added", "added"),
+        "sync file failed",
+        "sync file not processed",
+    ]
 
     # A decision waiting for the cluster says so on its step
     waiting = {(2, "pick"): {"user": "ben", "run": "s64"}}
-    assert step_note(STEPS[3], pipelines(summary, waiting)[2]) == (
+    pick = next(step for step in STEPS if step.name == "pick")
+    assert step_note(pick, pipelines(summary, waiting)["20260101/m1/e2"]) == (
         "s64 picked by ben (waiting for cluster)",
         False,
     )
-    assert pipelines({"tests": []}) == {}
+    assert pipelines({"recordings": [], "tests": []}) == {}

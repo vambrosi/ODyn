@@ -28,6 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 # The parts of the pipeline, one after the other
+RECORDING = "recording"
 MCOR = "motion correction"
 SEGMENTATION = "segmentation"
 
@@ -97,7 +98,9 @@ def in_order(steps: Iterable[Step]) -> tuple[Step, ...]:
 
 STEPS = in_order(
     [
-        Job("prepare", MCOR),
+        Job("added", RECORDING),
+        Job("sync", RECORDING, after=("added",)),
+        Job("prepare", MCOR, after=("added",), newer_than=()),
         # A new Prepare puts it out of date only with another raw video, which
         # is seen where its calls are read (`groups.raw_check_standing`)
         Decision("raw", MCOR, after=("prepare",), newer_than=()),
@@ -109,12 +112,15 @@ STEPS = in_order(
         Decision("approve", MCOR, after=("pick", "final"), newer_than=("pick",)),
         Job("candidates", SEGMENTATION, after=("approve",)),
         Decision("rois", SEGMENTATION, after=("candidates",)),
+        # They need the sync file, or annotations with the times of the odor
         Job("traces", SEGMENTATION, after=("rois",)),
         Decision("checked", SEGMENTATION, after=("traces",), claim="traces"),
     ]
 )
 
 TITLES = {
+    "added": "Added",
+    "sync": "Sync file",
     "prepare": "Prepare",
     "raw": "Raw check",
     "sweep": "Tests",
@@ -130,6 +136,8 @@ TITLES = {
 # What the status of an experiment says at each step, by how far the step is,
 # and once a part is over
 SAYS = {
+    ("sync", RUNNING): "sync file not processed",
+    ("sync", STOPPED): "sync file failed",
     ("prepare", RUNNING): "preparing",
     ("prepare", STOPPED): "prepare stopped",
     ("raw", OPEN): "ready for raw check",
@@ -148,7 +156,7 @@ SAYS = {
     ("traces", STOPPED): "traces stopped",
     ("checked", OPEN): "ready to check traces",
 }
-OVER = {MCOR: "approved", SEGMENTATION: "done"}
+OVER = {RECORDING: "added", MCOR: "approved", SEGMENTATION: "done"}
 
 # Why the steps after one are closed (a job "stopped", or "is still running")
 FIRST = {

@@ -157,7 +157,7 @@ class ExperimentsPane(QWidget):
         self.context = context
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
         self.fields: dict[str, list[Field]] = {}
-        self.progress: dict[int, Pipeline] = {}  # by group
+        self.progress: dict[str, Pipeline] = {}  # by path
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search mice, goals, words in notes")
@@ -230,8 +230,8 @@ class ExperimentsPane(QWidget):
         if self.table.selected in self.rows:
             self._show_card(self.table.selected)
 
-    def show_progress(self, progress: dict[int, Pipeline]) -> None:
-        """Show how far each experiment is, by group (`browse.pipelines`)."""
+    def show_progress(self, progress: dict[str, Pipeline]) -> None:
+        """Show how far each experiment is, by path (`browse.pipelines`)."""
         self.progress = progress
 
         if self.isVisible():
@@ -243,7 +243,7 @@ class ExperimentsPane(QWidget):
         if key not in self.rows or key[0] != EXPERIMENT:
             return None
 
-        return self.progress.get(self.rows[key]["group_id"])
+        return self.progress.get(self.rows[key]["path"])
 
     def _show_card(self, key: tuple[str, int]) -> None:
         self.card.show_row(key, self.rows[key])

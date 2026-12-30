@@ -2233,7 +2233,7 @@ def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monke
     from odyn.qc import write_qc_summary
 
     monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
-    db, group_id = a_tested_experiment(tmp_path / "data", user="tester")
+    db, _ = a_tested_experiment(tmp_path / "data", user="tester")
     page = window.experiments
 
     # Building the view for the page would keep the database from it
@@ -2248,7 +2248,8 @@ def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monke
     settle(window.context)
     window.qc.everyone.setChecked(True)
     settle(window.context)
-    assert page.progress[group_id].status == window.qc.experiments["status"].iloc[0]
+    [one] = page.progress.values()
+    assert one.status == window.qc.experiments["status"].iloc[0]
 
 
 def test_closing_stops_for_what_was_typed(window, monkeypatch):

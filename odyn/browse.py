@@ -31,6 +31,7 @@ from .steps import (
     FINISHED_STATES,
     MCOR,
     OPEN,
+    RECORDING,
     REFUSED,
     RUNNING,
     SEGMENTATION,
@@ -299,29 +300,47 @@ class Pipeline(NamedTuple):
 
 def pipelines(
     summary: dict, claimed: None | dict[tuple[int, str], dict] = None
-) -> dict[int, Pipeline]:
+) -> dict[str, Pipeline]:
     """
-    The `Pipeline` of each group with a job, from the QC view `summary`
-    (`qc.read_qc_summary`) and the decisions `claimed` (`claims.pending_claims`).
+    The `Pipeline` of each experiment with a job, by its path, from the QC view
+    `summary` (`qc.read_qc_summary`) and the decisions `claimed`
+    (`claims.pending_claims`).
     """
+    added = {one["path"]: one for one in summary["recordings"]}
     tests = pd.DataFrame(summary["tests"])
-    found = {}
+    found: dict[str, Pipeline] = {}
 
     for group_id, jobs in tests.groupby("group_id") if len(tests) else ():
         decided = claims_of(int(group_id), claimed)
-        records = step_records(summary, int(group_id), jobs, decided)
-        states = progress(records)
-        run = records["pick"][0].get("run", "") if records["pick"] else ""
-        reached = (MCOR, SEGMENTATION) if states["approve"] == DONE else (MCOR,)
-        parts = {
-            part: claim_status(part, decided) or status(part, states, run)
-            for part in reached
-        }
-        said = parts[reached[-1]]
-        parts = {SEGMENTATION: ""} | parts
-        found[int(group_id)] = Pipeline(said, parts, states, records, decided)
+        known = step_records(summary, int(group_id), jobs, decided)
+        run = known["pick"][0].get("run", "") if known["pick"] else ""
+
+        for path in jobs["path"].iloc[0].split(", "):
+            records = known | _recorded(added.get(path, {}))
+            states = progress(records)
+            reached = [RECORDING, MCOR]
+            reached += [SEGMENTATION] if states["approve"] == DONE else []
+            parts = {
+                part: claim_status(part, decided) or status(part, states, run)
+                for part in reached
+            }
+            said = parts[reached[-1]]
+            parts = {SEGMENTATION: ""} | parts
+            found.setdefault(path, Pipeline(said, parts, states, records, decided))
 
     return found
+
+
+def _recorded(added: Mapping[str, Any]) -> dict[str, list[dict]]:
+    """The records of the first steps, from a row of `qc.my_recordings`."""
+    flags = (added.get("sync") or "not known").split(", ")
+    states = {"not processed": "waiting", "not known": "waiting", "FAILED": "failed"}
+    said = [one for one in flags if one not in ("FAILED", "succeeded")]
+    sync = {"state": states.get(flags[0], "done")}
+    sync["said"] = ", ".join(said).replace("_", " ").lower()
+    by = {"said": added.get("user"), "called_at": added.get("submitted_at")}
+
+    return {"added": [{"state": "done", **by}], "sync": [sync]}
 
 
 def step_note(step: Step, pipeline: Pipeline) -> tuple[str, bool]:
@@ -344,12 +363,13 @@ def step_note(step: Step, pipeline: Pipeline) -> tuple[str, bool]:
     old = state != DONE and all(records[one] for one in before)
 
     if last.get("state") not in FINISHED_STATES or not (state == DONE or old):
-        return NOT_YET.get(state, ""), False
+        return last.get("said") or NOT_YET.get(state, ""), False
 
-    said = [str(last["run"])] if last.get("run") else []
+    said = [last["said"]] if last.get("said") else []
+    said += [str(last["run"])] if last.get("run") else []
     said += [f"{last['count']} ROIs"] if "count" in last else []
     said += [f"{len(last['excluded'])} excluded"] if last.get("excluded") else []
     said += [str(last["user"])] if claim and "user" in last else []
-    said += [show_day(last["called_at"])] if "called_at" in last else []
+    said += [show_day(last["called_at"])] if last.get("called_at") else []
 
     return ", ".join(said), old
