@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..browse import mice
 from ..database import WILD_TYPE
 from .bars import line
 from .context import Context
@@ -526,7 +527,6 @@ class MicePane(QWidget):
 
     def reload(self) -> None:
         def load(db):
-            mice = db.mice.copy()
             carried = {
                 int(mouse_id): dict(zip(rows["line_name"], rows["genotype"]))
                 for mouse_id, rows in db.mouse_lines.groupby(level=0)
@@ -535,20 +535,9 @@ class MicePane(QWidget):
                 int(mouse_id): list(rows["virus_name"])
                 for mouse_id, rows in db.mouse_viruses.groupby(level=0)
             }
-            mice["lines"] = [
-                ", ".join(
-                    f"{line} ({genotype})"
-                    for line, genotype in carried.get(int(m), {}).items()
-                )
-                or None
-                for m in mice.index
-            ]
-            mice["viruses"] = [
-                ", ".join(injected.get(int(m), [])) or None for m in mice.index
-            ]
 
             return (
-                mice,
+                mice(db),
                 carried,
                 injected,
                 [str(name) for name in db.lines.index],

@@ -604,3 +604,63 @@ def a_tested_experiment(main, user="tester") -> tuple:
     report(group.mcor_test_folder("s96_o48_d6"), 0.8)
 
     return db, group_id
+
+
+def some_recordings(main, user="ana"):
+    """
+    Two mice with no files: m1 with a loop, e1, and a grab, e2, on one day, and
+    m2 with a z-stack, a loop, and a z-stack for it on the next.
+    """
+    from odyn import Database
+
+    db = Database(main, can_create=True, user=user)
+    db.set_mouse(mouse_id=1, sex="F", lines={"DAT-Cre": "het", "TIGRE2": "het"})
+    db.set_mouse(mouse_id=2)
+
+    for n in (1, 2):
+        db.add_session(mouse_id=n, session_date=f"2026-01-0{n}")
+
+    experiments = [
+        (1, 1, "20260101/m1/e1", "2026-01-01 10:00:00", "loop", 400, 20, -61.5),
+        (1, 2, "20260101/m1/e2", "2026-01-01 12:00:00", "grab", 9000, 20, None),
+        (2, 1, "20260102/m2/e1", "2026-01-02 11:00:00", "loop", 400, 10, None),
+    ]
+    zstacks = [
+        (2, None, "20260102/m2/zstacks/raw/a_00001.tif", "2026-01-02 09:00:00"),
+        (2, 3, "20260102/m2/zstacks/raw/e1_z_00001.tif", "2026-01-02 13:00:00"),
+    ]
+    acquisitions = [(f"2026-01-01 10:0{n}:00", f"e1/{n}.tif") for n in range(3)]
+
+    with db._writing() as cur:
+        cur.executemany(
+            """
+            INSERT INTO experiments
+                ( session_id, exp_number, exp_path, exp_start, exp_type
+                , frames_per_slice, objective, z_um, height_px, width_px
+                , height_um, width_um, frame_rate
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 512, 1024, 500, 1000, 30);
+            """,
+            experiments,
+        )
+        cur.executemany(
+            """
+            INSERT INTO zstacks
+                ( session_id, exp_id, raw_path, zstack_start, height_px, width_px
+                , height_um, width_um, frame_rate, objective, frames_per_slice
+                , slice_count, z_step_um, z_start_um, z_end_um
+                ) VALUES (?, ?, ?, ?, 512, 512, 500, 500, 30, 20, 10, 61, 2, 0, -120);
+            """,
+            zstacks,
+        )
+        cur.executemany(
+            """
+            INSERT INTO acquisitions (exp_id, acq_start, raw_path, frame_count)
+                VALUES (1, ?, ?, 400);
+            """,
+            acquisitions,
+        )
+
+    for exp_id in (1, 2, 3):
+        db.add_group([exp_id])
+
+    return db
