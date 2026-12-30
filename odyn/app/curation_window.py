@@ -654,7 +654,7 @@ class CurationWindow(QWidget):
             bar, "show-dropped", lambda _: self.redraw(), checked=False
         )
         bar.addSeparator()
-        self._action(bar, "fit", lambda: self.pages.currentWidget().canvas.fit())
+        self._action(bar, "fit", self.fit)
         # A menu, which I opens too (`_shortcuts`)
         self.image_action = self._action(bar, "image", None)
         self.image_action.setMenu(self._image_menu())
@@ -1091,6 +1091,11 @@ class CurationWindow(QWidget):
             )
 
         return f"Could not read the candidates: {text}"
+
+    def fit(self) -> None:
+        """Show the whole image of the page shown."""
+        tracing = self.pages.currentIndex() == TRACES_STEP
+        (self.traces.canvas if tracing else self.canvas).fit()
 
     def _show_image(self) -> None:
         """The mean image, on both pages, at the gamma and brightness set."""

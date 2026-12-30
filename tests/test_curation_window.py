@@ -501,6 +501,14 @@ def test_the_card_of_the_selected_cell_leaves_it_in_view(app, tmp_path):
     window.close()
 
 
+def test_the_whole_image_shows_again(app, tmp_path):
+    window = opened(app, tmp_path)
+    window.canvas.zoom = 3.0
+    press(window, "0")
+    assert window.canvas.zoom == 1.0
+    window.close()
+
+
 def test_the_shortcuts_card_shows_in_the_middle_until_put_away(app, tmp_path):
     window = opened(app, tmp_path)
     canvas, card = window.canvas, window.help
