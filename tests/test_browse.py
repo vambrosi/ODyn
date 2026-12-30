@@ -39,6 +39,7 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     annotate(db, "session", 1, goal="before and after ket", note="pupil covered")
     annotate(db, "mouse", 2, note="left bulb")
     annotate(db, "zstack", 2, condition="baseline")
+    annotate(db, "group", 1, mcor_note="rigid is enough")
 
     table = recordings(db)
 
@@ -75,7 +76,8 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     annotate(db, "experiment", 1, note="PMT off\nduring acq 81")
     row = recordings(db).loc[("experiment", 1)]
     assert notes("experiment", row) == (
-        "PMT off\nduring acq 81 (experiment);\npupil covered (session)"
+        "PMT off\nduring acq 81 (experiment);\npupil covered (session);\n"
+        "rigid is enough (motion correction)"
     )
     assert notes("zstack", stack) == "left bulb (mouse)"
     assert flagged(row) and not flagged(stack)
@@ -155,14 +157,17 @@ def test_the_last_value_of_each_key_has_who_wrote_it(tmp_path):
     annotate(db, "session", 1, note="wrong day")
     annotate(db, "session", 1, note=None)
 
-    found = written(db, {"experiment": 1, "session": 1, "mouse": 1})
+    annotate(db, "experiment", 2, note="third")
+    targets = [("experiment", 1), ("experiment", 2), ("session", 1), ("mouse", 1)]
+    found = written(db, targets)
 
     today = date.today().isoformat()
-    assert set(found) == {"experiment", "session", "mouse"}
-    note = found["experiment"]["note"]
+    assert list(found) == targets
+    note = found["experiment", 1]["note"]
     assert (note.value, note.user, note.called_at[:10]) == ("second", "ben", today)
-    assert found["experiment"]["goal"].user == "ana"
-    assert found["session"] == found["mouse"] == {}
+    assert found["experiment", 1]["goal"].user == "ana"
+    assert found["experiment", 2]["note"].value == "third"
+    assert found["session", 1] == found["mouse", 1] == {}
 
 
 def test_each_experiment_has_the_steps_of_its_pipeline():

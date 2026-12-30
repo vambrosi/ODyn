@@ -383,7 +383,7 @@ class McorWindow(QcWindow):
         left_out: Collection[int] = (),
         parent=None,
     ):
-        super().__init__("Motion correction", group_id, label, parent)
+        super().__init__("Motion correction", "mcor_note", group_id, label, parent)
         self.folder = folder
         self.status = status
         self.pick = pick
@@ -679,6 +679,15 @@ class McorWindow(QcWindow):
 
         return int(frames["acq_id"].iloc[index])
 
+    def _named(self) -> str:
+        """What a note would be about: the videos selected, or what is shown."""
+        if self.step == TESTS_STEP:
+            return ", ".join(video.name for video in self.grid.focused)
+
+        acq_id = self._shown_acquisition()
+
+        return "" if acq_id is None else f"acq {acq_id}"
+
     def _full_frame(self, index: int) -> None:
         """Where the full run is: its acquisition, and the marker."""
         frames = self.full_frames
@@ -692,6 +701,7 @@ class McorWindow(QcWindow):
             if acq_id in self.excluded:
                 where += ", excluded"
 
+        self.notes.name(self._named())
         self.full_info.setText(
             "   ".join(part for part in (where, "Videos at half resolution") if part)
         )
@@ -1106,6 +1116,8 @@ class McorWindow(QcWindow):
             run is not None and (run.folder / "shifts.png").is_file()
         )
         self.pick_action.setEnabled(run is not None)
+
+        self.notes.name(self._named())
 
         if tests:
             self.plots.show_runs([video.name for video in focused])

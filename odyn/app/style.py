@@ -120,14 +120,14 @@ QSlider::sub-page:horizontal:disabled {{
     background: palette(mid);
 }}
 
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     background: palette(base);
     color: palette(text);
     border: 1px solid palette(mid);
     border-radius: {RADIUS}px;
     padding: {FIELD_PADDING_PX}px 8px;
 }}
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus,
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus,
 QSpinBox:focus, QDoubleSpinBox:focus {{
     border-color: palette(highlight);
 }}

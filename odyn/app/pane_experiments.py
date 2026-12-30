@@ -28,10 +28,13 @@ from PySide6.QtWidgets import (
 
 from ..browse import (
     EXPERIMENT,
+    FLAG,
+    GROUP,
     LINKS,
     METADATA,
     MOUSE,
     MOUSE_DATA,
+    NOTE,
     SESSION,
     Pipeline,
     annotation,
@@ -44,7 +47,7 @@ from ..browse import (
 from ..drafts.fields import TEXT, Field, registry_fields
 from ..utils import show_day
 from .bars import line
-from .card import FLAG, NOTE, TITLES, Card, link
+from .card import TITLES, Card, link
 from .context import Context
 from .filters import Filters
 from .grouped import GroupedTable, Heading, Mark, Row
@@ -230,7 +233,7 @@ class ExperimentsPane(QWidget):
 
     def reload(self) -> None:
         def load(db):
-            fields = {kind: registry_fields(db, kind) for kind in TITLES}
+            fields = {kind: registry_fields(db, kind) for kind in (*TITLES, GROUP)}
 
             return recordings(db).reset_index().to_dict("records"), fields
 
@@ -339,11 +342,11 @@ class ExperimentsPane(QWidget):
         }
         columns = {name: (name, cell) for name, cell in cells.items()}
 
-        for target, fields in self.fields.items():
+        for target in TITLES:
             around = target in (SESSION, MOUSE)
             taken = {title for title, _ in columns.values()}
 
-            for field in fields:
+            for field in self.fields.get(target, ()):
                 known = around and field.prompt in taken  # of the recording too
                 title = f"{TITLES[target]}: {field.prompt}" if known else field.prompt
                 cell = partial(annotation, target=target, key=field.key)

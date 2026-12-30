@@ -1,19 +1,18 @@
 """
 The card of one experiment or z-stack, to read and fill in: the notes on it, on
-its session and on its mouse, the fields of each, as the annotation registry has
-them, what its files say, and how far it is in the pipeline.
+its session, on its mouse and on its QC, the fields of the first three, as the
+annotation registry has them, what its files say, and how far it is in the
+pipeline.
 """
 
 from __future__ import annotations
-
-import math
 
 from collections.abc import Mapping
 from html import escape
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QTextBlockFormat, QTextCursor
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCompleter,
     QFrame,
@@ -23,23 +22,26 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
-    QTextEdit,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..browse import (
+    EXPERIMENT,
+    FLAG,
+    GROUP,
     METADATA,
     MOUSE,
     MOUSE_DATA,
     NAMES,
+    NOTE,
     SESSION,
     Pipeline,
     Written,
     acquisition_count,
     annotation,
     facts,
+    note_places,
     step_note,
     where,
     written,
@@ -53,34 +55,21 @@ from .bars import line
 from .context import Context
 from .forms import Form
 from .models import blank, show
+from .notes import SMALL_ICON_PX, NoteRow, dim
 from .style import heading, text_style
 from .symbols import colored_icon
 
 # The titles of the sections, by what they are about
 TITLES = {target: name.capitalize() for target, name in NAMES.items()}
 
-# The keys shown as notes, apart from the other fields
-NOTE, FLAG = "note", "flag"
-
 # The fields always shown; the empty ones after them wait behind a button
 FIRST_FIELDS = 6
 
-SMALL_ICON_PX, ICON_PX = 17, 20
+ICON_PX = 20
 
 # Who wrote what is read once a row has been shown for this long, so that going
 # down the table does not queue a read of the database for each row
 READ_AFTER_MS = 200
-
-
-def dim(text: str = "") -> QLabel:
-    label = QLabel(text)
-    label.setStyleSheet(text_style("computed"))
-    by_mouse = Qt.TextInteractionFlag.TextSelectableByMouse
-    label.setTextInteractionFlags(
-        by_mouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
-    )
-
-    return label
 
 
 def link(target: str, text: str) -> str:
@@ -88,106 +77,6 @@ def link(target: str, text: str) -> str:
     plain = f"{text_style('info')} text-decoration: none"
 
     return f'<a href="{escape(target)}" style="{plain}">{escape(text)}</a>'
-
-
-class NoteBox(QTextEdit):
-    """The text of a note, as tall as it is."""
-
-    left = Signal()  # to something else in the window
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("note")
-        self.setPlaceholderText("What the next person should know")
-        self.setAcceptRichText(False)
-        self.setTabChangesFocus(True)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.document().setDocumentMargin(0)
-        self.document().documentLayout().documentSizeChanged.connect(
-            lambda size: self.setFixedHeight(math.ceil(size.height()))
-        )
-        self.set_text("")
-
-    def set_text(self, text: str) -> None:
-        """Show `text`, with some room between its lines."""
-        room = QTextBlockFormat()
-        proportional = QTextBlockFormat.LineHeightTypes.ProportionalHeight
-        room.setLineHeight(style.LINE_HEIGHT, proportional.value)
-        self.document().setUndoRedoEnabled(False)
-        self.setPlainText(text)
-        cursor = QTextCursor(self.document())
-        cursor.select(QTextCursor.SelectionType.Document)
-        cursor.mergeBlockFormat(room)
-        self.document().setUndoRedoEnabled(True)
-
-    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        super().focusOutEvent(event)
-        self.left.emit()
-
-
-class NoteRow(QWidget):
-    """
-    The note on one thing: its name, its flag, who wrote it and when, and the
-    text, edited in place. With no note, only the first line shows until `edit`.
-    """
-
-    flagged = Signal()  # or no longer
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.title, self.by = heading(), dim()
-        self.flag = QToolButton()
-        self.flag.setObjectName("flag")
-        self.flag.setCheckable(True)
-        self.flag.setIconSize(QSize(SMALL_ICON_PX, SMALL_ICON_PX))
-        self.flag.toggled.connect(self._show_flag)
-        self.box = NoteBox()
-        self.box.left.connect(self._fold)
-
-        top = QHBoxLayout()
-        top.setSpacing(4)
-        top.addWidget(self.title)
-        top.addWidget(self.flag)
-        top.addStretch(1)
-        top.addWidget(self.by)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        layout.addLayout(top)
-        layout.addWidget(self.box)
-        self._show_flag(False)
-
-    def edit(self) -> None:
-        self.box.show()
-        self.box.setFocus()
-        self.box.moveCursor(self.box.textCursor().MoveOperation.End)
-
-    def set_values(self, values: Mapping[str, Any]) -> None:
-        text = str(values.get(NOTE) or "")
-
-        if text != self.box.toPlainText():  # else the cursor would move
-            self.box.set_text(text)
-
-        self.flag.setChecked(bool(values.get(FLAG)))
-        self._fold()
-
-    def values(self) -> dict[str, Any]:
-        text = self.box.toPlainText().strip()
-        typed: dict[str, Any] = {NOTE: text} if text else {}
-
-        return typed | ({FLAG: True} if self.flag.isChecked() else {})
-
-    def _fold(self) -> None:
-        """Only the first line, with nothing written nor being written."""
-        text = self.box.toPlainText().strip()
-        self.box.setVisible(bool(text) or self.box.hasFocus())
-
-    def _show_flag(self, on: bool) -> None:
-        kind = "error" if on else "computed"
-        self.flag.setIcon(colored_icon("flag", kind, filled=on))
-        self.flag.setToolTip("Remove flag" if on else "Add flag")
-        self.flag.setStatusTip("" if on else "Mark that something went wrong")
-        self.flagged.emit()
 
 
 class Section(QWidget):
@@ -450,8 +339,8 @@ class Card(QWidget):
             self.buttons.addWidget(button)
 
     def _notes(self) -> QWidget:
-        """The notes, in a box: its own, that of the session and of the mouse."""
-        self.notes = [NoteRow() for _ in range(3)]
+        """The notes, in a box: one for each of `browse.note_places`."""
+        self.notes = [NoteRow() for _ in note_places(EXPERIMENT)]
         self.add_note = QPushButton("Add note")
         self.add_note.setObjectName("small")
         self.add_note.setIcon(colored_icon("add", "computed"))
@@ -548,13 +437,19 @@ class Card(QWidget):
             SESSION: int(row["session_id"]),
             MOUSE: int(row["mouse_id"]),
         }
+
+        if row["group_id"] > 0:  # else it has no QC
+            self.targets[GROUP] = int(row["group_id"])
+
         self.about.show()
 
-        for note, target in zip(self.notes, self.targets):
-            keys = {field.key for field in self.fields[target]}
-            note.title.setText(TITLES[target])
-            note.flag.setVisible(FLAG in keys)
-            note.setVisible(NOTE in keys)
+        for note, (place, name) in zip(self.notes, note_places(kind).items()):
+            note.target, note.key = place
+            known = self.fields[note.target] if note.target in self.targets else ()
+            keys = {field.key for field in known}
+            note.title.setText(name.capitalize())
+            note.flag.setVisible(note.key == NOTE and FLAG in keys)
+            note.setVisible(note.key in keys)
 
         for target, section in self.sections.items():
             section.setVisible(target in self.targets and bool(section.form.rows))
@@ -607,19 +502,29 @@ class Card(QWidget):
 
     def _type(self, values: dict[str, dict[str, Any]]) -> None:
         """Fill in the notes and the fields of each target."""
-        for note, target in zip(self.notes, self.targets):
-            note.set_values(values[target])
+        for note in self.notes:
+            note.set_values(values.get(note.target, {}))
+
+        for target in self._filled_in():
             self.sections[target].set_values(values[target])
+
+    def _filled_in(self) -> list[str]:
+        """What the row has fields of: not its group, only notes."""
+        return [target for target in self.targets if target in self.sections]
 
     def _typed(self) -> dict[str, dict[str, Any]]:
         """What is filled in for each target."""
-        typed = {}
+        typed: dict[str, dict[str, Any]] = {target: {} for target in self.targets}
 
-        for note, target in zip(self.notes, self.targets):
+        for target in self._filled_in():
             form = self.sections[target].form
             form.commit()
-            said = {**form.values(), **note.values()}
-            typed[target] = {k: v for k, v in said.items() if _filled(v)}
+            said = form.values().items()
+            typed[target] = {key: value for key, value in said if _filled(value)}
+
+        for note in self.notes:
+            if note.target in typed:
+                typed[note.target] |= note.values()
 
         return typed
 
@@ -628,7 +533,7 @@ class Card(QWidget):
         key, row, targets = self.key, self.row, self.targets
 
         def read(db):
-            return written(db, targets), acquisition_count(db, *key)
+            return written(db, targets.items()), acquisition_count(db, *key)
 
         def shown(found):
             if self.key == key:
@@ -638,17 +543,20 @@ class Card(QWidget):
 
         self.context.run(read, shown, "read the card", owner=self, one_lock=True)
 
-    def _sign(self, about: dict[str, dict[str, Written]]) -> None:
+    def _sign(self, about: dict[tuple[str, int], dict[str, Written]]) -> None:
         """Say who wrote each note and field, and when."""
 
         def signed(target: str, key: str) -> str:
-            one = about[target].get(key) if key in self.stored[target] else None
+            said = about.get((target, self.targets.get(target)), {})
+            one = said.get(key) if key in self.stored.get(target, {}) else None
 
             return "" if one is None else f"{one.user}, {show_day(one.called_at)}"
 
-        for note, target in zip(self.notes, self.targets):
-            note.by.setText(signed(target, NOTE) or signed(target, FLAG) or "none")
+        for note in self.notes:
+            flag = signed(note.target, FLAG) if note.key == NOTE else ""
+            note.by.setText(signed(note.target, note.key) or flag or "none")
 
+        for target in self._filled_in():
             for key, row in self.sections[target].form.rows.items():
                 said = (row.field.description, signed(target, key))
                 row.editor.setToolTip("\n".join(filter(None, said)))
@@ -679,7 +587,8 @@ class Card(QWidget):
     def save(self) -> None:
         """Write what changed."""
         changes = self.changes()
-        problems = [p for t in self.targets for p in self.sections[t].form.problems()]
+        forms = [self.sections[target].form for target in self._filled_in()]
+        problems = [problem for form in forms for problem in form.problems()]
 
         if problems:
             self.context.report("Save changes", "\n".join(problems))

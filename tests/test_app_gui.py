@@ -1747,7 +1747,10 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
 
     # Its notes come once read, and again after something is written here
     settle(window.context)
-    assert rois.notes.shown[0].title == "Experiment 20260304/m1/e1"
+    assert [note.title for note in rois.notes.shown[1:3]] == [
+        "Segmentation",
+        "Experiment 20260304/m1/e1",
+    ]
     assert not rois.notes.isVisible()  # none yet
     window.context.run(
         lambda db: db.add_annotations(
@@ -1756,7 +1759,37 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
         writes=True,
     )
     settle(window.context)
-    assert rois.notes.shown[1].text == "one eye closed"
+    assert rois.notes.shown[3].text == "one eye closed"
+
+    # The one written in it goes to the database, with who wrote it
+    def stored() -> list[str]:
+        annotations = Database(main).annotations
+
+        return annotations.query("target_type == 'group'")["value"].tolist()
+
+    said = []
+    window.context.status.connect(said.append)
+    rois.notes.box.insertPlainText("blurry")
+    rois.notes.save_note.click()
+    assert rois.notes.state.text() == "Saving"
+    settle(window.context)
+    assert stored() == ["blurry"]
+    assert rois.notes.state.text().startswith("tester, ")
+    assert f"Saved the note on group {group_id}" in said
+
+    # Refused, it stays in the window, to save again
+    def refuse(*args, **kwargs):
+        raise OSError("the network is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Database, "add_annotations", refuse)
+        rois.notes.box.insertPlainText(" at the edges")
+        rois.notes.save()
+        settle(window.context)
+
+    assert "the network is down" in window.context.last_report[1]
+    assert rois.notes.state.text() == "Not saved" and stored() == ["blurry"]
+    typed = "blurry at the edges"
 
     # What the window hands over is kept there, by the page
     rois.keep({"candidates": "y", "edits": {"threshold": 1.0}})
@@ -1768,6 +1801,22 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert list(qc.curations.values()) == [rois]
     rois.close()
     assert qc.curations == {}
+    settle(window.context)
+    assert stored() == ["blurry", typed]
+
+    # Refused once the window is closed, it is said, to copy from there
+    qc.curate.click()
+    [rois] = qc.curations.values()
+    settle(window.context)
+    assert rois.notes.typed() == typed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Database, "add_annotations", refuse)
+        rois.notes.box.setPlainText("sharp now")
+        rois.close()
+        settle(window.context)
+
+    assert window.context.last_report == ("Note not saved", "sharp now")
 
     # ROIs recorded since: the draft goes
     recorded = {**made, "call_id": made["call_id"] + 1, "count": 3}

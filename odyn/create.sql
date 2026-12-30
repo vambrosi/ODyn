@@ -1049,4 +1049,18 @@ INSERT OR IGNORE INTO annotation_keys
     , 'long_text', NULL, NULL
     , 'Notes about this group'
     , 'user', FALSE
+    ),
+
+    ( 'group'
+    , 'mcor_note', 'Motion correction note'
+    , 'long_text', NULL, NULL
+    , 'Notes about its motion correction, from the raw check to the final one'
+    , 'user', FALSE
+    ),
+
+    ( 'group'
+    , 'segmentation_note', 'Segmentation note'
+    , 'long_text', NULL, NULL
+    , 'Notes about its ROIs and their traces'
+    , 'user', FALSE
     );

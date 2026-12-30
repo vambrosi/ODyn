@@ -2,8 +2,8 @@
 Experiments and z-stacks joined with what they belong to, to browse them.
 
 `recordings` is one table with a row for each: its mouse, its day, what its
-files say, and what was written about it, its session and its mouse. `written`
-says who wrote each of these last, and when.
+files say, and what was written about it, its session, its mouse and its group.
+`written` says who wrote each of these last, and when.
 
 **USAGE**
 ```python
@@ -17,7 +17,7 @@ No Qt in here: the Experiments page shows it, and a notebook can read it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -45,16 +45,23 @@ from .steps import (
 )
 from .utils import show_day
 
-# What an annotation of a row is about: the row itself, its session or its mouse
+# What an annotation of a row is about: the row itself, its session, its mouse
+# or its group
 EXPERIMENT, ZSTACK, SESSION, MOUSE = "experiment", "zstack", "session", "mouse"
+GROUP = "group"
 
-# And how each is called
+# How each is called, but for the group, which has only what the QC says
 NAMES = {
     EXPERIMENT: "experiment",
     ZSTACK: "z-stack",
     SESSION: "session",
     MOUSE: "mouse",
 }
+
+# What is shown apart from the other annotations: the notes and the flags, and
+# the notes on the QC of a group, by what each is about
+NOTE, FLAG = "note", "flag"
+QC_NOTES = {"mcor_note": "motion correction", "segmentation_note": "segmentation"}
 
 
 def mice(db) -> pd.DataFrame:
@@ -82,8 +89,8 @@ def recordings(db) -> pd.DataFrame:
     - what its files say (`objective`, `height_um`, ...), as in
     `db.experiments` and `db.zstacks`
     - the `mouse_sex`, `mouse_dob`, `lines` and `viruses` of its mouse
-    - its annotations, by key, those of its session as `session_<key>`, and
-    those of its mouse as `mouse_<key>` (see `annotation`)
+    - its annotations, by key, and those of its session, its mouse and its
+    group as `session_<key>`, `mouse_<key>` and `group_<key>` (see `annotation`)
     """
     sessions = (
         db.sessions[["mouse_id", "session_date"]]
@@ -117,6 +124,7 @@ def recordings(db) -> pd.DataFrame:
         (own, ["kind", "id"]),
         (_annotations(db, SESSION).add_prefix("session_"), "session_id"),
         (_annotations(db, MOUSE).add_prefix("mouse_"), "mouse_id"),
+        (_annotations(db, GROUP).add_prefix("group_"), "group_id"),
     ):
         found = found.join(written_on, on=on, rsuffix=ANNOTATED)
 
@@ -130,9 +138,9 @@ ANNOTATED = "_annotated"
 def annotation(row: Mapping[str, Any], target: str, key: str) -> Any:
     """
     What is annotated under `key` on a row of `recordings` itself (`target`
-    is its kind), on its session or on its mouse.
+    is its kind), on its session, on its mouse or on its group.
     """
-    name = f"{target}_{key}" if target in (SESSION, MOUSE) else key
+    name = f"{target}_{key}" if target in (SESSION, MOUSE, GROUP) else key
 
     return row.get(name + ANNOTATED, row.get(name))
 
@@ -198,7 +206,7 @@ class Written(NamedTuple):
 # gives the other columns from the row with the MAX
 WRITTEN_QUERY = """
 WITH targets (target_type, target_id) AS (VALUES {places})
-SELECT target_type, key, value, user, called_at, MAX(annotation_id)
+SELECT target_type, target_id, key, value, user, called_at, MAX(annotation_id)
 FROM targets
 JOIN annotations USING (target_type, target_id)
 JOIN method_calls USING (method_call_id)
@@ -206,19 +214,21 @@ GROUP BY target_type, target_id, key;
 """
 
 
-def written(db, targets: Mapping[str, int]) -> dict[str, dict[str, Written]]:
+def written(
+    db, targets: Iterable[tuple[str, int]]
+) -> dict[tuple[str, int], dict[str, Written]]:
     """
-    What is annotated on each of `targets` (`{"experiment": 12, "session": 9}`),
-    by key. A key that was cleared is left out.
+    What is annotated on each of `targets` (as `("experiment", 12)`), by key. A
+    key that was cleared is left out.
     """
-    query = WRITTEN_QUERY.format(places=", ".join(["(?, ?)"] * len(targets)))
-    rows = db.from_query(query, [part for pair in targets.items() for part in pair])
-    found: dict[str, dict[str, Written]] = {name: {} for name in targets}
+    found: dict[tuple[str, int], dict[str, Written]] = {one: {} for one in targets}
+    query = WRITTEN_QUERY.format(places=", ".join(["(?, ?)"] * len(found)))
+    rows = db.from_query(query, [part for target in found for part in target])
 
     for row in rows.itertuples():
         if not pd.isna(row.value):
             about = Written(row.value, str(row.user), str(row.called_at))
-            found[row.target_type][row.key] = about
+            found[row.target_type, row.target_id][row.key] = about
 
     return found
 
@@ -293,25 +303,32 @@ def linked(links: Mapping[str, Any], day: str) -> dict[str, str]:
     return said
 
 
+def note_places(kind: str) -> dict[tuple[str, str], str]:
+    """
+    Where the notes on a row of `recordings` are (what each is written on, and
+    its key), and what each is about.
+    """
+    places = {(target, NOTE): NAMES[target] for target in (kind, SESSION, MOUSE)}
+
+    return places | {(GROUP, key): about for key, about in QC_NOTES.items()}
+
+
 def notes(kind: str, row: Mapping[str, Any]) -> str:
-    """
-    The notes on a row of `recordings`, on its session and on its mouse, each
-    with what it is about after it.
-    """
+    """The notes on a row of `recordings`, each followed by what it is about."""
     said = []
 
-    for target in (kind, SESSION, MOUSE):
-        text = annotation(row, target, "note")
+    for (target, key), about in note_places(kind).items():
+        text = annotation(row, target, key)
 
         if isinstance(text, str):
-            said.append(f"{text.strip()} ({NAMES[target]})")
+            said.append(f"{text.strip()} ({about})")
 
     return ";\n".join(said)
 
 
 def flagged(row: Mapping[str, Any]) -> bool:
     """Whether a row of `recordings` or its session has a flag."""
-    return any(annotation(row, of, "flag") is True for of in (EXPERIMENT, SESSION))
+    return any(annotation(row, of, FLAG) is True for of in (EXPERIMENT, SESSION))
 
 
 # What is said of a step with nothing to show for it yet

@@ -32,6 +32,7 @@ except ImportError as error:  # a missing library, not a missing module
 from generate_data import some_recordings  # noqa: E402
 
 from odyn import Database  # noqa: E402
+from odyn.app.card import TITLES  # noqa: E402
 from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
@@ -355,7 +356,7 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     e1 = rows_of(page.table)[-1]
     assert e1["Session: Goal"] == "before and after ket"
     assert (e1["Size (µm)"], e1["Path"]) == ("1000 x 500", "20260101/m1/e1")
-    fields = [field for known in page.fields.values() for field in known]
+    fields = [field for kind in TITLES for field in page.fields[kind]]
     named = {one.prompt for one in fields if one.key not in ("note", "flag")}
     assert named < set(e1)
 
@@ -484,6 +485,8 @@ def test_the_card_writes_what_changed_and_nothing_else(page):
         ("Experiment", f"ana, {today}", "PMT off\nduring acq 81\n", True),
         ("Session", f"ana, {today}", "pupil covered", False),
         ("Mouse", "none", "", False),
+        ("Motion correction", "none", "", False),
+        ("Segmentation", "none", "", False),
     ]
     assert not card.flag.isHidden()
     own = card.sections["experiment"].form.rows
@@ -499,10 +502,13 @@ def test_the_card_writes_what_changed_and_nothing_else(page):
     assert card.notes[1].flag.toolTip() == "Add flag"
     menu = card.add_note.menu()
     menu.aboutToShow.emit()
-    assert [one.text() for one in menu.actions()] == ["Experiment", "Session", "Mouse"]
+    assert [one.text() for one in menu.actions()] == [
+        note.title.text() for note in card.notes
+    ]
     menu.actions()[2].trigger()
     assert not card.notes[2].box.isHidden()
     card.notes[2].box.setPlainText("left bulb ")
+    card.notes[3].box.setPlainText("rigid is enough")  # of its group
     card.notes[0].flag.setChecked(False)
     assert card.flag.isHidden()
     own["pmt_gain"].editor.clear()
@@ -514,21 +520,26 @@ def test_the_card_writes_what_changed_and_nothing_else(page):
         ("experiment", 1, "block_iti_s", 35.0),
         ("experiment", 1, "flag", None),
         ("experiment", 1, "pmt_gain", None),
+        ("group", 1, "mcor_note", "rigid is enough"),
         ("mouse", 1, "note", "left bulb"),
     ]
     assert card.save_changes.isEnabled() and not card.typing()
-    assert notes_of(card)[2] == ("Mouse", f"ben, {today}", "left bulb", False)
+    assert notes_of(card)[2:4] == [
+        ("Mouse", f"ben, {today}", "left bulb", False),
+        ("Motion correction", f"ben, {today}", "rigid is enough", False),
+    ]
+    assert shown(page.table)[-1][-1].endswith("; rigid is enough (motion correction)")
 
     # The other experiment of the mouse has its note too, in the table as well
     assert shown(page.table)[-2][-1] == ("pupil covered (session); left bulb (mouse)")
     pick(page, E2)
-    assert notes_of(card)[2][2] == "left bulb"
+    assert [text for _, _, text, _ in notes_of(card)[2:4]] == ["left bulb", ""]
 
     # What cannot be read is said, and nothing is written
     card.sections["experiment"].form.rows["pmt_gain"].editor.setText("high")
     card.save()
     assert page.context.last_report[0] == "Save changes"
-    assert len(annotations(page)) == 4
+    assert len(annotations(page)) == 5
 
 
 def test_a_zstack_has_a_card_too(page):
@@ -536,6 +547,8 @@ def test_a_zstack_has_a_card_too(page):
     card = page.card
     assert "61 slices of 2 µm" in card.facts.text()
     assert card.notes[0].title.text() == "Z-stack"
+    # With no QC to write about
+    assert [note.isHidden() for note in card.notes] == [False] * 3 + [True] * 2
     assert card.sections["experiment"].isHidden()
     card.sections["zstack"].form.rows["z_landmark"].editor.setText("bubble")
     card.save()

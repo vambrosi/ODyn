@@ -105,6 +105,7 @@ from PySide6.QtWidgets import (
 from ..groups import newest_roi_traces
 from ..segmentation import FLOOR, THRESHOLD, Candidates, Curation, Edits
 from ..segmentation import curated_edits, curated_sets, fingerprint, read_candidates
+from ..utils import number_spans
 from . import cache, style
 from .bars import button, tip
 from .canvas import CellCanvas, gray8, levels16, outline
@@ -449,7 +450,7 @@ class CurationWindow(QcWindow):
         draft: None | dict = None,
         keep=None,
     ):
-        super().__init__("ROIs", group_id, label, parent)
+        super().__init__("ROIs", "segmentation_note", group_id, label, parent)
         self.group_id = int(group_id)
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = draft
@@ -1390,6 +1391,17 @@ class CurationWindow(QcWindow):
         self.redo_action.setEnabled(bool(self.redo_stack))
         kept = ready and any(cell.kept for cell in self.curation.cells.values())
         self.submit_action.setEnabled(self.submit is not None and kept)
+        self.notes.name(self._named())
+
+    def _named(self) -> str:
+        """What a note would be about: the ROIs selected, or the cell."""
+        if self._tracing():
+            page = self.traces
+            labels = [int(page.traces.roi_labels[roi]) for roi in page.selected]
+
+            return f"ROI {number_spans(labels)}" if labels else ""
+
+        return "" if self.selected is None else f"cell {self.selected}"
 
     # ----------------------------------------------------------------- #
     # The draft, and submitting

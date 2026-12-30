@@ -12,11 +12,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLabel
 
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
 
+from odyn.browse import QC_NOTES  # noqa: E402
 from odyn.app.curation_window import CurationWindow  # noqa: E402
 from odyn.app.mcor_window import McorWindow, Run  # noqa: E402
 from odyn.app.notes import Note  # noqa: E402
@@ -172,3 +175,57 @@ def test_the_notes_open_by_themselves_if_there_are_any(windows):
     press(mcor, "N")
     mcor.show_notes(some)
     assert not mcor.notes.isVisible() and mcor.notes.shown == some
+
+
+def test_each_window_has_the_note_on_its_part_to_write(app, windows):
+    empty = [Note(name, "", False, "", key) for key, name in QC_NOTES.items()]
+    mcor, rois = windows
+    wrote = []
+
+    for window in windows:
+        window.notes.wrote.connect(lambda *note: wrote.append(note))
+        window.show_notes(empty)
+        assert not window.notes.isVisible()  # nothing to read
+
+    # A line on what is selected: a run, or a cell
+    mcor.grid.tiles[1].clicked.emit(False)
+    press(mcor, "W")
+    box = mcor.notes.box
+    assert box.isVisible() and box.hasFocus()
+
+    # The keys of the window are now for the text
+    QTest.keyClicks(box, "shakes")
+    QTest.keyClick(box, Qt.Key.Key_Left)
+    QTest.keyClick(box, Qt.Key.Key_Space)
+    assert box.toPlainText() == "test: shake s"
+    assert mcor.grid.starred == [] and mcor.grid.index == 0
+    QTest.keyClick(box, Qt.Key.Key_Escape)
+    assert not box.hasFocus() and len(mcor.grid.focused) == 1
+
+    # Ctrl+Return keeps the note, and does not end the step
+    picked = []
+    mcor.pick = lambda run, hidden: picked.append(run)
+    press(mcor, "W")
+    assert box.toPlainText() == "test: shake s\ntest: "
+    QTest.keyClick(box, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    assert wrote == [("test: shake s", "")] and picked == []
+    assert not box.hasFocus()
+
+    # A click anywhere else gives the keys back
+    star = mcor.right.widgetForAction(mcor.star_action)
+
+    for elsewhere, starred in ((mcor.grid.tiles[1], 0), (star, 1), (mcor.state, 1)):
+        box.setFocus()
+        app.processEvents()
+        assert box.hasFocus()
+        QTest.mouseClick(elsewhere, Qt.MouseButton.LeftButton)
+        assert not box.hasFocus() and len(mcor.grid.starred) == starred
+
+    # What was typed is kept as the window closes, but not a line only begun
+    rois.click(10, 10)
+    press(rois, "W")
+    assert rois.notes.box.toPlainText() == "cell 1: "
+    rois.notes.box.insertPlainText("blurry")
+    rois.close()
+    mcor.close()
+    assert wrote[1:] == [("cell 1: blurry", "")]

@@ -23,7 +23,8 @@ window opens on that page once there are traces).
 What a person does in a check and has not claimed yet is kept on this
 computer as a draft of the step, for each user (`cache.draft_path`): written
 from the windows, read when they open, and deleted once the cluster records
-a claim of the step (`cache.drop_stale_drafts`, at each reload).
+a claim of the step (`cache.drop_stale_drafts`, at each reload). The notes
+written there go straight to the database.
 
 Hide done, on by default, keeps the approved experiments out of the motion
 correction tab, and those with their traces checked out of the segmentation
@@ -106,7 +107,7 @@ from ..drafts.draft import Draft
 from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import RAW_STEP, McorWindow, Run
 from .models import FrameModel, frame_table, keep_selection
-from .notes import read_notes
+from .notes import keep_note, read_notes
 from .qc_window import QcWindow
 from .style import text_style
 from ..drafts.submissions import add_now, queued, submit_again, take_back
@@ -1234,7 +1235,8 @@ class QcPane(QWidget):
         """
         Show `window`, of group `group_id`, kept in `opened` as `key` until it
         closes. The notes of the group come once read, with no wait for them,
-        and again when something is written here.
+        and again when something is written here. The one written in the window
+        goes to the database when saved, and as the window closes.
         """
         window.closed.connect(lambda: opened.pop(key, None))
         opened[key] = window
@@ -1246,8 +1248,36 @@ class QcPane(QWidget):
                 window.show_notes,
                 "read notes",
                 owner=window,
+                one_lock=True,
             )
 
+        def keep(text: str, before: str) -> None:
+            note = window.notes.key
+
+            def kept(now: str) -> None:
+                also = "" if now == text else ", under what someone else wrote"
+                self.context.status.emit(f"Saved the note on group {group_id}{also}")
+
+                if opened.get(key) is window:  # not closed since
+                    window.notes.kept(text, now)
+
+            def failed(_) -> None:
+                if opened.get(key) is window:
+                    window.notes.kept(text, None)
+                else:  # to copy from there
+                    self.context.report("Note not saved", text)
+
+            job = self.context.run(
+                lambda db: keep_note(db, group_id, note, text, before),
+                kept,
+                f"save the note on group {group_id}",
+                writes=True,
+                one_lock=True,
+            )
+            job.failed.connect(failed)
+
+        window.notes.read_only = bool(self.context.worker.read_only)
+        window.notes.wrote.connect(keep)
         self.context.follow_changes(window, read)
         read()
 

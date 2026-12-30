@@ -2,7 +2,8 @@
 What the windows opened from the QC page share (`mcor_window`,
 `curation_window`): the steps of the work on a bar at the left, each showing
 a page, the tools of the page on a bar at the right, and between them a panel
-with the notes of the group (`notes`).
+with the notes of the group (`notes`), where the one on this part of the QC is
+written.
 
 The buttons both windows have are in the same place, with the same name and
 key. The first tools are Zoom to fit, Clear selection and Select all. At the
@@ -29,26 +30,31 @@ PAGE_MARGINS = (8, 8, 8, 8)
 class QcWindow(QWidget):
     """
     The window for one part (`name`) of the QC of group `group_id`, with its
-    experiments in `label`, as its title says. It looks as the main window,
-    and `closed` fires as it closes. Each window of this kind:
+    experiments in `label`, as its title says. `note` is the key of the notes on
+    that part (`browse.QC_NOTES`). It looks as the main window, and `closed`
+    fires as it closes. Each window of this kind:
 
     - adds its steps (`_add_step`), its `pages`, its tools (on `right`, and on
       `foot` what ends a step), and its keys of no button (`_add_key`);
     - says what the buttons they share do: `show_step(step)`, `fit()`,
       `clear_selection()` and `select_all()`;
-    - says what the mouse does on the page shown (`_mouse()`), for the card.
+    - says what the mouse does on the page shown (`_mouse()`), for the card;
+    - says what is selected or shown, for a note to name it (`notes.name`).
 
-    The QC page gives it the notes of the group once read (`show_notes`).
+    The QC page gives it the notes of the group once read (`show_notes`), and
+    keeps what is written here (`notes.wrote`).
     """
 
     closed = Signal()
 
-    def __init__(self, name: str, group_id: int, label: str, parent=None):
+    def __init__(self, name: str, note: str, group_id: int, label: str, parent=None):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(f"{name}: group {group_id}, {label}")
         self.setStyleSheet(style.window_stylesheet())
+        # A click outside of the note being written gives the keys back
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -58,7 +64,7 @@ class QcWindow(QWidget):
         self.pages = QStackedWidget()
         self.pages.setContentsMargins(*PAGE_MARGINS)
         row.addWidget(self.pages, stretch=1)
-        self.notes = NotesPanel()
+        self.notes = NotesPanel(note)
         row.addWidget(self.notes)
         row.addWidget(line(vertical=True))
         self.right = side_bar("Tools", row)
@@ -93,6 +99,12 @@ class QcWindow(QWidget):
             (QKeySequence.StandardKey.FullScreen, self._toggle_full_screen),
         ):
             QShortcut(QKeySequence(key), self).activated.connect(do)
+
+        self._add_key("W", "Write a note", self._write)
+
+    def _write(self) -> None:
+        self.notes_action.setChecked(True)
+        self.notes.write()
 
     def show_notes(self, notes: list[Note]) -> None:
         """
@@ -162,5 +174,6 @@ class QcWindow(QWidget):
             self.showFullScreen()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        self.notes.save()
         self.closed.emit()
         super().closeEvent(event)
