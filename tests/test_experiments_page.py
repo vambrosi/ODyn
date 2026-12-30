@@ -20,6 +20,7 @@ try:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
+        QMenu,
         QProxyStyle,
         QStyle,
         QStyleOptionViewItem,
@@ -381,6 +382,28 @@ def test_what_goes_with_an_experiment_is_in_the_table(page):
 
     page.search.setText("ket/xyl")
     assert [row["Path"] for row in rows_of(page.table)] == ["20260101/m1/e1"]
+
+
+def test_filters_choose_the_rows_too(page):
+    page.filter.trigger()
+    menu = next(one for one in page.filters.findChildren(QMenu) if one.isVisible())
+    obj = next(one.menu() for one in menu.actions() if one.text() == "Obj")
+    assert [one.text() for one in obj.actions()] == ["10x (1)", "20x (4)"]
+    obj.actions()[1].trigger()
+    menu.close()
+    assert page.counts[-1] == "4 of 5 recordings"
+    assert {row["Obj"] for row in rows_of(page.table)} == {"20x"}
+
+    # With the search, and what is folded shows
+    page.table.folded.add("m1")
+    page.search.setText("deep")
+    assert page.counts[-1] == "1 of 5 recordings"
+    assert lines(page.table)[0].isExpanded()
+
+    # The day of a recording shows all there is
+    pick(page, E1)
+    page.card.title.linkActivated.emit("day")
+    assert page.counts[-1] == "5 recordings of 2 mice" and page.filters.isHidden()
 
 
 def test_the_mouse_and_the_day_are_links(page):

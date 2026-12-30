@@ -524,10 +524,22 @@ QToolBar QToolButton:checked:disabled {{
     background: transparent;
     border-color: transparent;
 }}
+QToolBar#filters {{
+    spacing: 8px;
+}}
+QToolBar#filters QToolButton {{
+    background: palette(button);
+    border-color: palette(highlight);
+    padding: 4px 9px;
+}}
 QToolBar QToolButton#qt_toolbar_ext_button {{
-    /* Qt's button for what a short bar has no room for: only 12 px tall, so
-       with the padding of the others nothing is left of it */
+    /* Qt's button for what a short bar has no room for: only 12 px long, so
+       with the padding of the others nothing is left of it. Its own arrow is
+       black, in the dark too */
+    background: transparent;
+    border-color: transparent;
     padding: 0px;
+    qproperty-icon: url("{DOWN}");
 }}
 QFrame#card {{
     /* floats over an image or a page */

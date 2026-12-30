@@ -46,6 +46,7 @@ from ..utils import show_day
 from .bars import line
 from .card import FLAG, NOTE, TITLES, Card, link
 from .context import Context
+from .filters import Filters
 from .grouped import GroupedTable, Heading, Mark, Row
 from .models import blank, show
 from .pane_registry import TableAndForm
@@ -173,6 +174,16 @@ class ExperimentsPane(QWidget):
         for box in (self.grouping, self.columns):
             box.currentTextChanged.connect(lambda _: self._show())
 
+        # In the search, as both choose rows. What was picked is under them
+        self.filters = Filters()
+        self.filters.changed.connect(self._show)
+        self.filter = self.search.addAction(
+            colored_icon("focused-only", "computed"),
+            QLineEdit.ActionPosition.TrailingPosition,
+        )
+        self.filter.setToolTip("Filter")
+        self.filter.triggered.connect(self._offer_filters)
+
         again = QPushButton("Reload")
         again.clicked.connect(self.refresh)
         top = QHBoxLayout()
@@ -182,6 +193,9 @@ class ExperimentsPane(QWidget):
         top.addWidget(self.grouping)
         top.addWidget(self.columns)
         top.addWidget(again)
+        under = QHBoxLayout()  # takes no room without filters
+        under.setContentsMargins(8, 0, 8, 8)
+        under.addWidget(self.filters)
 
         self.table = GroupedTable()
         self.table.picked.connect(self._pick)
@@ -191,6 +205,7 @@ class ExperimentsPane(QWidget):
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(0)
         side.addLayout(top)
+        side.addLayout(under)
         side.addWidget(line())
         side.addWidget(self.table)
 
@@ -341,13 +356,33 @@ class ExperimentsPane(QWidget):
 
         return {one: columns[one] for one in columns if one not in SAID_ALREADY}
 
-    def _show(self) -> None:
-        """Fill the table with the rows that have every word of the search."""
+    def _searched(self) -> dict[tuple[str, int], dict]:
+        """The rows that have every word of the search."""
         wanted = self.search.text().lower().split()
-        found = {
+
+        return {
             key: row
             for key, row in self.rows.items()
             if all(word in self._words(row) for word in wanted)
+        }
+
+    def _offer_filters(self) -> None:
+        columns = dict(self._columns().values())
+        menu = self.filters.menu(columns, self._cells(), [*self._searched().values()])
+        menu.popup(self.search.mapToGlobal(self.search.rect().bottomRight()))
+
+    def _show_all(self) -> None:
+        self.search.clear()
+        self.filters.take_off()
+
+    def _show(self) -> None:
+        """Fill the table with the rows the search and the filters let in."""
+        columns = dict(self._columns().values())
+        some = bool(self.search.text().strip() or self.filters.picked)
+        found = {
+            key: row
+            for key, row in self._searched().items()
+            if self.filters.let(row, columns)
         }
         cells, groups = self._cells(), {}
         marked = {"Notes": Mark(colored_icon("flag", "error"), text_color("error"))}
@@ -358,7 +393,7 @@ class ExperimentsPane(QWidget):
             groups.setdefault(self._heading(row), []).append(shown)
 
         self.table.links = self.grouping.currentText() == BY_MOUSE
-        self.table.searching = bool(wanted)
+        self.table.searching = some
         self.table.fill(
             list(cells),
             [(self._titled(name, rows), rows) for name, rows in groups.items()],
@@ -367,7 +402,7 @@ class ExperimentsPane(QWidget):
         of = "1 mouse" if len(mice) == 1 else f"{len(mice)} mice"
 
         if self.isVisible():  # else it would be said of another page
-            said = f"{len(found)} of {total}" if wanted else f"{total} of {of}"
+            said = f"{len(found)} of {total}" if some else f"{total} of {of}"
             self.counted.emit(said)
 
     def _qc(self, row: dict) -> str:
@@ -422,14 +457,14 @@ class ExperimentsPane(QWidget):
         if target == "mouse":
             self.mouse_wanted.emit(self.card.targets[MOUSE])
         elif target == "day":
-            self.search.clear()
+            self._show_all()
             self.grouping.setCurrentText(BY_DAY)
         elif target == "panel":
             self.panel_wanted.emit(self._links(self.card.row)["panel"])
         elif target == "videos":
             self.card.open_folder("camera")
         elif self.let_go():
-            self.search.clear()  # it may hide the row
+            self._show_all()  # else the row may be hidden
             self.table.select((kind, int(row_id)))
             self._show_card((kind, int(row_id)))
 
