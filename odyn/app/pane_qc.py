@@ -92,7 +92,7 @@ from .curation_window import (
 from ..drafts.draft import Draft
 from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import RAW_STEP, McorWindow, Run
-from .models import FrameModel, fit_columns, sortable
+from .models import FrameModel, fit_columns, keep_selection, sortable
 from .style import text_style
 from ..drafts.submissions import add_now, queued, submit_again, take_back
 
@@ -1057,6 +1057,7 @@ class QcPane(QWidget):
         view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         fit_columns(view)
         sortable(view)
+        keep_selection(view)
         box_layout.addWidget(view)
 
         if buttons:
@@ -1212,10 +1213,15 @@ class QcPane(QWidget):
 
             return frame[columns]
 
-        self._model(self.queue_view).set_frame(shown(self.queue, QUEUE_COLUMNS))
-        self._model(self.recordings_view).set_frame(shown(self.mine, ADDED_COLUMNS))
+        self._model(self.queue_view).set_frame(
+            shown(self.queue, QUEUE_COLUMNS), self.queue["path"]
+        )
+        self._model(self.recordings_view).set_frame(
+            shown(self.mine, ADDED_COLUMNS), mine.index
+        )
         self._model(self.missing_view).set_frame(
-            shown(missing, [c for c in missing.columns if c != "user"])
+            shown(missing, [c for c in missing.columns if c != "user"]),
+            zip(missing["target_type"], missing["target_id"], missing["key"]),
         )
         self.experiments = experiments.reset_index(drop=True)
         self.segmentation = segmentation.reset_index(drop=True)
@@ -1268,7 +1274,7 @@ class QcPane(QWidget):
             if self.everyone_shown:  # whose each is
                 columns.insert(columns.index("path") + 1, "user")
 
-            self._model(view).set_frame(frame[columns])
+            self._model(view).set_frame(frame[columns], frame["group_id"])
 
         self._count_tabs()
         self._enable()

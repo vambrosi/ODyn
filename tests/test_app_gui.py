@@ -1297,9 +1297,9 @@ def test_qc_lists_the_drafts_waiting_for_the_cluster(window, tmp_path, monkeypat
     settle(window.context)
     assert path.with_name(f"{path.stem}.now").exists()
 
-    # Edit draft takes it out of the queue and opens it among the drafts
+    # Edit draft (the row stays selected as the page reloads) takes it out of
+    # the queue and opens it among the drafts
     monkeypatch.setattr(window.context, "confirm", lambda *_: True)
-    qc.queue_view.selectRow(0)
     qc.edit_draft.click()
     settle(window.context)
 
@@ -3608,25 +3608,88 @@ def test_a_table_sorts_by_any_column_and_keeps_its_rows(app):
     assert [model.index_value(r) for r in range(4)] == [13, 12, 11, 10]
 
 
-def test_a_sorted_qc_list_still_picks_the_row_selected(window):
+def test_a_selection_stays_with_its_rows(app):
+    import pandas as pd
+
+    from PySide6.QtWidgets import QTableView
+
+    from odyn.app.models import keep_selection
+
+    def frame(names):
+        return pd.DataFrame({"name": list(names), "n": range(len(names))})
+
+    view = QTableView()
+    view.setModel(FrameModel())
+    view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+    keep_selection(view)
+    model = view.model()
+
+    def selected() -> list[str]:
+        rows = sorted(index.row() for index in view.selectionModel().selectedRows())
+        return [model.row_values(row)["name"] for row in rows]
+
+    def show(names):
+        model.set_frame(frame(names), names)  # each row named by its letter
+
+    show("abcdefghijklmnopqrstuvwxyz")
+    view.resize(300, 150)
+    view.show()
+    view.selectRow(3)
+    assert selected() == ["d"]
+
+    # A sort moves the row and not what is selected
+    model.sort(1, Qt.SortOrder.DescendingOrder)
+    assert selected() == ["d"] and view.currentIndex().row() == 22
+
+    # A new frame, with rows added, moved and gone; the view stays where it is
+    model.sort(-1)
+    view.verticalScrollBar().setValue(15)
+    show("zyxwvutsrqponmlkjihgfedcba")
+    assert selected() == ["d"] and view.currentIndex().row() == 22
+    assert view.verticalScrollBar().value() == 15
+    view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
+    view.selectAll()
+    show("wbad")
+    assert selected() == ["w", "b", "a", "d"]
+    show("cab")
+    assert selected() == ["a", "b"]  # d is gone
+
+    # Not brought back by a frame that has them again after one that did not
+    show("")
+    show("abc")
+    assert selected() == []
+
+
+def test_a_qc_list_picks_the_row_selected_sorted_or_reloaded(window):
     import pandas as pd
 
     from odyn.app.pane_qc import EXPERIMENT_COLUMNS, EXPERIMENT_HIDDEN
 
     qc = window.qc
-    rows = [
-        dict.fromkeys([*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN], "")
-        | {"path": path, "local copy": "no", "folders": [], "bytes": 0}
-        for path in ("b", "c", "a")
-    ]
-    qc.experiments = pd.DataFrame(rows)
-    qc._show_rows()  # into the table, as a reload puts them
 
+    def fill(paths: str) -> None:
+        """An experiment for each letter, into the table as a reload does."""
+        rows = [
+            dict.fromkeys([*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN], "")
+            | {"path": path, "local copy": "no", "folders": [], "bytes": 0}
+            | {"group_id": ord(path)}
+            for path in paths
+        ]
+        qc.experiments = pd.DataFrame(rows)
+        qc._show_rows()
+
+    fill("bca")
     view = qc.tests_view
     view.sortByColumn(EXPERIMENT_COLUMNS.index("path"), Qt.SortOrder.AscendingOrder)
     assert [view.model().row_values(r)["path"] for r in range(3)] == ["a", "b", "c"]
     view.selectRow(1)
     assert [label for label, _ in qc._picked()] == ["b"]
+
+    # Another experiment above it, and it moved: still the one picked
+    fill("dcabA")
+    assert [label for label, _ in qc._picked()] == ["b"]
+    fill("dc")
+    assert qc._picked() == []
 
 
 def test_a_date_shows_without_its_midnight_time():

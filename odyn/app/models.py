@@ -4,7 +4,8 @@ A pandas DataFrame shown as a Qt table.
 `FrameModel` is read-only: the tables are what the database holds, and
 changing them goes through the `Database` methods, never through a cell.
 A click on a column's header sorts by it (`sortable`); `source_row` turns a
-row of the view back into the row of the frame it shows.
+row of the view back into the row of the frame it shows. The rows selected
+stay selected through a sort, and through a new frame with `keep_selection`.
 """
 
 from __future__ import annotations
@@ -14,11 +15,18 @@ import json
 import math
 import numbers
 
+from collections.abc import Iterable
 from typing import Any
 
 import pandas as pd
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    Qt,
+)
 
 
 class FrameModel(QAbstractTableModel):
@@ -34,15 +42,21 @@ class FrameModel(QAbstractTableModel):
         self._rows: list[list[Any]] = []
         self._unsorted: list[list[Any]] = []
         self._order: list[int] = []  # the frame's row shown in each view row
+        self._keys: list[Any] = []  # what names each row of the frame
         self._sorted_by: None | tuple[str, Qt.SortOrder] = None
 
         if frame is not None:
             self.set_frame(frame)
 
-    def set_frame(self, frame: pd.DataFrame) -> None:
-        """Show `frame`, still sorted by the column picked, if it has it."""
+    def set_frame(self, frame: pd.DataFrame, keys: None | Iterable = None) -> None:
+        """
+        Show `frame`, still sorted by the column picked, if it has it. `keys`
+        name its rows, by default with the index of `frame` (`keep_selection`
+        finds a row again by its key).
+        """
         self.beginResetModel()
         self._frame = frame
+        self._keys = list(frame.index if keys is None else keys)
         order_only = frame.index.name is None and isinstance(frame.index, pd.RangeIndex)
         shown = frame.reset_index(drop=order_only)
         self._columns = [str(c) for c in shown.columns]
@@ -56,10 +70,17 @@ class FrameModel(QAbstractTableModel):
         the frame's own order. Blanks go last either way.
         """
         self.layoutAboutToBeChanged.emit()
+        before = self._order
         self._sorted_by = (
             (self._columns[column], order) if 0 <= column < len(self._columns) else None
         )
         self._arrange()
+
+        # What a view holds on to (its selection) goes where its row went
+        now = {source: row for row, source in enumerate(self._order)}
+        held = self.persistentIndexList()
+        moved = [self.index(now[before[i.row()]], i.column()) for i in held]
+        self.changePersistentIndexList(held, moved)
         self.layoutChanged.emit()
 
     def _arrange(self) -> None:
@@ -129,6 +150,10 @@ class FrameModel(QAbstractTableModel):
         """The DataFrame index of a table row."""
         return self._frame.index[self._order[row]]
 
+    def key(self, row: int) -> Any:
+        """What names a table row (see `set_frame`)."""
+        return self._keys[self._order[row]]
+
 
 def sortable(view) -> None:
     """
@@ -137,6 +162,40 @@ def sortable(view) -> None:
     """
     view.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
     view.setSortingEnabled(True)
+
+
+def keep_selection(view) -> None:
+    """
+    Keep the rows of `view` selected, and the current one, when its model
+    shows a new frame, wherever they are in it (by `FrameModel.key`). The view
+    stays scrolled where it was.
+    """
+    model, kept = view.model(), {}
+
+    def remember():
+        rows = view.selectionModel().selectedRows()
+        kept["selected"] = [model.key(index.row()) for index in rows]
+        now = view.currentIndex()
+        kept["current"] = [model.key(now.row())] if now.isValid() else []
+        kept["scroll"] = view.verticalScrollBar().value()
+
+    def restore():
+        selection, flags = QItemSelection(), QItemSelectionModel.SelectionFlag
+
+        for row in range(model.rowCount()):
+            key, index = model.key(row), model.index(row, 0)
+
+            if key in kept["selected"]:
+                selection.select(index, index)
+
+            if key in kept["current"]:
+                view.selectionModel().setCurrentIndex(index, flags.NoUpdate)
+
+        view.selectionModel().select(selection, flags.Select | flags.Rows)
+        view.verticalScrollBar().setValue(kept["scroll"])
+
+    model.modelAboutToBeReset.connect(remember)
+    model.modelReset.connect(restore)
 
 
 def _blank(value: Any) -> bool:
