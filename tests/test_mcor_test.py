@@ -93,9 +93,7 @@ def test_a_final_correction_goes_in_batches_with_one_reference(tmp_path, caiman)
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
 
-    group.run_motion_correction(
-        use_gui_parameters=False, is_test=False, pw_rigid=False, batch_acqs=3
-    )
+    group.run_motion_correction(is_test=False, pw_rigid=False, batch_acqs=3)
 
     # Eight acquisitions, three at a time, all to the same reference
     assert [len(names) for names in caiman["batches"]] == [3, 3, 2]
@@ -127,9 +125,7 @@ def test_a_final_correction_is_saved_as_the_raw_files_are(tmp_path, caiman):
     stand_in = sys.modules["caiman"]
     stand_in.load = lambda path: np.load(path) * 1.5 - 100.3
 
-    db.groups[group_id].run_motion_correction(
-        use_gui_parameters=False, is_test=False, pw_rigid=False
-    )
+    db.groups[group_id].run_motion_correction(is_test=False, pw_rigid=False)
 
     files = db.groups[group_id].mcor_files.sort_index()
     raw_paths = db.groups[group_id].acquisitions.sort_index()["raw_path"]
@@ -175,9 +171,7 @@ def test_as_raw_rounds_and_counts_what_it_clips():
 def test_a_final_correction_leaves_every_frames_match_to_check(tmp_path, caiman):
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
-    group.run_motion_correction(
-        use_gui_parameters=False, is_test=False, pw_rigid=False, batch_acqs=3
-    )
+    group.run_motion_correction(is_test=False, pw_rigid=False, batch_acqs=3)
 
     # Every frame of every acquisition, in order, raw and corrected
     folder = group.mcor_test_folder()
@@ -197,7 +191,6 @@ def test_without_a_reference_a_final_correction_is_one_batch(tmp_path, caiman):
 
     # caiman then carries its template from file to file: no batches
     db.groups[group_id].run_motion_correction(
-        use_gui_parameters=False,
         is_test=False,
         pw_rigid=False,
         reference_acqs=0,
@@ -995,7 +988,7 @@ def test_an_approval_is_found_for_the_qc_page(tmp_path, caiman):
     group.approve_mcor_files()  # nothing saved yet: not an approval
     assert latest_approvals(db) == {}
 
-    group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
+    group.run_motion_correction(is_test=False, pw_rigid=False)
     acq_ids = [int(i) for i in group.acquisitions.index]
     group.approve_mcor_files(exclude_acq_ids=[acq_ids[0]])
     calls = db.latest_calls("approve_mcor_files")
@@ -1010,7 +1003,7 @@ def test_the_mean_images_are_each_acquisitions_mean_and_their_average(tmp_path, 
 
     db, group_id = a_loop(tmp_path)
     group = db.groups[group_id]
-    group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
+    group.run_motion_correction(is_test=False, pw_rigid=False)
     acq_ids = [int(i) for i in group.acquisitions.index]
     assert groups_without_mean_images(db) == [(group_id, "20260304/m1/e1", False)]
 
@@ -1065,7 +1058,7 @@ def test_the_cellpose_candidates_come_from_the_mean_image(
     with pytest.raises(ValueError, match="save_mean_images"):
         group.save_cellpose_candidates()
 
-    group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
+    group.run_motion_correction(is_test=False, pw_rigid=False)
     group.save_mean_images(only_approved=False)
     group = db.groups[group_id]
     assert groups_without_cellpose_candidates(db) == [(group_id, "20260304/m1/e1")]

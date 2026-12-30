@@ -12,7 +12,6 @@ requires-python = ">=3.10"
 
 # caiman and OpenCV come from the conda `caiman`
 dependencies = [
-    "bokeh",
     "h5py",
     "matplotlib",
     "numpy",

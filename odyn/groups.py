@@ -64,8 +64,7 @@ if TYPE_CHECKING:
 # Constants
 # --------------------------------------------------------------------------- #
 
-# Default motion-correction parameters (in um). Single source shared by
-# run_motion_correction and pick_mcor_parameters so the two never drift.
+# Default motion-correction parameters (in um)
 DEFAULT_STRIDES_UM = [128.0, 128.0]
 
 # The reference every acquisition is aligned to is built from this many
@@ -551,7 +550,6 @@ class Group(CallRecorder):
     ```python
         group.latest_calls(method_name)
 
-        group.pick_mcor_parameters(...)
         group.run_motion_correction(...)
 
         group.delete_temp_files()
@@ -1073,597 +1071,6 @@ class Group(CallRecorder):
                 logger.info("No temporary files found.")
 
     @record_call
-    def pick_mcor_parameters(
-        self, *, frame_fraction: float = 0.1, image_type: str = "avg"
-    ) -> None:
-        """
-        Open a GUI to pick motion-correction parameters
-
-        **PARAMETERS**
-        - `frame_fraction`: percentage of frames (of the first raw file) to
-        use in the preview.
-        - `image_type`: "avg" for average projection and "corr" for local correlations.
-        """
-        import sys
-
-        import numpy as np
-        import bokeh.plotting as bpl
-
-        from threading import Thread
-        from bokeh.io import output_notebook
-        from bokeh.io.state import curstate
-        from bokeh.events import MouseMove
-        from bokeh.models import (
-            Button,
-            ColumnDataSource,
-            CustomJS,
-            Div,
-            LinearColorMapper,
-            PointDrawTool,
-            RadioButtonGroup,
-            Spinner,
-            TapTool,
-        )
-        from bokeh.palettes import Greys256
-        import caiman as cm
-        from caiman.motion_correction import sliding_window_dims
-
-        if "ipykernel" in sys.modules and not curstate().notebook:
-            import os
-
-            os.environ["BOKEH_ALLOW_WS_ORIGIN"] = "*"  # HACK: render inside VSCode
-            output_notebook()
-
-        # Metadata from the database
-        experiment = self.experiments.iloc[0]
-        dims = (
-            int(experiment["height_px"]),
-            int(experiment["width_px"]),
-        )  # (rows, cols) = (y, x)
-        um_per_px = (
-            experiment["height_um"] / dims[0],
-            experiment["width_um"] / dims[1],
-        )
-        raw_path = self.db.main_folder / self.acquisitions["raw_path"].iloc[0]
-        step = max(1, round(1 / frame_fraction))
-
-        # Initial values from the last pick or the shared defaults
-        prev = self.latest_output("Group.pick_mcor_parameters") or {}
-
-        # Anything read back out of a call_output is only known to be JSON, so
-        # these say what was written rather than making the reader work it out.
-        strides_um = cast(list[float], prev.get("strides_um", DEFAULT_STRIDES_UM))
-        overlap_um = cast(list[float], prev.get("overlap_um", DEFAULT_OVERLAP_UM))
-        max_shift_um = cast(list[float], prev.get("max_shift_um", DEFAULT_MAX_SHIFT_UM))
-        max_deviation_um = cast(
-            float, prev.get("max_deviation_um", DEFAULT_MAX_DEVIATION_UM)
-        )
-
-        # Check if it is one of the supported options
-        if image_type not in ["avg", "corr"]:
-            raise ValueError("image_type must be 'avg' or 'corr'.")
-
-        # @record_call writes call_output=NULL on return, and Save button
-        # updates the records with the chosen parameters.
-        call_id = self.current_call_id
-        db = self.db
-
-        # Shift limits are capped at dim/4 (caiman needs 2 * max_shift < dim, and
-        # run_motion_correction clamps max_shift to dim/4 anyway).
-        init = {
-            "sy": clamp(int(strides_um[0] / um_per_px[0]), 1, dims[0] // 2),
-            "sx": clamp(int(strides_um[1] / um_per_px[1]), 1, dims[1] // 2),
-            "oy": clamp(int(overlap_um[0] / um_per_px[0]), 1, dims[0] // 2),
-            "ox": clamp(int(overlap_um[1] / um_per_px[1]), 1, dims[1] // 2),
-            "my": clamp(int(max_shift_um[0] / um_per_px[0]), 1, dims[0] // 4),
-            "mx": clamp(int(max_shift_um[1] / um_per_px[1]), 1, dims[1] // 4),
-            "dev": clamp(int(max_deviation_um / min(um_per_px)), 1, min(dims) // 4),
-        }
-
-        def patch_data(sy, sx, oy, ox):
-            # Same tiling caiman uses, so the drawing follows it rather than
-            # copying it, and breaks loudly if that API ever changes
-            xs, ys, ws, hs = [], [], [], []
-            for _inds, (r0, c0), (h, w) in sliding_window_dims(
-                dims, (oy, ox), (sy, sx)
-            ):
-                ys.append(r0 + h / 2)
-                xs.append(c0 + w / 2)
-                hs.append(h)
-                ws.append(w)
-            return dict(x=xs, y=ys, w=ws, h=hs)
-
-        def modify_doc(doc):
-            # render immediately and the background is added later
-            p = bpl.figure(
-                x_range=(0, dims[1]),
-                y_range=(dims[0], 0),
-                height=800,
-                aspect_ratio="auto",
-            )
-            p.xaxis.visible = p.yaxis.visible = False
-
-            cmap = LinearColorMapper(palette=Greys256, low=0.0, high=1.0)
-            img = ColumnDataSource(data=dict(image=[np.zeros(dims, dtype="float32")]))
-            p.image(
-                image="image",
-                source=img,
-                x=0,
-                y=0,
-                dw=dims[1],
-                dh=dims[0],
-                color_mapper=cmap,
-            )
-
-            def empty():
-                return dict(x=[], y=[], w=[], h=[])
-
-            # Patches-view layers
-            grid = ColumnDataSource(data=empty())  # full faint patch grid
-            grid_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=grid,
-                alpha=0.1,
-                line_color="white",
-            )
-
-            # Select-view layer (click to highlight)
-            select_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=grid,
-                alpha=0.2,
-                line_color="white",
-                selection_color="red",
-            )
-
-            overlap = ColumnDataSource(data=empty())  # shaded patch overlap
-            overlap_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=overlap,
-                fill_color="orange",
-                fill_alpha=0.35,
-                line_alpha=0,
-            )
-
-            # Shifts-view layers
-            band = ColumnDataSource(data=empty())  # max_shift border strip
-            band_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=band,
-                fill_color="red",
-                fill_alpha=0.12,
-                line_alpha=0,
-            )
-
-            halo = ColumnDataSource(data=empty())  # max_deviation wiggle room
-            halo_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=halo,
-                fill_alpha=0,
-                line_color="lime",
-                line_dash="dashed",
-            )
-
-            # Patches view: the solid color patch
-            anchor = ColumnDataSource(data=empty())
-            anchor_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=anchor,
-                fill_alpha=0,
-                line_color="yellow",
-                line_width=2,
-            )
-
-            # Shifts view: same patch dashed at its actual position, plus a solid
-            # copy shifted so its top-left sits on the red max_shift handle.
-            actual_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=anchor,
-                fill_alpha=0,
-                line_color="yellow",
-                line_dash="dashed",
-            )
-            moved = ColumnDataSource(data=empty())
-            moved_r = p.rect(
-                "x",
-                "y",
-                width="w",
-                height="h",
-                source=moved,
-                fill_alpha=0,
-                line_color="yellow",
-                line_width=2,
-            )
-
-            def handle(color):
-                src = ColumnDataSource(data=dict(x=[0], y=[0]))
-                r = p.scatter(
-                    "x", "y", source=src, size=12, fill_color=color, line_color="black"
-                )
-                return src, r
-
-            h_size, r_sz = handle("yellow")  # corner: size = stride + overlap (x, y)
-            h_overlap, r_ov = handle("orange")  # interior: overlap (x, y)
-            h_shift, r_ms = handle("red")  # corner: max_shift (x, y)
-
-            drag = PointDrawTool(renderers=[r_sz, r_ov, r_ms], add=False)
-            tap = TapTool(renderers=[select_r])
-            p.add_tools(drag, tap)
-            p.toolbar.active_drag = drag
-
-            # Spinners for fine-tuning and readout
-            def spinner(value, hi, step, title):
-                return Spinner(
-                    low=0, high=hi, step=step, value=value, title=title, width=110
-                )
-
-            sp_sx = spinner(
-                init["sx"] * um_per_px[1],
-                dims[1] * um_per_px[1],
-                um_per_px[1],
-                "Stride x (µm)",
-            )
-            sp_sy = spinner(
-                init["sy"] * um_per_px[0],
-                dims[0] * um_per_px[0],
-                um_per_px[0],
-                "Stride y (µm)",
-            )
-            sp_ox = spinner(
-                init["ox"] * um_per_px[1],
-                dims[1] * um_per_px[1],
-                um_per_px[1],
-                "Overlap x (µm)",
-            )
-            sp_oy = spinner(
-                init["oy"] * um_per_px[0],
-                dims[0] * um_per_px[0],
-                um_per_px[0],
-                "Overlap y (µm)",
-            )
-            sp_mx = spinner(
-                init["mx"] * um_per_px[1],
-                (dims[1] // 2) * um_per_px[1],
-                um_per_px[1],
-                "Max shift x (µm)",
-            )
-            sp_my = spinner(
-                init["my"] * um_per_px[0],
-                (dims[0] // 2) * um_per_px[0],
-                um_per_px[0],
-                "Max shift y (µm)",
-            )
-            sp_dev = spinner(
-                init["dev"] * min(um_per_px),
-                (min(dims) // 4) * min(um_per_px),
-                max(um_per_px),
-                "Max deviation (µm)",
-            )
-
-            view = RadioButtonGroup(labels=["Patches", "Shifts", "Select"], active=0)
-            save = Button(label="Save Parameters", button_type="success")
-            status = Div(text="<i>Loading background image…</i>")
-
-            def apply_view():
-                # 0 = Patches, 1 = Shifts, 2 = Select
-                mode = view.active
-
-                grid_r.visible = overlap_r.visible = mode == 0
-                r_sz.visible = r_ov.visible = mode == 0  # size / overlap handles
-
-                anchor_r.visible = mode == 0  # solid patch (Patches only)
-                actual_r.visible = moved_r.visible = mode == 1  # dashed + shifted
-                band_r.visible = halo_r.visible = r_ms.visible = mode == 1
-
-                select_r.visible = mode == 2  # click-to-highlight grid
-
-                # Select -> tap tool
-                if mode == 2:
-                    p.toolbar.active_drag = None
-                    p.toolbar.active_tap = tap
-
-                # Patches/Shifts -> drag tool
-                else:
-                    p.toolbar.active_drag = drag
-                    p.toolbar.active_tap = None
-
-            view.on_change("active", lambda attr, old, new: apply_view())
-
-            # All relevant data (in pixels)
-            S = {k: init[k] for k in ("sx", "sy", "ox", "oy", "mx", "my", "dev")}
-            flags = {"sync": False}
-
-            def clamp_state():
-                S["sx"] = clamp(S["sx"], 1, dims[1])
-                S["sy"] = clamp(S["sy"], 1, dims[0])
-                S["ox"] = clamp(S["ox"], 0, dims[1] - S["sx"])
-                S["oy"] = clamp(S["oy"], 0, dims[0] - S["sy"])
-                S["mx"] = clamp(S["mx"], 1, dims[1] // 2 - 1)
-                S["my"] = clamp(S["my"], 1, dims[0] // 2 - 1)
-                S["dev"] = clamp(S["dev"], 0, min(dims) // 4)
-
-            def redraw():
-                clamp_state()
-                ww, wh = S["sx"] + S["ox"], S["sy"] + S["oy"]
-                H, W = dims
-
-                grid.data = patch_data(S["sy"], S["sx"], S["oy"], S["ox"])
-                anchor.data = dict(x=[ww / 2], y=[wh / 2], w=[ww], h=[wh])
-
-                ov = empty()  # overlap rects only when overlap is positive
-                if S["ox"] > 0:
-                    ov["x"].append((S["sx"] + ww) / 2)
-                    ov["y"].append(wh / 2)
-                    ov["w"].append(S["ox"])
-                    ov["h"].append(wh)
-                if S["oy"] > 0:
-                    ov["x"].append(ww / 2)
-                    ov["y"].append((S["sy"] + wh) / 2)
-                    ov["w"].append(ww)
-                    ov["h"].append(S["oy"])
-                overlap.data = ov
-
-                # shifted copy: top-left on the max_shift handle (mx, my)
-                mxc, myc = S["mx"] + ww / 2, S["my"] + wh / 2
-                moved.data = dict(x=[mxc], y=[myc], w=[ww], h=[wh])
-                halo.data = dict(
-                    x=[mxc],
-                    y=[myc],
-                    w=[ww + 2 * S["dev"]],
-                    h=[wh + 2 * S["dev"]],
-                )
-                band.data = dict(
-                    x=[W / 2, W / 2, S["mx"] / 2, W - S["mx"] / 2],
-                    y=[S["my"] / 2, H - S["my"] / 2, H / 2, H / 2],
-                    w=[W, W, S["mx"], S["mx"]],
-                    h=[S["my"], S["my"], H, H],
-                )
-
-                flags["sync"] = True  # programmatic updates must not re-fire
-                h_size.data = dict(x=[ww], y=[wh])  # lower-right corner of anchor
-                h_overlap.data = dict(x=[S["sx"]], y=[S["sy"]])  # neighbor onsets
-                h_shift.data = dict(x=[S["mx"]], y=[S["my"]])
-                sp_sx.value = S["sx"] * um_per_px[1]
-                sp_sy.value = S["sy"] * um_per_px[0]
-                sp_ox.value = S["ox"] * um_per_px[1]
-                sp_oy.value = S["oy"] * um_per_px[0]
-                sp_mx.value = S["mx"] * um_per_px[1]
-                sp_my.value = S["my"] * um_per_px[0]
-                sp_dev.value = S["dev"] * min(um_per_px)
-                flags["sync"] = False
-
-            # handle drags
-            def on_size(attr, old, new):
-                # corner sets size (stride + overlap); stride stays, overlap absorbs
-                if flags["sync"]:
-                    return
-                cx = clamp(round(h_size.data["x"][0]), S["sx"], dims[1])
-                cy = clamp(round(h_size.data["y"][0]), S["sy"], dims[0])
-                S["ox"] = cx - S["sx"]
-                S["oy"] = cy - S["sy"]
-                redraw()
-
-            def on_overlap(attr, old, new):
-                # interior sets neighbor onset (stride); size stays, overlap absorbs
-                if flags["sync"]:
-                    return
-                ww, wh = S["sx"] + S["ox"], S["sy"] + S["oy"]
-                ix = clamp(round(h_overlap.data["x"][0]), 1, ww)
-                iy = clamp(round(h_overlap.data["y"][0]), 1, wh)
-                S["sx"], S["ox"] = ix, ww - ix
-                S["sy"], S["oy"] = iy, wh - iy
-                redraw()
-
-            def on_shift(attr, old, new):
-                if flags["sync"]:
-                    return
-                S["mx"] = round(h_shift.data["x"][0])
-                S["my"] = round(h_shift.data["y"][0])
-                redraw()
-
-            h_size.on_change("data", on_size)
-            h_overlap.on_change("data", on_overlap)
-            h_shift.on_change("data", on_shift)
-
-            # --- Preview while dragging ---
-            # PointDrawTool only emits its 'data' change on release, but MouseMove
-            # fires continuously and the handle coordinates are mutated in place,
-            # so we read them on every move and redraw just the dragged primitives.
-            # The full grid and spinners still settle on release (Python
-            # callbacks), so the same geometry exists in Python and in JS:
-            # change one and change the other.
-
-            p.js_on_event(
-                MouseMove,
-                CustomJS(
-                    args=dict(
-                        size=h_size,
-                        inter=h_overlap,
-                        shift=h_shift,
-                        dev=sp_dev,
-                        view=view,
-                        anchor=anchor,
-                        overlap=overlap,
-                        moved=moved,
-                        halo=halo,
-                        band=band,
-                        H=dims[0],
-                        W=dims[1],
-                        minfac=min(um_per_px),
-                    ),
-                    code="""
-                const mode = view.active;  // 0 Patches, 1 Shifts, 2 Select
-                if (mode === 2) return;
-
-                // geometry straight from the (live) handle positions, in pixels
-                let sx = Math.round(inter.data['x'][0]);
-                let sy = Math.round(inter.data['y'][0]);
-                const ww = Math.max(sx, Math.min(Math.round(size.data['x'][0]), W));
-                const wh = Math.max(sy, Math.min(Math.round(size.data['y'][0]), H));
-                sx = Math.max(1, Math.min(sx, ww));
-                sy = Math.max(1, Math.min(sy, wh));
-                const mx = Math.max(1, Math.min(Math.round(shift.data['x'][0]), Math.floor(W/2)-1));
-                const my = Math.max(1, Math.min(Math.round(shift.data['y'][0]), Math.floor(H/2)-1));
-                const devpx = Math.round(dev.value / minfac);
-
-                // skip redundant work (e.g. plain hover, no handle moved)
-                const sig = mode+':'+ww+','+wh+','+sx+','+sy+','+mx+','+my+','+devpx;
-                if (view.__sig === sig) return;
-                view.__sig = sig;
-
-                if (mode === 0) {  // Patches: anchor + overlap shading
-                    anchor.data = {x:[ww/2], y:[wh/2], w:[ww], h:[wh]};
-                    anchor.change.emit();
-                    const xs=[], ys=[], ws=[], hs=[];
-                    if (ww - sx > 0) { xs.push((sx+ww)/2); ys.push(wh/2); ws.push(ww-sx); hs.push(wh); }
-                    if (wh - sy > 0) { xs.push(ww/2); ys.push((sy+wh)/2); ws.push(ww); hs.push(wh-sy); }
-                    overlap.data = {x:xs, y:ys, w:ws, h:hs};
-                    overlap.change.emit();
-                } else {  // Shifts: shifted copy + halo + border band
-                    const cx = mx + ww/2, cy = my + wh/2;
-                    moved.data = {x:[cx], y:[cy], w:[ww], h:[wh]};
-                    moved.change.emit();
-                    halo.data = {x:[cx], y:[cy], w:[ww+2*devpx], h:[wh+2*devpx]};
-                    halo.change.emit();
-                    band.data = {x:[W/2, W/2, mx/2, W-mx/2], y:[my/2, H-my/2, H/2, H/2],
-                                 w:[W, W, mx, mx], h:[my, my, H, H]};
-                    band.change.emit();
-                }
-                """,
-                ),
-            )
-
-            # Spinner edits (um -> pixels)
-            def on_spinner(key, factor):
-                def cb(attr, old, new):
-                    if flags["sync"] or new is None:
-                        return
-                    S[key] = round(new / factor)
-                    redraw()
-
-                return cb
-
-            sp_sx.on_change("value", on_spinner("sx", um_per_px[1]))
-            sp_sy.on_change("value", on_spinner("sy", um_per_px[0]))
-            sp_ox.on_change("value", on_spinner("ox", um_per_px[1]))
-            sp_oy.on_change("value", on_spinner("oy", um_per_px[0]))
-            sp_mx.on_change("value", on_spinner("mx", um_per_px[1]))
-            sp_my.on_change("value", on_spinner("my", um_per_px[0]))
-            sp_dev.on_change("value", on_spinner("dev", min(um_per_px)))
-
-            def save_callback():
-                output = {
-                    "strides_um": [
-                        float(S["sy"] * um_per_px[0]),
-                        float(S["sx"] * um_per_px[1]),
-                    ],
-                    "overlap_um": [
-                        float(S["oy"] * um_per_px[0]),
-                        float(S["ox"] * um_per_px[1]),
-                    ],
-                    "max_shift_um": [
-                        float(S["my"] * um_per_px[0]),
-                        float(S["mx"] * um_per_px[1]),
-                    ],
-                    "max_deviation_um": float(S["dev"] * min(um_per_px)),
-                }
-                with db._locked() as con, con:
-                    con.execute(
-                        "UPDATE method_calls SET call_output = ? WHERE method_call_id = ?",
-                        [json.dumps(output), call_id],
-                    )
-                status.text = (
-                    "Saved! run_motion_correction() will use these parameters "
-                    "by default (use_gui_parameters=False to override)."
-                )
-
-            save.on_click(save_callback)
-
-            redraw()  # initialise every glyph, handle and spinner from S
-            apply_view()  # set initial layer visibility for the active view
-
-            doc.add_root(
-                bpl.column(
-                    view,
-                    bpl.row(
-                        p,
-                        bpl.column(
-                            bpl.row(sp_sy, sp_sx),
-                            bpl.row(sp_oy, sp_ox),
-                            bpl.row(sp_my, sp_mx),
-                            sp_dev,
-                            save,
-                            status,
-                        ),
-                    ),
-                )
-            )
-
-            # Load the subsampled movie in a different thread
-            def load_background():
-                cache = (
-                    self.db.main_folder
-                    / ODYN_FOLDER
-                    / "previews"
-                    / f"{image_type}_{raw_path.stem}_{step}.npy"
-                )
-
-                if cache.exists():
-                    bg_image = np.load(cache)
-
-                else:
-                    # subindices reads every Nth page
-                    movie = cm.load(str(raw_path), subindices=slice(None, None, step))
-
-                    bg_image = (
-                        cm.local_correlations(movie, swap_dim=False)
-                        if image_type == "corr"
-                        else movie.mean(axis=0)
-                    )
-                    bg_image[np.isnan(bg_image)] = 0
-
-                    cache.parent.mkdir(exist_ok=True)
-                    np.save(cache, bg_image)
-
-                lo, hi = float(np.quantile(bg_image, 0.01)), float(
-                    np.quantile(bg_image, 0.99)
-                )
-
-                def apply():
-                    img.data = dict(image=[bg_image])
-                    cmap.low, cmap.high = lo, hi
-                    status.text = "Ready."
-
-                doc.add_next_tick_callback(apply)  # thread-safe UI update
-
-            doc.add_next_tick_callback(
-                lambda: Thread(target=load_background, daemon=True).start()
-            )
-
-        bpl.show(modify_doc)
-
-    @record_call
     def save_preview_movie(
         self,
         *,
@@ -2104,7 +1511,6 @@ class Group(CallRecorder):
     def run_motion_correction(
         self,
         *,
-        use_gui_parameters: bool = True,
         is_test: bool = True,
         test_acqs: int = TEST_ACQS,
         test_segments: None | Sequence[Sequence[int]] = None,
@@ -2136,7 +1542,6 @@ class Group(CallRecorder):
         **LIST OF PARAMETERS**
 
         *Basic Parameters*
-        - `use_gui_parameters`: Override parameters with latest `pick_mcor_parameters()` values
         - `use_last_parameters`: Use parameters from last run as the defaults
         - `is_test`: Whether to run on a few acquisitions only
         - `test_acqs`: how many acquisitions to use in a test. (Ignored if
@@ -2196,37 +1601,13 @@ class Group(CallRecorder):
 
         **EXAMPLES**
         ```python
-        group.run_motion_correction(
-            is_test=False,
-            use_gui_parameters=False,
-            overlap = [48.0, 48.0]
-        )
+        group.run_motion_correction(is_test=False, overlap_um=[48.0, 48.0])
         ```
         """
         import caiman as cm
         from caiman.motion_correction import MotionCorrect
 
         from .mcor_report import FullReport
-
-        # --- Optionally override parameters with GUI-picked values --- #
-        # These override both the passed arguments and use_last_parameters.
-
-        if use_gui_parameters:
-            gui = self.latest_output("Group.pick_mcor_parameters")
-
-            if gui is None:
-                logger.warning(
-                    "use_gui_parameters=True but no saved parameters found; "
-                    "run pick_mcor_parameters() first. Using provided values."
-                )
-            else:
-                logger.info("Loaded motion-correction parameters from the GUI.")
-                max_deviation_um = cast(
-                    float, gui.get("max_deviation_um", max_deviation_um)
-                )
-                max_shift_um = cast(list[float], gui.get("max_shift_um", max_shift_um))
-                overlap_um = cast(list[float], gui.get("overlap_um", overlap_um))
-                strides_um = cast(list[float], gui.get("strides_um", strides_um))
 
         # --- Validate and adjust parameters to reasonable values --- #
 
@@ -2256,9 +1637,9 @@ class Group(CallRecorder):
 
         max_shift_um = self._max_shift_um(max_shift_um)
 
-        # Record the values actually used (after GUI overrides, is_test
-        # adjustments, and clamping) so the run is reproducible from
-        # parameters_used, even if it fails below.
+        # Record the values actually used (after is_test adjustments and
+        # clamping) so the run is reproducible from parameters_used, even if it
+        # fails below.
         self.update_parameters_used(
             {
                 "acq_ids": [int(i) for i in acquisitions_slice.index],
@@ -3240,7 +2621,6 @@ class Group(CallRecorder):
         folder = self.mcor_test_folder(run)
 
         self.run_motion_correction(
-            use_gui_parameters=False,
             is_test=True,
             test_segments=rows,
             pw_rigid=pw_rigid,
@@ -3405,7 +2785,6 @@ class Group(CallRecorder):
             logger.info(f"Left out by the raw check: {excluded}")
 
         self.run_motion_correction(
-            use_gui_parameters=False,
             is_test=False,
             acq_ids=acq_ids,
             pw_rigid=pw_rigid,

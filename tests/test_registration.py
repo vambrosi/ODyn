@@ -203,7 +203,7 @@ def test_run_motion_correction_hands_caiman_one_reference(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "caiman.motion_correction", motion)
 
     # A test on two acquisitions still uses the reference of the whole loop
-    group.run_motion_correction(use_gui_parameters=False, is_test=True, test_acqs=2)
+    group.run_motion_correction(is_test=True, test_acqs=2)
 
     assert seen["files"] == 2 and seen["template"].shape == (48, 40)
     call = db.latest_calls("run_motion_correction").iloc[0]
@@ -214,16 +214,14 @@ def test_run_motion_correction_hands_caiman_one_reference(tmp_path, monkeypatch)
 
     # Saved, it is used as it is by the runs after
     first = seen["template"]
-    group.run_motion_correction(use_gui_parameters=False, is_test=True, test_acqs=2)
+    group.run_motion_correction(is_test=True, test_acqs=2)
     np.testing.assert_array_equal(seen["template"], first)
     call = db.latest_calls("run_motion_correction").iloc[0]
     assert call["input_reference_reused"].endswith(f"reference_group_{group_id}.tif")
     assert pd.isna(call["input_reference_acq_ids"])
 
     # 0 leaves the template to caiman
-    group.run_motion_correction(
-        use_gui_parameters=False, is_test=True, test_acqs=2, reference_acqs=0
-    )
+    group.run_motion_correction(is_test=True, test_acqs=2, reference_acqs=0)
     assert seen["template"] is None
 
     # Before and after anesthesia: the test and the reference from each alike
@@ -236,7 +234,7 @@ def test_run_motion_correction_hands_caiman_one_reference(tmp_path, monkeypatch)
         )
 
     group._reference_path().unlink()
-    group.run_motion_correction(use_gui_parameters=False, is_test=True, test_acqs=4)
+    group.run_motion_correction(is_test=True, test_acqs=4)
     call = db.latest_calls("run_motion_correction").iloc[0]
     assert call["input_acq_ids"] == [2, 5, 7, 8]
     assert call["input_reference_acq_ids"] == [3, 4, 7, 8]
@@ -244,9 +242,7 @@ def test_run_motion_correction_hands_caiman_one_reference(tmp_path, monkeypatch)
 
     # Unless asked not to
     group._reference_path().unlink()
-    group.run_motion_correction(
-        use_gui_parameters=False, is_test=True, test_acqs=4, by_condition=False
-    )
+    group.run_motion_correction(is_test=True, test_acqs=4, by_condition=False)
     call = db.latest_calls("run_motion_correction").iloc[0]
     assert call["input_acq_ids"] == [2, 4, 6, 8]
     assert call["input_reference_acq_ids"] == [4, 5, 6]

@@ -269,7 +269,7 @@ def test_prepare_after_an_old_whole_correction_keeps_its_files(
         self.set_output({"levels": list(self.preview_levels)})
 
     monkeypatch.setattr(Group, "save_full_previews", save_full_previews, raising=False)
-    group.run_motion_correction(use_gui_parameters=False, is_test=False, pw_rigid=False)
+    group.run_motion_correction(is_test=False, pw_rigid=False)
     tested = [int(i) for i in group.acquisitions.index[[1, 5]]]
     raw = group.mcor_test_folder() / "raw"
     group.save_preview_movie(
