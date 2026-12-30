@@ -198,6 +198,9 @@ SELECT v.file_path, s.acq_id FROM streams AS v
 
 A video of a burst with no acquisition has no match there.
 
+The exposure of the camera is also an annotation of the experiment
+(`camera_exposure_ms`), in a project whose registry has that key.
+
 Running `process_sync` again replaces what it wrote before. What it found
 wrong it flags on its call (`SyncFlag`):
 

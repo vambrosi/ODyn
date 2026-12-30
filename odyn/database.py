@@ -100,6 +100,10 @@ PAIR_FRACTION = 0.25
 # dict as the columns so the across-TIFF consistency check still sees it.
 RIG_ANNOTATIONS = ("laser_power_920", "laser_power_1040", "loop_acq_interval_s")
 
+# The same, read by `process_sync` from the header of the sync file, where it
+# has this name too
+CAMERA_ANNOTATION = "camera_exposure_ms"
+
 # The columns every recording table (experiments, z-stacks) takes from a TIFF
 CONTRACT = (
     "height_px",
@@ -2396,6 +2400,7 @@ class Database(CallRecorder):
             )
 
             stream_id = self._insert_stream(cur, decoded, rel_path, int(exp_id))
+            self._annotate_camera(cur, decoded, int(exp_id))
             self._insert_blocks(
                 cur,
                 stream_id,
@@ -2676,6 +2681,25 @@ class Database(CallRecorder):
                 "method_call_id": self.current_call_id,
             },
         )
+
+    def _annotate_camera(self, cur: Cursor, decoded: DecodedSync, exp_id: int) -> None:
+        """Keep the exposure of the camera, in a project with a key for it."""
+        exposure = decoded.header.attributes.get("file", {}).get(CAMERA_ANNOTATION)
+        kept = cur.execute(
+            "SELECT EXISTS(SELECT 1 FROM annotation_keys "
+            "WHERE applies_to = 'experiment' AND key = ? AND NOT retired);",
+            [CAMERA_ANNOTATION],
+        ).fetchone()[0]
+
+        if exposure is not None and kept:
+            _db_annotate(
+                cur,
+                target_type="experiment",
+                target_id=exp_id,
+                key=CAMERA_ANNOTATION,
+                value=exposure,
+                method_call_id=self.current_call_id,
+            )
 
     def _insert_blocks(
         self, cur: Cursor, stream_id: int, decoded: DecodedSync, pairs: list[tuple]

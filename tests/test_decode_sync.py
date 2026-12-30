@@ -469,6 +469,7 @@ def with_camera(tmp_path, videos=True, **options):
     with h5py.File(sync, "r+") as f:
         f.attrs["camera_trigger"] = "FrameStart/Line1/RisingEdge"
         f.attrs["camera_bit_depth"] = 12
+        f.attrs["camera_exposure_ms"] = 1.005
 
     if videos:
         raw = tmp_path / "raw"
@@ -492,10 +493,14 @@ def test_each_video_is_stored_with_the_acquisition_of_its_burst(tmp_path):
 
     call = db.latest_calls("process_sync").iloc[0]
     assert call["call_flag"] == 0 and call["output_videos"] == 3
+    assert db.annotations_for("experiment").loc[1, "camera_exposure_ms"] == 1.005
 
-    # Processed again, the videos are replaced, not added
+    # Processed again, the videos are replaced, not added. A project need not
+    # keep the exposure
+    db.retire_annotation_key(applies_to="experiment", key="camera_exposure_ms")
     db.process_sync(exp_id=1)
     assert len(db.from_query(VIDEO_QUERY)) == 3
+    assert len(db.annotations.query("key == 'camera_exposure_ms'")) == 1
 
 
 def test_a_camera_that_missed_frames_or_videos_not_copied_are_flagged(tmp_path):

@@ -878,6 +878,13 @@ INSERT OR IGNORE INTO annotation_keys
     ),
 
     ( 'experiment'
+    , 'camera_exposure_ms', 'Face camera exposure'
+    , 'real', NULL, 'ms'
+    , 'Exposure of each frame of the face camera (from the sync file header)'
+    , 'metadata', FALSE
+    ),
+
+    ( 'experiment'
     , 'treatment', 'Treatment'
     , 'text', NULL, NULL
     , 'What was administered (if anything)'
