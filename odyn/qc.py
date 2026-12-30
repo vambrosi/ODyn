@@ -31,6 +31,7 @@ import pandas as pd
 from .cluster import (
     FINAL_STEP,
     PREPARE_STEP,
+    STEPS,
     SWEEP_STEP,
     ClusterConfig,
     cluster_folder,
@@ -53,6 +54,7 @@ from .groups import (
 from .locking import file_lock
 from .mcor_sweep import run_numbers
 from .shared import read_json, write_json
+from .steps import STOPPED_STATES
 from .utils import jsonable
 
 QC_FILE = "qc.json"
@@ -561,6 +563,62 @@ def read_qc_summary(main_folder: str | Path, project: None | str = None) -> None
         return None
 
     return summary if summary.get("version") == QC_VERSION else None
+
+
+def step_records(
+    summary: dict, group_id: int, jobs: None | pd.DataFrame = None
+) -> dict[str, list[dict]]:
+    """
+    The last records of each step of group `group_id`, which say how far it is
+    (`steps.progress`), from the QC view `summary` and the `jobs` of the group
+    (its rows of `my_tests`; without them, as if none was sent).
+    """
+    pick, raw, approval, made = (
+        (summary.get(name) or {}).get(str(group_id))
+        for name in ("picks", "raw_checks", "approvals", "segmentation")
+    )
+    made = made or {}
+    ended = made.get("jobs", {})
+    sent = [] if jobs is None else jobs[["step", "state", "pick_call_id"]].to_numpy()
+    states = {name: [s for step, s, _ in sent if step == name] for name in STEPS}
+
+    # A pick takes one run, so the sweep is done with the first that finished,
+    # and stopped only if every run did
+    runs = set(states[SWEEP_STEP])
+    sweep = "stopped" if runs <= set(STOPPED_STATES) else "running"
+    sweep = "finished" if "finished" in runs else sweep
+
+    def stopped(*records):
+        """The records of parts of a step, which only say that it stopped."""
+        return [one for one in records if one and one["state"] in STOPPED_STATES]
+
+    records = {
+        # With no Prepare job, its video is from before it was one
+        PREPARE_STEP: [{"state": (states[PREPARE_STEP] or ["finished"])[-1]}],
+        "raw": [raw],
+        SWEEP_STEP: [{"state": sweep}] if runs else [],
+        # An approval with no pick is of files corrected elsewhere
+        "pick": [pick or approval and {"run": ""}],
+        FINAL_STEP: [
+            {"state": state, "call_id": call_id}
+            for step, state, call_id in sent
+            if step == FINAL_STEP
+        ],
+        "approve": [approval],
+        "candidates": [
+            made.get("candidates"),
+            *stopped(made.get("means"), ended.get("cellpose")),
+        ],
+        "rois": [made.get("rois")],
+        "traces": [made.get("traces"), *stopped(ended.get("traces"))],
+        "checked": [made.get("checked")],
+    }
+
+    # The calls the view lists without a state all worked
+    return {
+        name: [{"state": "done", **one} for one in found if one]
+        for name, found in records.items()
+    }
 
 
 def cluster_line(summary: dict, now: None | datetime = None) -> tuple[str, str]:

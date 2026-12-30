@@ -92,101 +92,6 @@ def test_the_page_reads_the_view_not_the_share(tmp_path, monkeypatch):
     assert not os.path.exists(top)
 
 
-def test_a_decision_shows_until_the_cluster_records_it():
-    import pandas as pd
-    import pytest
-
-    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
-    from odyn.app.pane_qc import with_claims
-
-    experiments = pd.DataFrame(
-        {
-            "group_id": [1, 2, 3, 4],
-            "status": ["ready to pick"] * 3 + ["ready for raw check"],
-            "checked": [False] * 4,
-            "excluded": [[]] * 4,
-        }
-    )
-    claimed = {
-        (1, "raw"): {"user": "bob", "excluded": [4]},
-        (1, "pick"): {"user": "bob", "run": "rigid"},
-        (2, "approve"): {"user": "alice"},
-        (3, "pick"): {"user": "carol", "run": "s64", "failed": "still correcting"},
-        (4, "raw"): {"user": "dan", "excluded": []},
-    }
-
-    shown = with_claims(experiments, claimed)
-
-    assert shown["status"].tolist() == [
-        "rigid picked by bob, waiting for the cluster",
-        "approved by alice, waiting for the cluster",
-        "pick by carol refused: still correcting",
-        "ready for raw check",  # a raw check claimed: its exclusions only
-    ]
-    assert shown["checked"].tolist() == [True, False, False, True]
-    assert shown["excluded"].tolist()[0] == [4]
-
-
-def test_the_segmentation_of_an_approved_experiment_goes_step_by_step():
-    import pytest
-
-    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
-    from odyn.app.pane_qc import segmentation_status
-
-    approval = {"call_id": 10, "called_at": "2026-11-17 10:00:00"}
-
-    def call(call_id, state="done", at="2026-11-17 11:00:00"):
-        return {"call_id": call_id, "state": state, "called_at": at, "user": "bob"}
-
-    def job(state, since="2026-11-17 12:00:00"):
-        return {"state": state, "since": since}
-
-    steps = {}
-    assert segmentation_status(approval, None, steps) == ("finding candidates", False)
-
-    # Candidates of an earlier approval do not count; a failed call, or a
-    # job that ended unfinished since the approval, stops them
-    steps["candidates"] = call(9)
-    assert segmentation_status(approval, None, steps)[0] == "finding candidates"
-    steps["means"] = call(11, "failed")
-    assert segmentation_status(approval, None, steps)[0] == "candidates stopped"
-    steps["means"] = call(11)
-    steps["jobs"] = {"cellpose": job("timeout")}
-    assert segmentation_status(approval, None, steps)[0] == "candidates stopped"
-    steps["jobs"] = {"cellpose": job("timeout", since="2026-11-16 09:00:00")}
-    assert segmentation_status(approval, None, steps)[0] == "finding candidates"
-
-    steps["candidates"] = call(12)
-    assert segmentation_status(approval, None, steps) == ("ready to curate", True)
-
-    # ROIs recorded: their traces, a check of them, then done
-    steps["rois"] = call(13)
-    assert segmentation_status(approval, None, steps) == ("extracting traces", True)
-    steps["jobs"] = {"traces": job("out_of_memory")}
-    assert segmentation_status(approval, None, steps)[0] == "traces stopped"
-    steps["traces"] = call(14, "failed")
-    assert segmentation_status(approval, None, steps)[0] == "traces stopped"
-    steps["traces"] = call(15)
-    assert segmentation_status(approval, None, steps) == ("ready to check traces", True)
-    steps["checked"] = call(16)
-    assert segmentation_status(approval, None, steps) == ("done", True)
-
-    # Traces saved again: checked again
-    steps["traces"] = call(17)
-    assert segmentation_status(approval, None, steps)[0] == "ready to check traces"
-
-    # Candidates made again since the ROIs: curated again
-    steps["candidates"] = call(18)
-    assert segmentation_status(approval, None, steps) == ("ready to curate", True)
-
-    # A test picked after the approval: nothing to curate until approved again
-    pick = {"call_id": 19}
-    assert segmentation_status(approval, pick, steps) == (
-        "motion correction checked again",
-        False,
-    )
-
-
 def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     tmp_path,
 ):
@@ -196,7 +101,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
     from odyn.app import cache
     from odyn.app.curation_window import draft_name
-    from odyn.app.pane_qc import segmentation_rows, with_claims
+    from odyn.app.pane_qc import segmentation_rows
     from odyn.segmentation import group_files
 
     experiments = pd.DataFrame(
@@ -204,9 +109,6 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
             "group_id": [1, 2, 3],
             "path": ["a/e1", "b/e1", "c/e1"],
             "user": ["ana", "ana", "bob"],
-            "status": ["approved", "approved", "ready to pick"],
-            "checked": [True] * 3,
-            "excluded": [[], [], []],
         }
     )
     done = {"state": "done", "user": "ana", "called_at": "2026-11-17 11:00:00"}
@@ -248,13 +150,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     assert rows["traced"].tolist() == [True, False]  # opened on the traces
     assert rows["checkable"].tolist() == [False, False]  # checked already
 
-    # The motion correction rows are not about ROIs, even refused ones
     refused = {(1, "rois"): {"user": "bob", "failed": "new Cellpose candidates"}}
-    assert with_claims(experiments, refused)["status"].tolist() == [
-        "approved",
-        "approved",
-        "ready to pick",
-    ]
     assert segmentation_rows(experiments, summary, tmp_path, "ana", None, refused)[
         "status"
     ].tolist() == ["refused submission: new Cellpose candidates", "ready to curate"]
@@ -290,11 +186,6 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
         True,
         False,
     )
-    assert with_claims(experiments, late)["status"].tolist() == [
-        "approved",
-        "approved",
-        "ready to pick",
-    ]
 
 
 def test_the_view_says_how_far_each_segmentation_is(tmp_path, monkeypatch):
@@ -323,91 +214,63 @@ def test_the_view_says_how_far_each_segmentation_is(tmp_path, monkeypatch):
     assert qc_summary(db)["segmentation"][str(group_id)] == states  # JSON keys
 
 
-def test_each_experiment_has_the_status_of_the_step_it_is_at():
+def test_the_window_of_an_experiment_opens_on_the_step_to_do(tmp_path):
     import pandas as pd
     import pytest
 
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
-    from odyn.app.pane_qc import _progress
+    from odyn.app.pane_qc import my_experiments
+    from odyn.qc import TEST_COLUMNS, TEST_HIDDEN
 
-    def jobs(prepare=None, runs=(), final=None, pick_call_id=5):
-        rows = [] if prepare is None else [("prepare", prepare, None)]
-        rows += [("sweep", state, None) for state in runs]
-        rows += [] if final is None else [("final", final, pick_call_id)]
+    def row(prepare, runs=(), final=None, claimed=None, **found):
+        rows = [("prepare", prepare, None), *(("sweep", state, None) for state in runs)]
+        rows += [] if final is None else [("final", final, 5)]
+        jobs = pd.DataFrame(rows, columns=["step", "state", "pick_call_id"]).assign(
+            group_id=1, run="rigid", folder="t", experiment_folder=str(tmp_path)
+        )
+        jobs = jobs.reindex(columns=[*TEST_COLUMNS, *TEST_HIDDEN])
+        summary = {name: {"1": one} for name, one in found.items()}
+        claimed = {(1, name): one for name, one in (claimed or {}).items()}
 
-        return pd.DataFrame(rows, columns=["step", "state", "pick_call_id"])
+        return my_experiments(jobs, tmp_path, tmp_path, summary, claimed).iloc[0]
 
-    pick = {"call_id": 5, "run": "rigid"}
+    def pages(*args, **found):
+        found = row(*args, **found)
+
+        return found["closed"], found["at"]
+
     raw_first, no_pick = "Finish the raw check first", "Pick a candidate first"
+    raw = {"raw_checks": {"call_id": 4, "excluded": [9]}}
+    picked = {**raw, "picks": {"call_id": 5, "run": "rigid"}}
+    swept = "finished", ["finished", "running"]
 
-    # Prepare: running, stopped, then done with the raw check open
-    assert _progress(jobs("running"), False, None, False) == (
-        "preparing",
-        ["Prepare is still running", raw_first, no_pick],
-        0,
-    )
-    assert _progress(jobs("stopped"), False, None, False)[:2] == (
-        "prepare stopped",
-        ["Prepare stopped", raw_first, no_pick],
-    )
-    assert _progress(jobs("finished"), False, None, False) == (
-        "ready for raw check",
-        [None, raw_first, no_pick],
-        0,
-    )
+    # Nothing open yet, then each step once those before it are done
+    closed = ["Prepare is still running", raw_first, no_pick]
+    assert pages("running") == (closed, 0)
+    assert pages(*swept) == ([None, raw_first, no_pick], 0)
+    waits = "The sweep is still running"
+    assert pages("finished", ["waiting"], **raw) == ([None, waits, no_pick], 0)
+    assert pages(*swept, **raw) == ([None, None, no_pick], 1)
 
-    # The sweep done, the raw check not: the tests wait for it
-    swept = jobs("finished", ["finished", "running"])
-    assert _progress(swept, False, None, False)[:2] == (
-        "ready for raw check",
-        [None, raw_first, no_pick],
-    )
+    # Picked: the tests until the final correction is done
+    correcting = "The final correction is still running"
+    assert pages(*swept, **picked) == ([None, None, correcting], 1)
+    stopped = "The final correction stopped"
+    assert pages(*swept, "stopped", **picked) == ([None, None, stopped], 1)
+    assert pages(*swept, "finished", **picked) == ([None] * 3, 2)
 
-    # The raw check done: the sweep running, stopped, then a run finished
-    assert _progress(jobs("finished", ["waiting"]), True, None, False) == (
-        "testing",
-        [None, "The sweep is still running", no_pick],
-        0,
-    )
-    assert _progress(jobs("finished"), True, None, False)[0] == "testing"
-    ended = jobs("finished", ["stopped", "timeout"])
-    assert _progress(ended, True, None, False)[:2] == (
-        "sweep stopped",
-        [None, "The sweep stopped", no_pick],
-    )
-    assert _progress(swept, True, None, False) == (
-        "ready to pick",
-        [None, None, no_pick],
-        1,
-    )
-
-    # Picked: the final correction, sent, stopped, then done; approved
-    assert _progress(swept, True, pick, False) == (
-        "correcting with rigid",
-        [None, None, "The final correction is still running"],
-        1,
-    )
-    running = jobs("finished", ["finished"], "running")
-    assert _progress(running, True, pick, False)[0] == "correcting with rigid"
-    stopped = jobs("finished", ["finished"], "stopped")
-    assert _progress(stopped, True, pick, False)[:2] == (
-        "correction with rigid stopped",
-        [None, None, "The final correction stopped"],
-    )
-    corrected = jobs("finished", ["finished"], "finished")
-    assert _progress(corrected, True, pick, False) == (
-        "ready for final check",
-        [None, None, None],
-        2,
-    )
-    assert _progress(corrected, True, pick, True) == ("approved", [None] * 3, 2)
-
-    # The final correction of an earlier pick is not that of the latest
-    earlier = jobs("finished", ["finished"], "finished", pick_call_id=3)
-    assert _progress(earlier, True, pick, False)[0] == "correcting with rigid"
-
-    # With no Prepare job (from before it was one), the raw check is open
-    assert _progress(jobs(None, ["finished"]), False, None, False)[1][0] is None
+    # A raw check opens the tests once claimed, with its exclusions, and a
+    # draft of it still follows the one recorded. A refused one does not
+    claimed = {"raw": {"user": "bob", "excluded": [4]}}
+    found = row(*swept, claimed=claimed)
+    assert (found["checked"], found["excluded"], found["at"]) == (True, [4], 1)
+    assert found["since"][0] == [None, None]
+    found = row(*swept, claimed=claimed, **raw)
+    assert (found["excluded"], found["since"][0]) == ([4], [4, None])
+    refused = {"raw": {**claimed["raw"], "failed": "no such acquisition"}}
+    found = row(*swept, claimed=refused)
+    assert (found["checked"], found["excluded"], found["at"]) == (False, [], 0)
+    assert found["status"] == "raw check by bob refused: no such acquisition"
 
 
 def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):

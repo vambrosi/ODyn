@@ -1482,32 +1482,24 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     assert len(experiments) == 1
 
     # Approved after the latest pick: approved; a pick after it: not
-    pick, checked = {"call_id": 5, "run": "s128"}, {group_id: []}
-    status = [
-        my_experiments(
-            tests,
-            db.main_folder,
-            tmp_path / "base",
-            {group_id: pick},
-            checked,
-            approved,
-        )["status"].iloc[0]
-        for approved in ({group_id: {"call_id": 7}}, {group_id: {"call_id": 3}}, None)
-    ]
-    assert status == ["approved", "correcting with s128", "correcting with s128"]
+    group = str(group_id)
+    summary = {
+        "raw_checks": {group: {"call_id": 4, "excluded": []}},
+        "picks": {group: {"call_id": 5, "run": "s128"}},
+    }
+
+    def shown(tests, **found):
+        found = {**summary, **{name: {group: one} for name, one in found.items()}}
+
+        return my_experiments(tests, db.main_folder, tmp_path / "base", found).iloc[0]
+
+    row = shown(tests, approvals={"call_id": 7})
+    assert row["status"] == "approved"
+    assert shown(tests, approvals={"call_id": 3})["status"] == "correcting with s128"
+    assert shown(tests)["status"] == "correcting with s128"
 
     # The recorded claims the drafts of its window follow, by step
     assert experiments.iloc[0]["since"] == [[None, None]] * 3
-    approval = {group_id: {"call_id": 7}}
-    row = my_experiments(
-        tests,
-        db.main_folder,
-        tmp_path / "base",
-        {group_id: pick},
-        checked,
-        approval,
-        raw_check_ids={group_id: 4},
-    ).iloc[0]
     assert row["since"] == [[4, 7], [5, 7], [5, 7]]
     row = experiments.iloc[0]
     top = db.groups[group_id].mcor_test_folder()
@@ -1550,16 +1542,12 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     row = tests[tests["run"] == "s128 (all)"].iloc[0]
     assert row["folder"] == str(top / "full")
     assert (row["user"], row["job"], row["pick_call_id"]) == ("tester", "final", 5)
-    row = my_experiments(
-        tests, db.main_folder, tmp_path / "base", {group_id: pick}, checked
-    ).iloc[0]
+    row = shown(tests)
     assert row["status"] == "correcting with s128" and row["correcting"]
     jobs = cluster_folder(tmp_path) / "jobs"
     (jobs / f"odyn-final-main-g{group_id}-30.out").write_text("...\nfinished now\n")
     tests = my_tests(db, "tester", my_recordings(db, "tester"))
-    row = my_experiments(
-        tests, db.main_folder, tmp_path / "base", {group_id: pick}, checked
-    ).iloc[0]
+    row = shown(tests)
     assert row["status"] == "ready for final check" and not row["correcting"]
 
     # A final correction is no run to compare: the final check shows it
@@ -3715,25 +3703,6 @@ def test_a_date_shows_without_its_midnight_time():
     assert show(pd.Timestamp("2026-10-14")) == "2026-10-14"
     assert show(pd.Timestamp("2026-10-14 09:30:05")) == "2026-10-14 09:30:05"
     assert show(pd.NaT) == ""
-
-
-def test_an_experiments_status_follows_its_pick():
-    import pandas as pd
-
-    from odyn.app.pane_qc import _picked_status
-
-    pick = {"call_id": 5, "run": "s128"}
-
-    def final(state, call_id=5):
-        return pd.DataFrame({"pick_call_id": [call_id], "state": [state]})
-
-    assert (
-        _picked_status(pick, final("finished", call_id=None)) == "correcting with s128"
-    )
-    assert _picked_status(pick, final("waiting")) == "correcting with s128"
-    assert _picked_status(pick, final("not finished")) == "correcting with s128"
-    assert _picked_status(pick, final("stopped")) == "correction with s128 stopped"
-    assert _picked_status(pick, final("finished")) == "ready for final check"
 
 
 def test_a_download_says_how_far_it_is():

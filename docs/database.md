@@ -348,7 +348,8 @@ sequenceDiagram
   were curated on what the group no longer has.
 - **On the page** a claim shows at once on its experiment row ("approved
   by alice, waiting for the cluster"), read with the `claims/` listing at
-  each load; ROIs on the segmentation row.
+  each load; ROIs on the segmentation row. With two waiting on one
+  experiment, the later one shows.
 
 ### The QC view: `qc.json`
 
@@ -369,10 +370,14 @@ inside the main folder, which each machine mounts elsewhere.
 - **Read by the app** off the database thread: the file time (one round
   trip) on each load and every 30 s while the page is on screen, and the
   file itself only when that time changed.
-- **Computed in the app:** one user's rows (or everyone's), and whether
-  each folder is downloaded (the file lists in the view against the copy
-  on this disk). The queue tab lists `submissions/` itself, so a draft
-  just submitted shows at once.
+- **Computed in the app:** one user's rows (or everyone's), how far each
+  experiment is, and whether each folder is downloaded (the file lists in
+  the view against the copy on this disk). The queue tab lists
+  `submissions/` itself, so a draft just submitted shows at once.
+- **How far an experiment is** comes from one list of steps and one rule
+  (`odyn/steps.py`). A step is done when its last call or job worked and is
+  newer than those of the steps that put it out of date, so doing a step
+  again (another pick, say) reopens what follows it.
 - **Built in the app** only when there is no view yet or it is of another
   version (`QC_VERSION`): as slow as a load used to be.
 - **Its age** is the cluster line at the top of the page (when the tick

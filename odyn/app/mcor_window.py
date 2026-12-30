@@ -350,7 +350,7 @@ class McorWindow(QcWindow):
     its finished `runs` (see the module description). `status` gets the
     window messages; `pick` gets the name of the picked run and those set
     aside, first to last (none: no picking); `why_closed` says why each
-    step is not open (`None` for those open, see `pane_qc._progress`), `at`
+    step is not open (`None` for those open, see `steps.why_closed`), `at`
     the step to open on.
 
     `left_out` are the acquisitions the recorded raw check excluded, which

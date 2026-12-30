@@ -77,9 +77,22 @@ from ..qc import (
     qc_summary,
     read_qc_summary,
     remote_size,
+    step_records,
 )
 from ..segmentation import Curated, curated_name, group_files
 from ..shared import atomic_write
+from ..steps import (
+    DONE,
+    MCOR,
+    OPEN,
+    OVER,
+    SEGMENTATION,
+    STOPPED_STATES,
+    claim_status,
+    progress,
+    status,
+    why_closed,
+)
 from . import cache
 from .context import Context
 from .curation_window import (
@@ -134,21 +147,6 @@ EXPERIMENT_HIDDEN = [
 # `TESTS_STEP`, `FINAL_STEP`), which names its draft
 DRAFT_STEPS = ("raw", "pick", "approve")
 
-# A job's states once it ended without finishing (`squeue`'s and ours)
-STOPPED_STATES = ("stopped", "failed", "timeout", "cancelled", "out_of_memory")
-
-# An experiment's status: the step it is at (`_progress`)
-PREPARING = "preparing"
-PREPARE_STOPPED = "prepare stopped"
-RAW_CHECK = "ready for raw check"
-TESTING = "testing"
-SWEEP_STOPPED = "sweep stopped"
-READY = "ready to pick"
-CORRECTING = "correcting with {run}"
-CORRECTION_STOPPED = "correction with {run} stopped"
-FINAL_CHECK = "ready for final check"
-APPROVED = "approved"
-
 # An experiment some of whose files are downloaded (see `cache.state`)
 PARTLY = "partly"
 TO_DOWNLOAD = (cache.NOT_HERE, PARTLY, cache.NEWER)
@@ -170,23 +168,6 @@ SEGMENTATION_HIDDEN = [
     "checkable",
     "since",
 ]
-
-# How far the segmentation of an approved experiment is (`segmentation_status`)
-FINDING = "finding candidates"
-CANDIDATES_STOPPED = "candidates stopped"
-TO_CURATE = "ready to curate"
-EXTRACTING = "extracting traces"
-TRACES_STOPPED = "traces stopped"
-TO_CHECK = "ready to check traces"
-DONE = "done"
-CHECKED_AGAIN = "motion correction checked again"
-ROIS_CLAIMED = "submitted by {user} (waiting for cluster)"
-ROIS_REFUSED = "refused submission: {failed}"
-CHECK_CLAIMED = "traces checked by {user} (waiting for cluster)"
-CHECK_REFUSED = "refused traces check: {failed}"
-
-# The decisions the segmentation tab shows, not the motion correction one
-SEGMENTATION_CLAIMS = ("rois", "traces")
 
 
 def my_queue(
@@ -227,51 +208,55 @@ def my_experiments(
     tests: pd.DataFrame,
     main_folder: Path,
     base: None | Path = None,
-    picks: None | dict[int, dict] = None,
-    checks: None | dict[int, list[int]] = None,
-    approvals: None | dict[int, dict] = None,
+    summary: None | dict = None,
+    claimed: None | dict[tuple[int, str], dict] = None,
     listing: None | Listing = None,
-    raw_check_ids: None | dict[int, int] = None,
 ) -> pd.DataFrame:
     """
     One row per experiment of `tests` (from `my_tests`, with the same
     `listing` to look at each folder once), in its order: its status (the
-    step it is at, see `_progress`, from its jobs, its latest pick in
-    `picks`, see `cluster.latest_picks`, and its latest approval in
-    `approvals`, see `latest_approvals`), how many of its test runs and
-    final corrections finished, whether its
-    files are downloaded (`local copy`: "no", "yes", "partly" or "newer on
-    server") and how much downloading them copies (`size`). Hidden:
-    `folder`, where its tests are; `folders`, those with files to download
-    (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
-    `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the rigid run first; `checked`, whether its raw check is done
-    (from `checks`, see `latest_raw_checks`) and `excluded`, the
-    acquisitions it excluded; `stopped`, its jobs to run again; `closed`
-    and `at`, the steps of its window (see `_progress`); `since`, for each
-    step of its window, the recorded claims a draft of it follows (the call
-    ids of its raw check that stands, from `raw_check_ids`, of its pick,
-    and of its approval; see `cache.write_draft`).
+    step it is at, see `odyn.steps`, from its jobs and the decisions in the
+    QC view `summary`, or the last one `claimed`), how many of its test runs
+    and final corrections finished, whether its files are downloaded (`local
+    copy`: "no", "yes", "partly" or "newer on server") and how much
+    downloading them copies (`size`). Hidden:
+    - `folder`, where its tests are; `folders`, those with files to download
+    (its own, `raw/`, `full/` and each finished run's); `bytes`, their size
+    - `finished`, its finished test runs (as `Run`s, with folders on the
+    share), the rigid run first; `stopped`, its jobs to run again
+    - `checked`, whether its raw check is done, and `excluded`, the
+    acquisitions it excluded
+    - `closed`, why each step of its window is not open (`None` for one
+    open), and `at`, the step it opens on: the first open one not done, else
+    the last open one
+    - `since`, for each step of its window, the recorded claims a draft of it
+    follows, by call id (see `cache.write_draft`)
     """
     listing = listing or Listing()
     rows = []
 
     for group_id, jobs in tests.groupby("group_id", sort=False):
+        decided = _claims_of(group_id, claimed)
+        records = step_records(summary or {}, group_id, jobs)
+        check, pick, approval = (
+            records[name][0] if records[name] else {} for name in DRAFT_STEPS
+        )
+        recorded = [one.get("call_id") for one in (check, pick, approval)]
+
+        # A raw check counts once claimed, so the steps after it open at once
+        if "raw" in decided and not decided["raw"].get("failed"):
+            check = {"state": DONE, **decided["raw"]}
+            records["raw"] = [check]
+
+        states = progress(records)
+        closed = [why_closed(name, states) for name in DRAFT_STEPS]
+        opened = [step for step, why in enumerate(closed) if why is None]
+        to_do = [step for step in opened if states[DRAFT_STEPS[step]] != DONE]
         top = Path(jobs["experiment_folder"].iloc[0])
         runs = jobs[jobs["step"] != PREPARE_STEP]  # the test runs and finals
         finals = jobs[jobs["step"] == FINAL_STEP]
         done = runs[runs["state"] == "finished"]
         stopped = jobs[jobs["state"].isin(STOPPED_STATES)]
-        pick = (picks or {}).get(int(group_id))
-        picked = None if pick is None else pick["call_id"]
-        checked = (raw_check_ids or {}).get(int(group_id))
-        approved = (approvals or {}).get(int(group_id), {}).get("call_id")
-        status, closed, at = _progress(
-            jobs,
-            int(group_id) in (checks or {}),
-            pick,
-            approved is not None and (pick is None or approved > pick["call_id"]),
-        )
         finished = [
             Run(
                 name=str(run["run"]),
@@ -305,7 +290,8 @@ def my_experiments(
                 "submitted_at": jobs["submitted_at"].iloc[0],
                 "user": jobs["user"].iloc[0],
                 "path": jobs["path"].iloc[0],
-                "status": status,
+                "status": claim_status(MCOR, decided)
+                or status(MCOR, states, pick.get("run", "")),
                 "runs": ", ".join(counts),
                 "local copy": local,
                 "size": cache.human_size(size) if folders else "",
@@ -315,16 +301,16 @@ def my_experiments(
                 "folders": [str(folder) for folder in folders],
                 "bytes": size,
                 "finished": finished,
-                "checked": int(group_id) in (checks or {}),
-                "excluded": list((checks or {}).get(int(group_id)) or []),
+                "checked": bool(check),
+                "excluded": list(check.get("excluded") or []),
                 "stopped": [
                     (str(run["job"]), str(run["run"])) for _, run in stopped.iterrows()
                 ],
                 # A final correction not over: picking again waits for it
                 "correcting": bool((~finals["state"].isin(ENDED)).any()),
                 "closed": closed,
-                "at": at,
-                "since": [[checked, approved], [picked, approved], [picked, approved]],
+                "at": (to_do or opened[-1:] or [RAW_STEP])[0],
+                "since": [[recorded[step], recorded[2]] for step in (0, 1, 1)],
             }
         )
 
@@ -356,88 +342,6 @@ def group_column(added: pd.DataFrame, experiments: pd.DataFrame) -> list:
 def _value(value):
     """A number of a table row, `None` when missing (NaN)."""
     return None if value is None or pd.isna(value) else value
-
-
-def _progress(
-    jobs: pd.DataFrame, checked: bool, pick: None | dict, approved: bool
-) -> tuple[str, list[None | str], int]:
-    """
-    Where an experiment is, from its `jobs` (its rows of `my_tests`),
-    whether its raw check is done (`checked`), its latest `pick` and
-    whether it was `approved` since: its status, why each step of its
-    window (`mcor_window.RAW_STEP`, `TESTS_STEP`, `FINAL_STEP`) is not
-    open (`None` for one open), and the step its window opens on: the first
-    open one not done, else the last open one.
-
-    One rule orders the steps: a check opens when the job before it is done
-    and the check before it is recorded. The raw check opens once Prepare
-    finished (with no Prepare job, the raw video is from before Prepare
-    was a job of its own), the tests once a run finished and the raw check
-    is done, the final check once the final correction of the pick finished.
-    The status is that of the first step not open.
-    """
-    prepare = jobs.loc[jobs["step"] == PREPARE_STEP, "state"].tolist()[-1:]
-    runs = jobs.loc[jobs["step"] == SWEEP_STEP, "state"]
-    finals = jobs[jobs["step"] == FINAL_STEP]
-    picked = None if pick is None else _picked_status(pick, finals)
-
-    # Each step not open: the status it leaves the experiment at, and why
-    if prepare in ([], ["finished"]):
-        raw = None
-    elif prepare[0] in STOPPED_STATES:
-        raw = PREPARE_STOPPED, "Prepare stopped"
-    else:
-        raw = PREPARING, "Prepare is still running"
-
-    if not checked:
-        tests = RAW_CHECK, "Finish the raw check first"
-    elif (runs == "finished").any():
-        tests = None
-    elif len(runs) and runs.isin(STOPPED_STATES).all():
-        tests = SWEEP_STOPPED, "The sweep stopped"
-    else:
-        tests = TESTING, "The sweep is still running"
-
-    if picked is None:
-        final = READY, "Pick a candidate first"
-    elif picked == FINAL_CHECK:
-        final = None
-    elif picked == CORRECTION_STOPPED.format(run=pick["run"]):
-        final = picked, "The final correction stopped"
-    else:
-        final = picked, "The final correction is still running"
-
-    steps = [raw, tests, final]
-    status = APPROVED if approved else next((s[0] for s in steps if s), FINAL_CHECK)
-    closed = [None if step is None else step[1] for step in steps]
-    done = [checked, pick is not None, approved]
-    opened = [step for step, reason in enumerate(closed) if reason is None]
-    last = opened[-1] if opened else RAW_STEP
-    at = next((step for step in opened if not done[step]), last)
-
-    return status, closed, at
-
-
-def _picked_status(pick: dict, finals: pd.DataFrame) -> str:
-    """
-    The experiment status once a test was picked: correcting with it (its
-    final correction job in `finals`, or not submitted yet), stopped, or
-    ready for the final check.
-    """
-    ran = finals[finals["pick_call_id"] == pick["call_id"]]
-
-    if ran.empty:
-        return CORRECTING.format(run=pick["run"])  # at the next cluster run
-
-    state = ran["state"].iloc[0]
-
-    if state == "finished":
-        return FINAL_CHECK
-
-    if state in ("stopped", "failed"):
-        return CORRECTION_STOPPED.format(run=pick["run"])
-
-    return CORRECTING.format(run=pick["run"])
 
 
 # How often a download says how far it is (ms), and what it says when stopped
@@ -572,9 +476,9 @@ def qc_view(
     user's: the display name, the recordings (indexed by `(kind, id)`), the
     missing annotations, the experiments (`my_experiments`, their downloads
     checked against the file lists in the view and the copies in `base`,
-    with the decisions `claimed` and not recorded yet, see `with_claims`),
-    their segmentation (`segmentation_rows`), and the cluster line. Reads
-    only this computer's disk.
+    with the decisions `claimed` and not recorded yet), their segmentation
+    (`segmentation_rows`), and the cluster line. Reads only this computer's
+    disk.
     """
     main = Path(main_folder)
     listing = Listing(
@@ -608,79 +512,22 @@ def qc_view(
         if "metrics.json" in listing.files(row["folder"]):
             tests.at[index, "local"] = cache.state(main, row["folder"], base, listing)
 
-    def by_group(name):
-        return {int(group): value for group, value in summary[name].items()}
-
-    # A raw check claimed counts as done: the steps after it open at once
-    raw_checks = by_group("raw_checks")
-    checks = {group: check["excluded"] for group, check in raw_checks.items()} | {
-        group: list(found.get("excluded") or [])
-        for (group, step), found in (claimed or {}).items()
-        if step == "raw" and not found.get("failed")
-    }
-    experiments = my_experiments(
-        tests,
-        main,
-        base,
-        by_group("picks"),
-        checks,
-        by_group("approvals"),
-        listing,
-        {group: check["call_id"] for group, check in raw_checks.items()},
-    )
     name = summary["users"].get(user) or user
-    experiments = with_claims(experiments, claimed or {})
+    experiments = my_experiments(tests, main, base, summary, claimed, listing)
     segmentation = segmentation_rows(experiments, summary, main, user, base, claimed)
 
     return name, mine, missing, experiments, segmentation, cluster_line(summary)
 
 
-# What a row says of a decision the cluster has not recorded yet, the
-# strongest first (an approval says more than the pick before it)
-CLAIMED = {
-    "approve": "approved by {user}, waiting for the cluster",
-    "pick": "{run} picked by {user}, waiting for the cluster",
-    "again": "run again by {user}, waiting for the cluster",
-}
-
-
-def with_claims(
-    experiments: pd.DataFrame, claimed: dict[tuple[int, str], dict]
-) -> pd.DataFrame:
-    """
-    `experiments` with the decisions `claimed` (`odyn.claims.pending_claims`)
-    in their status (and a raw check in its exclusions): decided, waiting
-    for the cluster, or refused by it (and why).
-    """
-    status, checked = list(experiments["status"]), list(experiments["checked"])
-    excluded = list(experiments["excluded"])
-
-    for index, group_id in enumerate(experiments["group_id"]):
-        # The ROIs and their traces are the segmentation tab's
-        mine = {
-            step: found
-            for (group, step), found in claimed.items()
-            if group == group_id and step not in SEGMENTATION_CLAIMS
-        }
-        refused = [(step, found) for step, found in mine.items() if found.get("failed")]
-
-        if refused:
-            step, found = refused[-1]
-            status[index] = (
-                f"{STEPS[step]} by {found['user']} refused: {found['failed']}"
-            )
-            continue
-
-        if "raw" in mine:
-            excluded[index] = list(mine["raw"].get("excluded") or [])
-            checked[index] = True
-
-        for step, text in CLAIMED.items():
-            if step in mine:
-                status[index] = text.format(**mine[step])
-                break
-
-    return experiments.assign(status=status, checked=checked, excluded=excluded)
+def _claims_of(
+    group_id: int, claimed: None | dict[tuple[int, str], dict]
+) -> dict[str, dict]:
+    """The decisions `claimed` for group `group_id`, by the name of the claim."""
+    return {
+        name: found
+        for (group, name), found in (claimed or {}).items()
+        if group == group_id
+    }
 
 
 def segmentation_rows(
@@ -694,8 +541,7 @@ def segmentation_rows(
     """
     One row per experiment of `experiments` (from `my_experiments`) whose
     motion correction was approved, for the segmentation tab: how far it is
-    (`segmentation_status`, or the ROIs or the check of their traces
-    `claimed` and not recorded yet), how
+    (`odyn.steps`, or the last decision `claimed` and not recorded yet), how
     many ROIs were recorded, by whom and when, and whether this computer has
     a draft of `user` (beside where `base` keeps copies; one made before ROIs
     recorded since is deleted, see `cache.read_draft`). Hidden: `group_id`,
@@ -705,49 +551,28 @@ def segmentation_rows(
     recorded ROIs a draft follows (`None` while not known: the latest are
     being recorded, or failed). Reads only this computer's disk.
     """
-    approvals = {int(group): found for group, found in summary["approvals"].items()}
-    picks = {int(group): found for group, found in summary["picks"].items()}
-    states = {int(group): found for group, found in summary["segmentation"].items()}
     rows = []
 
     for _, row in experiments.iterrows():
         group_id = int(row["group_id"])
-        approval = approvals.get(group_id)
+        records = step_records(summary, group_id)
 
-        if approval is None:
+        if not records["approve"]:
             continue
 
-        steps = states.get(group_id, {})
-        status, curatable = segmentation_status(approval, picks.get(group_id), steps)
-        traced, checkable = status in (TO_CHECK, DONE), status == TO_CHECK
-        with_rois = (EXTRACTING, TRACES_STOPPED, TO_CHECK, DONE)
-        rois = steps.get("rois") if status in with_rois else None
-        count = "" if rois is None else rois.get("count", "")
-        checked = (claimed or {}).get((group_id, "traces"))
-        found = (claimed or {}).get((group_id, "rois"))
-
-        if checked is not None and checked.get("failed"):
-            status = CHECK_REFUSED.format(**checked)
-        elif checked is not None:
-            status, checkable = CHECK_CLAIMED.format(**checked), False
-
-        # New ROIs say more than a check of the traces of the ones before
-        if found is not None and found.get("failed"):
-            status = ROIS_REFUSED.format(**found)
-        elif found is not None:
-            status, count = ROIS_CLAIMED.format(**found), found.get("rois", "")
-            checkable = False
+        states = progress(records)
+        curatable = states["candidates"] == DONE
+        rois = records["rois"][0] if curatable and states["rois"] == DONE else {}
+        decided = _claims_of(group_id, claimed)
+        waiting = {name: one for name, one in decided.items() if not one.get("failed")}
 
         first = str(row["path"]).split(", ")[0]
         _, candidates = group_files(main_folder, first, group_id)
         here = cache.local_folder(main_folder, candidates.parent, base)
         who = user or get_user()
-        recorded = steps.get("rois")
 
-        if recorded is None:
-            since = [None]
-        else:
-            since = [recorded["call_id"]] if recorded["state"] == "done" else None
+        [recorded] = records["rois"] or [{"state": DONE, "call_id": None}]
+        since = [recorded["call_id"]] if recorded["state"] == DONE else None
 
         # Read with the ROIs recorded, which delete a draft made before them
         draft = cache.draft_path(main_folder, group_id, "rois", who, base)
@@ -758,77 +583,23 @@ def segmentation_rows(
             {
                 "path": row["path"],
                 "group": group_id,
-                "status": status,
-                "ROIs": count,
-                "curated by": "" if rois is None else rois["user"],
-                "curated at": "" if rois is None else rois["called_at"][:16],
+                "status": claim_status(SEGMENTATION, decided)
+                or status(SEGMENTATION, states),
+                "ROIs": waiting.get("rois", {}).get("rois", rois.get("count", "")),
+                "curated by": rois.get("user", ""),
+                "curated at": rois.get("called_at", "")[:16],
                 "draft here": "yes" if kept else "",
                 "group_id": group_id,
                 "user": row["user"],
                 "curatable": curatable,
-                "traced": traced,
-                "checkable": checkable,
+                "traced": curatable and states["traces"] == DONE,
+                "checkable": states["checked"] == OPEN
+                and not waiting.keys() & {"rois", "traces"},
                 "since": since,
             }
         )
 
     return pd.DataFrame(rows, columns=[*SEGMENTATION_COLUMNS, *SEGMENTATION_HIDDEN])
-
-
-def segmentation_status(
-    approval: dict, pick: None | dict, steps: dict
-) -> tuple[str, bool]:
-    """
-    How far the segmentation of an approved experiment is, from its latest
-    `approval` and `pick` (`cluster.latest_approvals`, `latest_picks`) and
-    the `steps` of its segmentation (`cluster.segmentation_states`), and
-    whether its ROIs can be curated: only once candidates were made after
-    the approval, and if no test was picked since. Its traces wait to be
-    checked (`Group.check_traces`) until a check newer than them: then done.
-    """
-    if pick is not None and pick["call_id"] > approval["call_id"]:
-        return CHECKED_AGAIN, False
-
-    def since(step: str, call_id: int) -> None | dict:
-        found = steps.get(step)
-
-        return found if found is not None and found["call_id"] > call_id else None
-
-    def stopped(kind: str, at: str) -> bool:
-        """Whether the newest job of `kind`, since `at`, ended unfinished."""
-        job = steps.get("jobs", {}).get(kind)
-
-        return job is not None and job["since"] >= at and job["state"] in STOPPED_STATES
-
-    after = approval["call_id"]
-    means, candidates = since("means", after), since("candidates", after)
-
-    if candidates is None or candidates["state"] != "done":
-        failed = any(
-            found and found["state"] == "failed" for found in (means, candidates)
-        )
-        killed = stopped("cellpose", str(approval.get("called_at") or ""))
-
-        return (CANDIDATES_STOPPED if failed or killed else FINDING), False
-
-    rois = since("rois", candidates["call_id"])
-
-    if rois is None or rois["state"] != "done":
-        return TO_CURATE, True
-
-    traces = since("traces", rois["call_id"])
-
-    if traces is not None and traces["state"] == "done":
-        checked = since("checked", traces["call_id"])
-
-        return (DONE if checked and checked["state"] == "done" else TO_CHECK), True
-
-    if traces is not None and traces["state"] == "failed":
-        return TRACES_STOPPED, True
-
-    return (
-        TRACES_STOPPED if stopped("traces", rois["called_at"]) else EXTRACTING
-    ), True
 
 
 class _Job(QThread):
@@ -1259,10 +1030,10 @@ class QcPane(QWidget):
         experiments, segmentation = self.experiments, self.segmentation
 
         if self.hide_approved.isChecked():
-            experiments = experiments[experiments["status"] != APPROVED]
+            experiments = experiments[experiments["status"] != OVER[MCOR]]
 
         if self.hide_traced.isChecked():
-            segmentation = segmentation[segmentation["status"] != DONE]
+            segmentation = segmentation[segmentation["status"] != OVER[SEGMENTATION]]
 
         self.experiments_shown = experiments.reset_index(drop=True)
         self.segmentation_shown = segmentation.reset_index(drop=True)
