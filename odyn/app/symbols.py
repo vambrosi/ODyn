@@ -143,6 +143,7 @@ GLYPHS = {
     "use-basin": ("water_drop", "", "b"),
     "reject": ("block", "", "x"),
     "help": ("keyboard", "", "?"),
+    "notes": ("sticky_note_2", "", "n"),
     "submit": ("verified", "", "s"),
     "check-traces": ("task_alt", "", "k"),
     "play": ("play_arrow", "", ">"),

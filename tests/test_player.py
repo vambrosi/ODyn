@@ -332,6 +332,18 @@ def test_the_qc_window_looks_as_the_main_window(app, tmp_path):
     window.close()
 
 
+def test_a_long_list_does_not_widen_the_qc_window(app, tmp_path):
+    from odyn.app.mcor_window import McorWindow, Run
+
+    runs = [Run(f"s192x512_o96x256_d{n}", tmp_path / str(n)) for n in range(12)]
+    window = McorWindow("e1", 1, tmp_path, runs, print, excluded=range(100, 160))
+    window.show()
+    window.resize(900, 700)
+    assert "s192x512_o96x256_d11" in window.missing.text()
+    assert window.width() == 900
+    window.close()
+
+
 def test_the_qc_window_is_driven_from_the_keyboard(app, tmp_path):
     from PySide6.QtTest import QTest
 

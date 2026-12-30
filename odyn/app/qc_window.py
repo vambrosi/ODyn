@@ -1,11 +1,12 @@
 """
 What the windows opened from the QC page share (`mcor_window`,
 `curation_window`): the steps of the work on a bar at the left, each showing
-a page, and the tools of the page on a bar at the right.
+a page, the tools of the page on a bar at the right, and between them a panel
+with the notes of the group (`notes`).
 
 The buttons both windows have are in the same place, with the same name and
 key. The first tools are Zoom to fit, Clear selection and Select all. At the
-foot are the shortcuts, and under them what ends the step shown
+foot are the notes and the shortcuts, and under them what ends the step shown
 (Ctrl+Return).
 """
 
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from . import style
 from .bars import ShortcutsCard, button, foot, keys_of, side_bar
+from .notes import Note, NotesPanel
 
 
 class QcWindow(QWidget):
@@ -32,6 +34,8 @@ class QcWindow(QWidget):
     - says what the buttons they share do: `show_step(step)`, `fit()`,
       `clear_selection()` and `select_all()`;
     - says what the mouse does on the page shown (`_mouse()`), for the card.
+
+    The QC page gives it the notes of the group once read (`show_notes`).
     """
 
     closed = Signal()
@@ -49,6 +53,8 @@ class QcWindow(QWidget):
         self.left = side_bar("Steps", row)
         self.pages = QStackedWidget()
         row.addWidget(self.pages, stretch=1)
+        self.notes = NotesPanel()
+        row.addWidget(self.notes)
         self.right = side_bar("Tools", row)
         self.foot = foot(self.right)
         layout = QVBoxLayout(self)
@@ -68,6 +74,9 @@ class QcWindow(QWidget):
             self.right, "select-all", "Select all", self.select_all, "Ctrl+A"
         )
 
+        self.notes_action = button(
+            self.foot, "notes", "Notes", self.notes.setVisible, "N", on=False
+        )
         self.help = ShortcutsCard(self, self.foot, self._listed)
         self.foot.addSeparator()
         self.steps.triggered.connect(lambda _: self.help.action.setChecked(False))
@@ -77,6 +86,16 @@ class QcWindow(QWidget):
             (QKeySequence.StandardKey.FullScreen, self._toggle_full_screen),
         ):
             QShortcut(QKeySequence(key), self).activated.connect(do)
+
+    def show_notes(self, notes: list[Note]) -> None:
+        """
+        Put `notes` in their panel. The first ones open it, if there is
+        anything to read.
+        """
+        if self.notes.shown is None and any(note.by for note in notes):
+            self.notes_action.setChecked(True)
+
+        self.notes.show_notes(notes)
 
     def _add_step(self, symbol: str, title: str) -> QAction:
         """Add the next step at the left. Ctrl and its place in the order show it."""

@@ -1,7 +1,7 @@
 """
 `odyn.app.qc_window`, offscreen: what the windows opened from the QC page
 share, seen in both (the motion correction and the ROIs): the same buttons in
-the same place, and the card of the shortcuts of the page shown.
+the same place, the card of the shortcuts of the page shown, and the notes.
 """
 
 import os
@@ -19,6 +19,7 @@ except ImportError as error:  # a missing library, not a missing module
 
 from odyn.app.curation_window import CurationWindow  # noqa: E402
 from odyn.app.mcor_window import McorWindow, Run  # noqa: E402
+from odyn.app.notes import Note  # noqa: E402
 from test_curation_window import files, press  # noqa: E402
 from test_player import a_video  # noqa: E402
 
@@ -91,8 +92,10 @@ def test_the_buttons_both_windows_have_are_in_the_same_place(windows):
     first = [action.text() for action in (mcor.fit_action, mcor.select_action)]
     assert first == [action.text() for action in (rois.fit_action, rois.select_action)]
 
-    # A line, the shortcuts, a line, and what ends the step
-    assert [named(w.foot)[1] for w in windows] == [("Shortcuts", "?")] * 2
+    # A line, the notes and the shortcuts, a line, and what ends the step
+    assert [named(w.foot)[1:3] for w in windows] == [
+        [("Notes", "N"), ("Shortcuts", "?")]
+    ] * 2
     assert [named(w.foot)[-1] for w in windows] == [
         ("Pick candidate", "Ctrl+Return"),
         ("Submit the ROIs", "Ctrl+Return"),
@@ -137,3 +140,23 @@ def test_the_shortcuts_card_lists_the_page_shown(windows):
     press(rois, "?")
     assert on_card(rois)["A"] == "Back to average"
     assert "Switch between basin and image" not in on_card(rois).values()
+
+
+def test_the_notes_open_by_themselves_if_there_are_any(windows):
+    none = [Note("Experiment e1", "", False, "")]
+    some = [Note("Experiment e1", "ana, 2026-03-04", True, "PMT off")]
+    mcor, rois = windows
+    rois.show_notes(some)
+    assert rois.notes.isVisible() and rois.notes_action.isChecked()
+    press(rois, "N")
+    assert not rois.notes.isVisible()
+
+    # Nothing to read: closed until asked for. Notes written since do not
+    # open it, or it would come back each time something is written
+    mcor.show_notes(none)
+    assert not mcor.notes.isVisible()
+    press(mcor, "N")
+    assert mcor.notes.isVisible()
+    press(mcor, "N")
+    mcor.show_notes(some)
+    assert not mcor.notes.isVisible() and mcor.notes.shown == some

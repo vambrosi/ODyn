@@ -93,6 +93,8 @@ from ..drafts.draft import Draft
 from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import RAW_STEP, McorWindow, Run
 from .models import FrameModel, fit_columns, keep_selection, sortable
+from .notes import read_notes
+from .qc_window import QcWindow
 from .style import text_style
 from ..drafts.submissions import add_now, queued, submit_again, take_back
 
@@ -1469,9 +1471,28 @@ class QcPane(QWidget):
             left_out=_left_out(row),
         )
         window.set_status(_window_status(row))
-        window.closed.connect(lambda: self.windows.pop(key, None))
-        self.windows[key] = window
+        self._open(window, group_id, self.windows, key)
+
+    def _open(self, window: QcWindow, group_id: int, opened: dict, key) -> None:
+        """
+        Show `window`, of group `group_id`, kept in `opened` as `key` until it
+        closes. The notes of the group come once read, with no wait for them,
+        and again when something is written here.
+        """
+        window.closed.connect(lambda: opened.pop(key, None))
+        opened[key] = window
         window.show()
+
+        def read():
+            self.context.run(
+                lambda db: read_notes(db, group_id),
+                window.show_notes,
+                "read notes",
+                owner=window,
+            )
+
+        self.context.follow_changes(window, read)
+        read()
 
     def _keep(self, group_id: int, user: str, step: int, draft: dict) -> None:
         """
@@ -1552,9 +1573,7 @@ class QcPane(QWidget):
                 draft, DRAFT_VERSION, noted, content
             ),
         )
-        window.closed.connect(lambda: self.curations.pop(group_id, None))
-        self.curations[group_id] = window
-        window.show()
+        self._open(window, group_id, self.curations, group_id)
 
     def _submit_rois(
         self, group_id: int, label: str, curated: Curated, counts: list[str]

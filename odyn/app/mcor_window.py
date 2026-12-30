@@ -454,6 +454,7 @@ class McorWindow(QcWindow):
         )
         tests_layout.addWidget(self.details)
         self.missing = QLabel("")
+        self.missing.setWordWrap(True)  # one long line would widen the window
         tests_layout.addWidget(self.missing)
         self.pages.addWidget(tests)
         self.pages.setCurrentIndex(TESTS_PAGE)
@@ -596,8 +597,10 @@ class McorWindow(QcWindow):
         split.setSizes([600, 220])
         layout.addWidget(split, stretch=1)
         self.excluded_label = QLabel("")
+        self.excluded_label.setWordWrap(True)
         layout.addWidget(self.excluded_label)
         self.full_missing = QLabel("")
+        self.full_missing.setWordWrap(True)
         layout.addWidget(self.full_missing)
         self.pages.insertWidget(FULL_PAGE, page)
         self.full_frames: None | pd.DataFrame = None  # the frame map

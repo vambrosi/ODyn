@@ -227,7 +227,7 @@ def test_the_window_starts_from_the_cells_cellpose_keeps(app, tmp_path):
     ]
     assert groups(window.foot) == [
         [],
-        ["Shortcuts"],
+        ["Notes", "Shortcuts"],
         ["Submit the ROIs", "Mark traces as checked"],
     ]
     assert not window.submit_action.isVisible()

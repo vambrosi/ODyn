@@ -1745,6 +1745,19 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert rois.draft["candidates"] == "x"
     assert f"cellpose --group {group_id}" in rois.canvas.message  # none yet
 
+    # Its notes come once read, and again after something is written here
+    settle(window.context)
+    assert rois.notes.shown[0].title == "Experiment 20260304/m1/e1"
+    assert not rois.notes.isVisible()  # none yet
+    window.context.run(
+        lambda db: db.add_annotations(
+            target_type="session", target_id=1, values={"note": "one eye closed"}
+        ),
+        writes=True,
+    )
+    settle(window.context)
+    assert rois.notes.shown[1].text == "one eye closed"
+
     # What the window hands over is kept there, by the page
     rois.keep({"candidates": "y", "edits": {"threshold": 1.0}})
     kept = json.loads(draft.read_text())

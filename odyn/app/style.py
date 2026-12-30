@@ -322,6 +322,9 @@ QSplitter#traces::handle:hover, QSplitter#traces::handle:pressed {{
        once the window is maximized (QTBUG-105998) */
     background: palette(highlight);
 }}
+QScrollArea#notes {{
+    border-left: 1px solid {c['line']};
+}}
 QTabWidget::pane {{
     border: none;
 }}
