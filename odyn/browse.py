@@ -46,6 +46,14 @@ from .utils import show_day
 # What an annotation of a row is about: the row itself, its session or its mouse
 EXPERIMENT, ZSTACK, SESSION, MOUSE = "experiment", "zstack", "session", "mouse"
 
+# And how each is called
+NAMES = {
+    EXPERIMENT: "experiment",
+    ZSTACK: "z-stack",
+    SESSION: "session",
+    MOUSE: "mouse",
+}
+
 
 def mice(db) -> pd.DataFrame:
     """
@@ -216,21 +224,20 @@ def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) ->
     return ", ".join(part.strip() for part in said)
 
 
-def notes(row: Mapping[str, Any]) -> str:
-    """The notes on a row of `recordings`, its session and its mouse, in a line."""
+def notes(kind: str, row: Mapping[str, Any]) -> str:
+    """
+    The notes on a row of `recordings`, on its session and on its mouse, each
+    with what it is about after it.
+    """
     said = []
 
-    for target, about in (
-        (EXPERIMENT, ""),
-        (SESSION, " (session)"),
-        (MOUSE, " (mouse)"),
-    ):
+    for target in (kind, SESSION, MOUSE):
         text = annotation(row, target, "note")
 
         if isinstance(text, str):
-            said.append(" ".join(text.split()) + about)
+            said.append(f"{text.strip()} ({NAMES[target]})")
 
-    return "; ".join(said)
+    return ";\n".join(said)
 
 
 def flagged(row: Mapping[str, Any]) -> bool:

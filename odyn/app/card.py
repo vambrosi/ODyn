@@ -29,10 +29,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..browse import (
-    EXPERIMENT,
     MOUSE,
+    NAMES,
     SESSION,
-    ZSTACK,
     Pipeline,
     Written,
     acquisition_count,
@@ -54,13 +53,8 @@ from .models import blank
 from .style import heading, text_style
 from .symbols import colored_icon
 
-# What each kind of row is called here
-TITLES = {
-    EXPERIMENT: "Experiment",
-    ZSTACK: "Z-stack",
-    SESSION: "Session",
-    MOUSE: "Mouse",
-}
+# The titles of the sections, by what they are about
+TITLES = {target: name.capitalize() for target, name in NAMES.items()}
 
 # The keys shown as notes, apart from the other fields
 NOTE, FLAG = "note", "flag"
@@ -133,7 +127,6 @@ class NoteRow(QWidget):
         self.flag.setObjectName("flag")
         self.flag.setCheckable(True)
         self.flag.setIconSize(QSize(SMALL_ICON_PX, SMALL_ICON_PX))
-        self.flag.setStatusTip("Mark that something went wrong")
         self.flag.toggled.connect(self._show_flag)
         self.box = NoteBox()
         self.box.left.connect(self._fold)
@@ -179,7 +172,8 @@ class NoteRow(QWidget):
     def _show_flag(self, on: bool) -> None:
         kind = "error" if on else "computed"
         self.flag.setIcon(colored_icon("flag", kind, filled=on))
-        self.flag.setToolTip("Flagged" if on else "Flag")
+        self.flag.setToolTip("Remove flag" if on else "Add flag")
+        self.flag.setStatusTip("" if on else "Mark that something went wrong")
         self.flagged.emit()
 
 

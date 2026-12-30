@@ -244,7 +244,7 @@ class ExperimentsPane(QWidget):
             "Depth goal": partial(annotation, target=EXPERIMENT, key="depth_goal"),
             "Obj": lambda row: f"{int(row['objective'])}x",
             "QC": self._qc,
-            "Notes": notes,
+            "Notes": lambda row: notes(row["kind"], row),
         }
 
         if self.columns.currentText() == ALL_FIELDS:

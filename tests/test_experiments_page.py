@@ -326,7 +326,7 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     assert page.counts[-1] == "5 recordings of 2 mice"
     assert [row["Notes"] for row in rows_of(page.table)][-2:] == [
         "pupil covered (session)",
-        "PMT off during acq 81; pupil covered (session)",
+        "PMT off during acq 81 (experiment); pupil covered (session)",
     ]
 
     page.grouping.setCurrentText("Day")
@@ -383,6 +383,8 @@ def test_the_card_writes_what_changed_and_nothing_else(page):
 
     # A text, a number emptied and another filled in, a flag taken back
     assert card.notes[2].box.isHidden()  # with nothing in it, until asked for
+    assert card.notes[0].flag.toolTip() == "Remove flag"
+    assert card.notes[1].flag.toolTip() == "Add flag"
     menu = card.add_note.menu()
     menu.aboutToShow.emit()
     assert [one.text() for one in menu.actions()] == ["Experiment", "Session", "Mouse"]

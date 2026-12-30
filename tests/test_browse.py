@@ -71,8 +71,10 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     )
     annotate(db, "experiment", 1, note="PMT off\nduring acq 81")
     row = recordings(db).loc[("experiment", 1)]
-    assert notes(row) == "PMT off during acq 81; pupil covered (session)"
-    assert notes(stack) == "left bulb (mouse)"
+    assert notes("experiment", row) == (
+        "PMT off\nduring acq 81 (experiment);\npupil covered (session)"
+    )
+    assert notes("zstack", stack) == "left bulb (mouse)"
     assert flagged(row) and not flagged(stack)
 
 
