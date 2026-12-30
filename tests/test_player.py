@@ -307,7 +307,7 @@ def test_the_qc_window_looks_as_the_main_window(app, tmp_path):
     from odyn.app import style
     from odyn.app.mcor_window import McorWindow
 
-    window = McorWindow("e1", tmp_path, [], print)
+    window = McorWindow("e1", 1, tmp_path, [], print)
     assert window.styleSheet() == style.window_stylesheet()
 
     # The steps at the left; without a full run, only the tests, the others
@@ -339,7 +339,7 @@ def test_the_qc_window_is_driven_from_the_keyboard(app, tmp_path):
 
     a_video(tmp_path / "raw" / "e1_raw.avi", frames=30)
     a_video(tmp_path / "e1_test.avi", frames=30)
-    window = McorWindow("e1", tmp_path, [Run("test", tmp_path)], print)
+    window = McorWindow("e1", 1, tmp_path, [Run("test", tmp_path)], print)
     window.show()
     window.activateWindow()
     grid = window.grid
@@ -441,7 +441,7 @@ def test_the_plots_show_the_focused_runs_on_shared_axes(app, tmp_path):
 
     a_video(tmp_path / "old" / "e1_test.avi")  # from before: no numbers
     runs.append(Run("old", tmp_path / "old"))
-    window = McorWindow("e1", tmp_path, runs, print)
+    window = McorWindow("e1", 1, tmp_path, runs, print)
     plots = window.plots
     assert [s.name for s in plots.series] == ["rigid", "s128"]
     assert "older tests): old" in window.missing.text()
@@ -555,7 +555,7 @@ def test_the_tests_leave_out_what_the_raw_check_excluded(app, tmp_path):
         return [[int(round(f.mean() / 20)) for f in t.video.frames] for t in grid.tiles]
 
     # No raw check: every frame, the numbers as given
-    window = McorWindow("e1", tmp_path, runs, print)
+    window = McorWindow("e1", 1, tmp_path, runs, print)
     loaded(window.grid)
     assert frames(window.grid) == [list(range(1, 10))] * 3
     assert window.runs["rigid"] == runs[0]
@@ -564,7 +564,7 @@ def test_the_tests_leave_out_what_the_raw_check_excluded(app, tmp_path):
 
     # Acquisition 9 excluded: the videos skip its frames, the numbers and
     # the plots are of 4 and 12 alone
-    window = McorWindow("e1", tmp_path, runs, print, left_out=[9])
+    window = McorWindow("e1", 1, tmp_path, runs, print, left_out=[9])
     loaded(window.grid)
     assert frames(window.grid) == [[1, 2, 3, 7, 8, 9]] * 3
     rigid = window.runs["rigid"]
@@ -576,7 +576,7 @@ def test_the_tests_leave_out_what_the_raw_check_excluded(app, tmp_path):
     window.close()
 
     # Every test acquisition excluded: empty, with a word on why
-    window = McorWindow("e1", tmp_path, runs, print, left_out=[4, 9, 12])
+    window = McorWindow("e1", 1, tmp_path, runs, print, left_out=[4, 9, 12])
     loaded(window.grid)
     assert window.grid.frame_count == 0
     assert all(len(tile.video.frames) == 0 for tile in window.grid.tiles)
@@ -588,7 +588,7 @@ def test_the_tests_leave_out_what_the_raw_check_excluded(app, tmp_path):
     window.close()
 
     # A raw check recorded while open: shown again, the marks kept
-    window = McorWindow("e1", tmp_path, runs, print)
+    window = McorWindow("e1", 1, tmp_path, runs, print)
     loaded(window.grid)
     window.grid.tiles[2].clicked.emit(False)
     window.star_action.trigger()
@@ -621,7 +621,7 @@ def test_the_full_run_page_streams_every_acquisition(app, tmp_path):
 
     # Opened on the raw check, as it comes first: the raw video alone
     window = McorWindow(
-        "e1", tmp_path, [], print, why_closed=(None, None, "Pick a candidate first")
+        "e1", 1, tmp_path, [], print, why_closed=(None, None, "Pick a candidate first")
     )
     assert window.raw_action.isEnabled() and window.raw_action.isChecked()
     assert not window.final_action.isEnabled()
@@ -669,7 +669,7 @@ def test_the_full_run_page_streams_every_acquisition(app, tmp_path):
 def test_without_a_full_run_the_window_opens_on_the_tests(app, tmp_path):
     from odyn.app.mcor_window import TESTS_PAGE, McorWindow
 
-    window = McorWindow("e1", tmp_path, [], print)
+    window = McorWindow("e1", 1, tmp_path, [], print)
     assert not window.raw_action.isEnabled()
     assert window.pages.currentIndex() == TESTS_PAGE
     window.close()
@@ -683,7 +683,7 @@ def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_pat
     write_frame_map(frame_map_path(raw), [4, 4, 4, 9, 9, 9], [0, 50, 99] * 2)
 
     # The raw video alone, nothing to plot yet
-    window = McorWindow("e1", tmp_path, [], print, check_raw=print)
+    window = McorWindow("e1", 1, tmp_path, [], print, check_raw=print)
     assert window.raw_action.isEnabled() and window.raw_action.isChecked()
     assert window.pages.currentIndex() == FULL_PAGE
     assert [tile.video.name for tile in window.full_grid.tiles] == ["raw"]
@@ -698,7 +698,7 @@ def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_pat
     assert window.final_action.toolTip().endswith("\nNot downloaded yet")
     window.close()
 
-    window = McorWindow("e1", tmp_path, [], print, at=FINAL_STEP)
+    window = McorWindow("e1", 1, tmp_path, [], print, at=FINAL_STEP)
     assert window.tests_action.isChecked() and not window.final_action.isEnabled()
     window.close()
 
@@ -730,6 +730,7 @@ def test_acquisitions_are_excluded_on_the_full_run(app, tmp_path):
     closed = (None, "Finish the raw check first", "Pick a candidate first")
     window = McorWindow(
         "e1",
+        1,
         tmp_path,
         [],
         print,
@@ -779,6 +780,7 @@ def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
     checked, approved = [], []
     window = McorWindow(
         "e1",
+        1,
         tmp_path,
         [],
         print,
@@ -826,7 +828,7 @@ def test_the_final_check_shows_raw_and_corrected_and_approves(app, tmp_path):
     window.close()
 
     # Opened once saved: on the final check
-    window = McorWindow("e1", tmp_path, [], print, at=FINAL_STEP)
+    window = McorWindow("e1", 1, tmp_path, [], print, at=FINAL_STEP)
     assert window.final_action.isChecked()
     assert len(window.full_grid.tiles) == 2
     window.close()
@@ -850,6 +852,7 @@ def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
     approved = []
     window = McorWindow(
         "e1",
+        1,
         tmp_path,
         [],
         print,
@@ -915,6 +918,7 @@ def test_each_check_keeps_a_draft_and_starts_from_it(app, tmp_path):
     def window(**drafts):
         return McorWindow(
             "e1",
+            1,
             tmp_path,
             runs,
             print,
@@ -986,7 +990,7 @@ def test_each_check_keeps_a_draft_and_starts_from_it(app, tmp_path):
 
     # A final check draft adds to the exclusions recorded
     mcor = McorWindow(
-        "e1", tmp_path, runs, print, excluded=[9], drafts={FINAL_STEP: drafts[2]}
+        "e1", 1, tmp_path, runs, print, excluded=[9], drafts={FINAL_STEP: drafts[2]}
     )
     assert mcor.excluded == [9, 12]
     mcor.close()
@@ -1002,7 +1006,7 @@ def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     assert folder == tmp_path / "20260304" / "m1" / "e1" / "processed" / "mcor"
 
     # Not saved yet: greyed
-    window = McorWindow("e1", tmp_path, [], print, saved_folder=folder)
+    window = McorWindow("e1", 1, tmp_path, [], print, saved_folder=folder)
     assert not window.saved_action.isEnabled()
     window.close()
 
@@ -1011,7 +1015,7 @@ def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     monkeypatch.setattr(
         QDesktopServices, "openUrl", lambda url: opened.append(url) or True
     )
-    window = McorWindow("e1", tmp_path, [], print, saved_folder=folder)
+    window = McorWindow("e1", 1, tmp_path, [], print, saved_folder=folder)
     assert window.saved_action.isEnabled()
     assert window.saved_action.shortcut().toString() == "O"
     window.saved_action.trigger()

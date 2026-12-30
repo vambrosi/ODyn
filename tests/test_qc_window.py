@@ -37,6 +37,7 @@ def windows(app, tmp_path):
     opened = [
         McorWindow(
             "20260304/m1/e1",
+            1,
             tmp_path,
             [Run("test", tmp_path)],
             print,
@@ -70,6 +71,13 @@ def on_card(window) -> dict[str, str]:
     texts = [label.text() for label in window.help.rows.findChildren(QLabel)]
 
     return dict(zip(texts[::2], texts[1::2]))
+
+
+def test_the_title_has_the_group_before_the_experiment(windows):
+    assert [window.windowTitle() for window in windows] == [
+        "Motion correction: group 1, 20260304/m1/e1",
+        "ROIs: group 1, 20260304/m1/e1",
+    ]
 
 
 def test_the_buttons_both_windows_have_are_in_the_same_place(windows):

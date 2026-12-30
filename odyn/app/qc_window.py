@@ -23,8 +23,9 @@ from .bars import ShortcutsCard, button, foot, keys_of, side_bar
 
 class QcWindow(QWidget):
     """
-    A window called `title`, looking as the main window, that `closed` says is
-    closing. Each window of this kind:
+    The window for one part (`name`) of the QC of group `group_id`, with its
+    experiments in `label`, as its title says. It looks as the main window,
+    and `closed` fires as it closes. Each window of this kind:
 
     - adds its steps (`_add_step`), its `pages`, its tools (on `right`, and on
       `foot` what ends a step), and its keys of no button (`_add_key`);
@@ -35,11 +36,11 @@ class QcWindow(QWidget):
 
     closed = Signal()
 
-    def __init__(self, title: str, parent=None):
+    def __init__(self, name: str, group_id: int, label: str, parent=None):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(title)
+        self.setWindowTitle(f"{name}: group {group_id}, {label}")
         self.setStyleSheet(style.window_stylesheet())
 
         row = QHBoxLayout()

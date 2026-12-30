@@ -365,7 +365,8 @@ class McorWindow(QcWindow):
 
     def __init__(
         self,
-        title: str,
+        label: str,
+        group_id: int,
         folder: Path,
         runs: list[Run],
         status: Callable[[str], None],
@@ -381,7 +382,7 @@ class McorWindow(QcWindow):
         left_out: Collection[int] = (),
         parent=None,
     ):
-        super().__init__(f"Motion correction: {title}", parent)
+        super().__init__("Motion correction", group_id, label, parent)
         self.folder = folder
         self.status = status
         self.pick = pick
@@ -491,7 +492,7 @@ class McorWindow(QcWindow):
         self.grid.focus_changed.connect(self._draft_changed)
 
         if drafts:
-            status(f"Picked up your draft of {title}")
+            status(f"Picked up your draft of {label}")
 
     def _add_tools(self) -> None:
         """The tools of every step, and what ends each at the foot (`_enable`)."""

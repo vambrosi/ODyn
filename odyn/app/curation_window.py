@@ -436,7 +436,7 @@ class CurationWindow(QcWindow):
 
     def __init__(
         self,
-        title: str,
+        label: str,
         group_id: int,
         mean: Path,
         candidates: Path,
@@ -449,7 +449,7 @@ class CurationWindow(QcWindow):
         draft: None | dict = None,
         keep=None,
     ):
-        super().__init__(f"ROIs: {title}", parent)
+        super().__init__("ROIs", group_id, label, parent)
         self.group_id = int(group_id)
         self.mean, self.candidates = Path(mean), Path(candidates)
         self.draft = draft

@@ -1453,6 +1453,7 @@ class QcPane(QWidget):
 
         window = McorWindow(
             label,
+            group_id,
             self._local(row),
             runs,
             self.context.status.emit,
