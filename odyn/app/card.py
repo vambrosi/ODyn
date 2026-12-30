@@ -1,7 +1,7 @@
 """
 The card of one experiment or z-stack, to read and fill in: the notes on it, on
 its session and on its mouse, the fields of each, as the annotation registry has
-them, and how far it is in the pipeline.
+them, what its files say, and how far it is in the pipeline.
 """
 
 from __future__ import annotations
@@ -29,7 +29,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..browse import (
+    METADATA,
     MOUSE,
+    MOUSE_DATA,
     NAMES,
     SESSION,
     Pipeline,
@@ -49,7 +51,7 @@ from . import style
 from .bars import line
 from .context import Context
 from .forms import Form
-from .models import blank
+from .models import blank, show
 from .style import heading, text_style
 from .symbols import colored_icon
 
@@ -229,6 +231,41 @@ class Section(QWidget):
         self.more.setVisible(bool(rest))
 
 
+class ReadOnly(QWidget):
+    """What is known and cannot be changed here, by name, without the blanks."""
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.rows: list[tuple[QLabel, QLabel]] = []  # as many as were needed
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(style.LABEL_GAP_PX)
+        self.grid.setVerticalSpacing(style.ROW_SPACING_PX)
+        self.grid.setColumnStretch(1, 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(heading(title))
+        layout.addLayout(self.grid)
+
+    def set_values(self, values: Mapping[str, Any]) -> None:
+        said = [(name, show(value)) for name, value in values.items()]
+        said = [(name, text) for name, text in said if text]
+
+        for n in range(len(self.rows), len(said)):
+            self.rows.append((QLabel(), dim()))
+            self.rows[n][1].setWordWrap(True)
+
+            for column, label in enumerate(self.rows[n]):
+                self.grid.addWidget(label, n, column, Qt.AlignmentFlag.AlignTop)
+
+        for n, labels in enumerate(self.rows):
+            texts = said[n] if n < len(said) else ("", "")
+
+            for label, text in zip(labels, texts):
+                label.setText(text)
+                label.setHidden(n >= len(said))
+
+
 class ProgressList(QWidget):
     """
     The parts of the pipeline, each with its steps: an icon for how far it is,
@@ -328,7 +365,8 @@ class Card(QWidget):
     def __init__(self, context: Context, parent=None):
         super().__init__(parent)
         self.context = context
-        self.fields: dict[str, list[Field]] = {}  # by what they are about
+        self.known: dict[str, list[Field]] = {}  # by what they are about
+        self.fields: dict[str, list[Field]] = {}  # those to fill in
         self.sections: dict[str, Section] = {}
         self.key: None | tuple[str, int] = None  # the row shown, by kind and id
         self.row: Mapping[str, Any] = {}
@@ -370,9 +408,12 @@ class Card(QWidget):
         self.below = QVBoxLayout()
         self.below.setSpacing(style.SECTIONS_PX)
         layout.addLayout(self.below)
-        self.progress = ProgressList()
-        self.progress.hide()
-        layout.addWidget(self.progress)
+        self.metadata, self.progress = ReadOnly("Metadata"), ProgressList()
+
+        for part in (self.metadata, self.progress):
+            layout.addWidget(part)
+            part.hide()
+
         layout.addStretch(1)
 
         self.show_folder = QPushButton("Show folder")
@@ -435,11 +476,15 @@ class Card(QWidget):
         self, fields: dict[str, list[Field]], answers: dict[str, dict[str, list[str]]]
     ) -> None:
         """
-        What can be filled in about each kind of thing, and the `answers` given
-        before under each key, offered while one is typed.
+        What is known about each kind of thing, and the `answers` given before
+        under each key, offered while one is typed.
         """
-        if fields != self.fields:
-            self.fields = fields
+        if fields != self.known:
+            self.known = fields
+            self.fields = {
+                kind: [field for field in known if field.editable]
+                for kind, known in fields.items()
+            }
 
             for section in self.sections.values():
                 section.setParent(None)
@@ -447,7 +492,7 @@ class Card(QWidget):
 
             self.sections = {
                 kind: Section(
-                    title, [f for f in fields[kind] if f.key not in (NOTE, FLAG)]
+                    title, [f for f in self.fields[kind] if f.key not in (NOTE, FLAG)]
                 )
                 for kind, title in TITLES.items()
             }
@@ -504,6 +549,8 @@ class Card(QWidget):
         }
         self._type(stored)
         self.stored = self._typed()  # as the fields read them back
+        self.metadata.set_values(self._read_from_files())
+        self.metadata.show()
 
         if key in self.sent:
             sent = self.sent[key]
@@ -512,6 +559,19 @@ class Card(QWidget):
         self.show_folder.setEnabled(True)
         self.save_changes.setEnabled(not self.context.worker.read_only)
         self.reading.start()
+
+    def _read_from_files(self) -> dict[str, Any]:
+        """The metadata of the row, and the annotations that come from files."""
+        files = {name: said(self.row) for name, said in METADATA.items()}
+        annotated = {
+            field.prompt: annotation(self.row, target, field.key)
+            for target in self.targets
+            for field in self.known[target]
+            if not field.editable
+        }
+        mouse = {name: said(self.row) for name, said in MOUSE_DATA.items()}
+
+        return files | annotated | mouse
 
     def show_progress(self, pipeline: None | Pipeline) -> None:
         """How far the pipeline is on the experiment, if it has it."""

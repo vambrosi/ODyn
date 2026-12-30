@@ -444,6 +444,26 @@ def test_a_zstack_has_a_card_too(page):
     assert annotations(page) == [("zstack", 2, "z_landmark", "bubble")]
 
 
+def test_what_comes_from_the_files_is_on_the_card_to_read(page):
+    def read():
+        rows = [row for row in page.card.metadata.rows if not row[0].isHidden()]
+
+        return {name.text(): value.text() for name, value in rows}
+
+    pick(page, E1)
+    e1 = read()
+    assert (e1["Size (px)"], e1["Size (µm)"]) == ("1024 x 512", "1000 x 500")
+    assert e1["Laser power 920 nm (%)"] == "30"  # an annotation nobody types
+    assert e1["Mouse lines"] == "DAT-Cre (het), TIGRE2 (het)"
+    typed = page.card.sections["experiment"].form.rows
+    assert "laser_power_920" not in typed and "pmt_gain" in typed
+
+    # Only what a recording has: no slices in a loop, nor a group for a z-stack
+    pick(page, STACK)
+    assert read()["Slices"] == "61" and "Slices" not in e1
+    assert "Group" not in read() and "Mouse sex" not in read()
+
+
 def test_the_empty_fields_wait_behind_a_button(page):
     pick(page, E1)
     section = page.card.sections["experiment"]

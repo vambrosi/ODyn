@@ -225,11 +225,7 @@ class ExperimentsPane(QWidget):
         if self.card.typing():
             return
 
-        typed = {
-            kind: [field for field in fields if field.editable]
-            for kind, fields in self.fields.items()
-        }
-        self.card.set_fields(typed, self._answers())
+        self.card.set_fields(self.fields, self._answers())
 
         if self.table.selected in self.rows:
             self._show_card(self.table.selected)
