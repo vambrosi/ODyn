@@ -114,6 +114,19 @@ STEPS = in_order(
     ]
 )
 
+TITLES = {
+    "prepare": "Prepare",
+    "raw": "Raw check",
+    "sweep": "Tests",
+    "pick": "Pick",
+    "final": "Final correction",
+    "approve": "Final check",
+    "candidates": "Candidates",
+    "rois": "Curate ROIs",
+    "traces": "Traces",
+    "checked": "Check traces",
+}
+
 # What the status of an experiment says at each step, by how far the step is,
 # and once a part is over
 SAYS = {

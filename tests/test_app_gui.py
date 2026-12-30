@@ -2227,6 +2227,30 @@ def test_the_experiments_page_leads_to_the_mice(window, tmp_path):
     assert window.resting.text() == ""
 
 
+def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monkeypatch):
+    import gc
+
+    from odyn.qc import write_qc_summary
+
+    monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
+    db, group_id = a_tested_experiment(tmp_path / "data", user="tester")
+    page = window.experiments
+
+    # Building the view for the page would keep the database from it
+    window.show_page(page)
+    settle(window.context)
+    assert window.resting.text() == "1 recording of 1 mouse" and page.progress == {}
+
+    write_qc_summary(db)
+    del db
+    gc.collect()
+    page.refresh()
+    settle(window.context)
+    window.qc.everyone.setChecked(True)
+    settle(window.context)
+    assert page.progress[group_id].status == window.qc.experiments["status"].iloc[0]
+
+
 def test_closing_stops_for_what_was_typed(window, monkeypatch):
     monkeypatch.setattr(window.experiments, "let_go", lambda: False)
     assert not window.close() and window.isVisible()

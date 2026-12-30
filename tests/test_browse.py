@@ -1,6 +1,6 @@
 """
 Experiments and z-stacks joined with their session and mouse: one row each,
-and who wrote what about them.
+who wrote what about them, and how far the pipeline is on them.
 """
 
 from datetime import date
@@ -9,15 +9,20 @@ from generate_data import some_recordings
 
 from odyn import Database
 from odyn.browse import (
+    Pipeline,
     annotation,
     facts,
     flagged,
     mice,
     notes,
+    pipelines,
     recordings,
+    step_note,
     where,
     written,
 )
+from odyn.steps import STEPS
+from odyn.utils import show_day
 
 
 def annotate(db, target_type, target_id, **values):
@@ -116,3 +121,67 @@ def test_the_last_value_of_each_key_has_who_wrote_it(tmp_path):
     assert (note.value, note.user, note.called_at[:10]) == ("second", "ben", today)
     assert found["experiment"]["goal"].user == "ana"
     assert found["session"] == found["mouse"] == {}
+
+
+def test_each_experiment_has_the_steps_of_its_pipeline():
+    def job(group_id, step, state="finished", **more):
+        return {"group_id": group_id, "step": step, "state": state} | {
+            "pick_call_id": None,
+            **more,
+        }
+
+    summary = {
+        "tests": [
+            *[job(1, step) for step in ("prepare", "sweep")],
+            job(1, "final", pick_call_id=5),
+            *[job(2, step) for step in ("prepare", "sweep")],
+            job(3, "prepare", "running"),
+        ],
+        "raw_checks": {"1": {"call_id": 4, "excluded": [81]}},
+        "picks": {"1": {"call_id": 5, "user": "ben", "run": "s128"}},
+        "approvals": {
+            "1": {"call_id": 9, "user": "ana", "called_at": "2026-12-09 18:18:15"}
+        },
+        "segmentation": {
+            "1": {
+                "candidates": {"call_id": 10, "state": "done", "user": "ana"},
+                "rois": {"call_id": 7, "state": "done", "user": "eva", "count": 316}
+                | {"called_at": "2026-11-30 16:08:20"},
+            }
+        },
+    }
+    claimed = {(2, "raw"): {"user": "eva", "excluded": [1, 2]}}
+
+    found = pipelines(summary, claimed)
+
+    assert {group_id: one.status for group_id, one in found.items()} == {
+        1: "ready to curate",
+        2: "ready to pick",
+        3: "preparing",
+    }
+
+    def said(pipeline: Pipeline) -> dict:
+        about = {step.name: step_note(step, pipeline) for step in STEPS}
+
+        return {name: one for name, one in about.items() if one != ("", False)}
+
+    # Who did each, and what came out. The ROIs are older than the approval
+    assert said(found[1]) == {
+        "raw": ("1 excluded", False),
+        "pick": ("s128, ben", False),
+        "approve": (f"ana, {show_day('2026-12-09')}", False),
+        "rois": (f"316 ROIs, eva, {show_day('2026-11-30')}", True),
+    }
+    assert said(found[2]) == {
+        "raw": ("2 excluded, eva", False),
+        "pick": ("to do", False),
+    }
+    assert said(found[3]) == {"prepare": ("running", False)}
+
+    # A decision waiting for the cluster says so on its step
+    waiting = {(2, "pick"): {"user": "ben", "run": "s64"}}
+    assert step_note(STEPS[3], pipelines(summary, waiting)[2]) == (
+        "s64 picked by ben (waiting for cluster)",
+        False,
+    )
+    assert pipelines({"tests": []}) == {}

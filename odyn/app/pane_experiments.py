@@ -30,6 +30,7 @@ from ..browse import (
     EXPERIMENT,
     MOUSE,
     SESSION,
+    Pipeline,
     annotation,
     flagged,
     notes,
@@ -113,6 +114,7 @@ class ExperimentsPane(QWidget):
     and is only let go of when asked (`let_go`).
     """
 
+    progress_wanted = Signal()  # answered with `show_progress`
     mouse_wanted = Signal(int)
     counted = Signal(str)  # how many recordings the table has, in words
 
@@ -121,6 +123,7 @@ class ExperimentsPane(QWidget):
         self.context = context
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
         self.fields: dict[str, list[Field]] = {}
+        self.progress: dict[int, Pipeline] = {}  # by group
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search mice, goals, words in notes")
@@ -133,7 +136,7 @@ class ExperimentsPane(QWidget):
             box.currentTextChanged.connect(lambda _: self._show())
 
         again = QPushButton("Reload")
-        again.clicked.connect(self.reload)
+        again.clicked.connect(self.refresh)
         top = QHBoxLayout()
         top.setContentsMargins(8, 8, 8, 8)
         top.setSpacing(8)
@@ -161,9 +164,16 @@ class ExperimentsPane(QWidget):
         context.changed.connect(lambda: self.isVisible() and self.reload())
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        # Others write too. With nothing new, this is one look at the file
-        self.reload()
+        self.refresh()
         super().showEvent(event)
+
+    def refresh(self) -> None:
+        """
+        What others wrote since, and what the cluster did. With nothing new,
+        this is one look at the database file, and one at the QC view.
+        """
+        self.reload()
+        self.progress_wanted.emit()
 
     def reload(self) -> None:
         def load(db):
@@ -188,7 +198,26 @@ class ExperimentsPane(QWidget):
         self.card.set_fields(typed, self._answers())
 
         if self.table.selected in self.rows:
-            self.card.show_row(self.table.selected, self.rows[self.table.selected])
+            self._show_card(self.table.selected)
+
+    def show_progress(self, progress: dict[int, Pipeline]) -> None:
+        """Show how far each experiment is, by group (`browse.pipelines`)."""
+        self.progress = progress
+
+        if self.isVisible():
+            self._show()
+            self.card.show_progress(self._pipeline(self.card.key))
+
+    def _pipeline(self, key: None | tuple[str, int]) -> None | Pipeline:
+        """How far the experiment `key` is (`None` for a z-stack, or before any job)."""
+        if key not in self.rows or key[0] != EXPERIMENT:
+            return None
+
+        return self.progress.get(self.rows[key]["group_id"])
+
+    def _show_card(self, key: tuple[str, int]) -> None:
+        self.card.show_row(key, self.rows[key])
+        self.card.show_progress(self._pipeline(key))
 
     def _answers(self) -> dict[str, dict[str, list[str]]]:
         """The texts given before for each field, the most used first."""
@@ -214,6 +243,7 @@ class ExperimentsPane(QWidget):
             "Goal": _goal,
             "Depth goal": partial(annotation, target=EXPERIMENT, key="depth_goal"),
             "Obj": lambda row: f"{int(row['objective'])}x",
+            "QC": self._qc,
             "Notes": notes,
         }
 
@@ -236,7 +266,7 @@ class ExperimentsPane(QWidget):
         found = {
             key: row
             for key, row in self.rows.items()
-            if all(word in _words(row) for word in wanted)
+            if all(word in f"{_words(row)} {self._qc(row)}" for word in wanted)
         }
         cells, groups = self._cells(), {}
         flag = Mark(colored_icon("flag", "error"), text_color("error"))
@@ -259,6 +289,12 @@ class ExperimentsPane(QWidget):
         if self.isVisible():  # else it would be said of another page
             said = f"{len(found)} of {total}" if wanted else f"{total} of {of}"
             self.counted.emit(said)
+
+    def _qc(self, row: dict) -> str:
+        """Where the pipeline is on an experiment, in the words of the QC page."""
+        pipeline = self._pipeline((row["kind"], row["id"]))
+
+        return "" if pipeline is None else pipeline.status
 
     def _heading(self, row: dict) -> Any:
         grouping = self.grouping.currentText()
@@ -289,7 +325,7 @@ class ExperimentsPane(QWidget):
 
     def _pick(self, key: tuple[str, int]) -> None:
         if self.let_go():
-            self.card.show_row(key, self.rows[key])
+            self._show_card(key)
         else:
             self.table.select(self.card.key)
 

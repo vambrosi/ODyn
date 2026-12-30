@@ -59,7 +59,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QElapsedTimer, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
-from ..claims import STEPS, ClaimTaken, claim, pending_claims
+from ..browse import pipelines
+from ..claims import STEPS, ClaimTaken, claim, claims_of, pending_claims
 from ..cluster import ENDED, FINAL_STEP, PREPARE_STEP, SWEEP_STEP, send_request
 from ..groups import FULL_FOLDER
 from ..utils import get_user
@@ -235,18 +236,12 @@ def my_experiments(
     rows = []
 
     for group_id, jobs in tests.groupby("group_id", sort=False):
-        decided = _claims_of(group_id, claimed)
-        records = step_records(summary or {}, group_id, jobs)
+        decided = claims_of(group_id, claimed)
+        records = step_records(summary or {}, group_id, jobs, decided)
         check, pick, approval = (
             records[name][0] if records[name] else {} for name in DRAFT_STEPS
         )
         recorded = [one.get("call_id") for one in (check, pick, approval)]
-
-        # A raw check counts once claimed, so the steps after it open at once
-        if "raw" in decided and not decided["raw"].get("failed"):
-            check = {"state": DONE, **decided["raw"]}
-            records["raw"] = [check]
-
         states = progress(records)
         closed = [why_closed(name, states) for name in DRAFT_STEPS]
         opened = [step for step, why in enumerate(closed) if why is None]
@@ -518,17 +513,6 @@ def qc_view(
     return name, mine, missing, experiments, segmentation, cluster_line(summary)
 
 
-def _claims_of(
-    group_id: int, claimed: None | dict[tuple[int, str], dict]
-) -> dict[str, dict]:
-    """The decisions `claimed` for group `group_id`, by the name of the claim."""
-    return {
-        name: found
-        for (group, name), found in (claimed or {}).items()
-        if group == group_id
-    }
-
-
 def segmentation_rows(
     experiments: pd.DataFrame,
     summary: dict,
@@ -562,7 +546,7 @@ def segmentation_rows(
         states = progress(records)
         curatable = states["candidates"] == DONE
         rois = records["rois"][0] if curatable and states["rois"] == DONE else {}
-        decided = _claims_of(group_id, claimed)
+        decided = claims_of(group_id, claimed)
         waiting = {name: one for name, one in decided.items() if not one.get("failed")}
 
         first = str(row["path"]).split(", ")[0]
@@ -629,6 +613,7 @@ class QcPane(QWidget):
     """
 
     restored = Signal(object)
+    viewed = Signal(object)  # how far each experiment is (`browse.pipelines`)
 
     def __init__(self, context: Context, parent=None):
         super().__init__(parent)
@@ -843,12 +828,13 @@ class QcPane(QWidget):
 
         return view
 
-    def reload(self) -> None:
+    def reload(self, build: bool = True) -> None:
         """
         Show the view again: read the view file when it changed since the last
         look (one round trip when not), and the queue; then pick this user's
         rows and check the downloads here. Off the database thread, which the
-        page needs only to build the view itself (see `_build_here`).
+        page needs only to build the view itself (see `_build_here`), and not
+        without `build`.
         """
         user = self.context.user
         self.loading += 1
@@ -873,18 +859,22 @@ class QcPane(QWidget):
             claimed = pending_claims(main, project)
 
             if read is None:  # no view yet, or of another version
-                return None, queue, None
+                return None, queue, None, None
 
-            return read, queue, qc_view(read, main, user, everyone, base, claimed)
+            view = qc_view(read, main, user, everyone, base, claimed)
+
+            return read, queue, view, pipelines(read, claimed)
 
         def loaded(result):
             if loading != self.loading:  # a later reload is on its way
                 return
 
-            read, queue, view = result
+            read, queue, view, steps = result
 
             if read is None:
-                self._build_here(queue, user, everyone, base)
+                if build:
+                    self._build_here(queue, user, everyone, base)
+
                 return
 
             if read is not self.summary:
@@ -892,6 +882,7 @@ class QcPane(QWidget):
                 self.stamp = self._stamp()
 
             self._fill(view, queue, everyone, user)
+            self.viewed.emit(steps)
 
         self._background(load, loaded)
 
@@ -908,16 +899,18 @@ class QcPane(QWidget):
         def build(db):
             summary = qc_summary(db)
             claimed = pending_claims(main, db.project)
+            view = qc_view(summary, main, user, everyone, base, claimed)
 
-            return summary, qc_view(summary, main, user, everyone, base, claimed)
+            return summary, view, pipelines(summary, claimed)
 
         def built(result):
             if loading != self.loading:
                 return
 
-            self.summary, view = result
+            self.summary, view, steps = result
             self.stamp = None  # the cluster view is read again when it changes
             self._fill(view, queue, everyone, user)
+            self.viewed.emit(steps)
 
         self.context.run(build, built, "build the QC view")
 

@@ -30,6 +30,7 @@ from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
 from odyn.app.worker import DatabaseWorker  # noqa: E402
+from odyn.browse import pipelines  # noqa: E402
 from odyn.utils import show_day  # noqa: E402
 
 E1, E2, OTHER = ("experiment", 1), ("experiment", 2), ("experiment", 3)
@@ -364,7 +365,7 @@ def test_what_was_typed_is_not_lost_without_asking(page, monkeypatch):
     assert not page.let_go()  # as when the app closes
 
     # Others write, and the page is shown again: the text stays
-    page.reload()
+    page.refresh()
     settle(page)
     assert card.notes[0].box.toPlainText() == "woke up"
 
@@ -400,6 +401,53 @@ def test_what_could_not_be_saved_is_still_there(page, monkeypatch):
     page.card.save()
     settle(page)
     assert annotations(page) == [("experiment", 2, "note", "woke up")]
+
+
+def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
+    done = {"state": "finished", "pick_call_id": None}
+    summary = {
+        "tests": [
+            {"group_id": 1, "step": step} | done for step in ("prepare", "sweep")
+        ],
+        "raw_checks": {"1": {"call_id": 4, "excluded": [81]}},
+    }
+
+    def steps():
+        return [row["QC"] for row in rows_of(page.table)]
+
+    pick(page, E1)
+    assert page.card.progress.isHidden() and not any(steps())
+
+    page.show_progress(pipelines(summary))
+    assert steps() == ["", "", "", "", "ready to pick"]
+    said = {name: note.text() for name, (_, note) in page.card.progress.rows.items()}
+    assert said["raw"] == "1 excluded" and said["pick"] == "to do"
+    assert not page.card.progress.isHidden()
+    assert page.card.progress.steps["segmentation"].isHidden()  # not there yet
+
+    page.search.setText("ready to pick")
+    assert page.counts[-1] == "1 of 5 recordings"
+    page.search.clear()
+    pick(page, STACK)  # which has none
+    assert page.card.progress.isHidden()
+
+    # What was done before something else changed says so
+    old = {
+        "picks": {"1": {"call_id": 5, "user": "ana", "run": "rigid"}},
+        "approvals": {"1": {"call_id": 9, "user": "ana", "called_at": "2026-01-04"}},
+        "segmentation": {
+            "1": {
+                "candidates": {"call_id": 10, "state": "done"},
+                "rois": {"call_id": 7, "state": "done", "user": "eva", "count": 3},
+            }
+        },
+    }
+    progress = page.card.progress
+    page.show_progress(pipelines(summary | old))
+    pick(page, E1)
+    assert progress.parts["motion correction"][1].text() == "approved"
+    assert progress.parts["segmentation"][1].text() == "out of date"
+    assert progress.rows["rois"][1].text() == "3 ROIs, eva"
 
 
 def test_a_read_only_database_is_only_read(page):

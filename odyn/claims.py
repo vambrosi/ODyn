@@ -128,6 +128,17 @@ def pending_claims(
     return found
 
 
+def claims_of(
+    group_id: int, claimed: None | dict[tuple[int, str], dict]
+) -> dict[str, dict]:
+    """Those of `claimed` (`pending_claims`) about group `group_id`, by step."""
+    return {
+        step: found
+        for (group, step), found in (claimed or {}).items()
+        if group == group_id
+    }
+
+
 def _read(path: Path) -> None | dict:
     """A claim with its `at`, or `None` while it is being written (or gone)."""
     try:

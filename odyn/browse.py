@@ -23,6 +23,26 @@ from typing import Any, NamedTuple
 
 import pandas as pd
 
+from .claims import claims_of
+from .qc import step_records
+from .steps import (
+    CLAIMED,
+    DONE,
+    FINISHED_STATES,
+    MCOR,
+    OPEN,
+    REFUSED,
+    RUNNING,
+    SEGMENTATION,
+    STOPPED,
+    Decision,
+    Step,
+    claim_status,
+    progress,
+    status,
+)
+from .utils import show_day
+
 # What an annotation of a row is about: the row itself, its session or its mouse
 EXPERIMENT, ZSTACK, SESSION, MOUSE = "experiment", "zstack", "session", "mouse"
 
@@ -216,3 +236,80 @@ def notes(row: Mapping[str, Any]) -> str:
 def flagged(row: Mapping[str, Any]) -> bool:
     """Whether a row of `recordings` or its session has a flag."""
     return any(annotation(row, of, "flag") is True for of in (EXPERIMENT, SESSION))
+
+
+# What is said of a step with nothing to show for it yet
+NOT_YET = {OPEN: "to do", RUNNING: "running", STOPPED: "stopped"}
+
+
+class Pipeline(NamedTuple):
+    """
+    How far the pipeline is on an experiment: the `status` in the part it is at,
+    and in all `parts` (none before the part is reached), the `states` of its
+    steps (`steps.progress`), their last `records`, and the decisions `claimed`
+    and not recorded yet, by name.
+    """
+
+    status: str
+    parts: dict[str, str]
+    states: dict[str, str]
+    records: dict[str, list[dict]]
+    claimed: dict[str, dict]
+
+
+def pipelines(
+    summary: dict, claimed: None | dict[tuple[int, str], dict] = None
+) -> dict[int, Pipeline]:
+    """
+    The `Pipeline` of each group with a job, from the QC view `summary`
+    (`qc.read_qc_summary`) and the decisions `claimed` (`claims.pending_claims`).
+    """
+    tests = pd.DataFrame(summary["tests"])
+    found = {}
+
+    for group_id, jobs in tests.groupby("group_id") if len(tests) else ():
+        decided = claims_of(int(group_id), claimed)
+        records = step_records(summary, int(group_id), jobs, decided)
+        states = progress(records)
+        run = records["pick"][0].get("run", "") if records["pick"] else ""
+        reached = (MCOR, SEGMENTATION) if states["approve"] == DONE else (MCOR,)
+        parts = {
+            part: claim_status(part, decided) or status(part, states, run)
+            for part in reached
+        }
+        said = parts[reached[-1]]
+        parts = {SEGMENTATION: ""} | parts
+        found[int(group_id)] = Pipeline(said, parts, states, records, decided)
+
+    return found
+
+
+def step_note(step: Step, pipeline: Pipeline) -> tuple[str, bool]:
+    """
+    What is known of a step on an experiment (what came out of it, who did it and
+    when, or that it is waiting), and whether it is out of date: done, and then a
+    step before it done again.
+    """
+    name, state, records = step.name, pipeline.states[step.name], pipeline.records
+    claim = (step.claim or name) if isinstance(step, Decision) else ""
+    waiting = pipeline.claimed.get(claim)
+
+    if waiting is not None and claim in CLAIMED:
+        words = REFUSED if waiting.get("failed") else CLAIMED
+
+        return words[claim].format(**waiting), False
+
+    last = records[name][0] if records[name] else {}
+    before = step.after if step.newer_than is None else step.newer_than
+    old = state != DONE and all(records[one] for one in before)
+
+    if last.get("state") not in FINISHED_STATES or not (state == DONE or old):
+        return NOT_YET.get(state, ""), False
+
+    said = [str(last["run"])] if last.get("run") else []
+    said += [f"{last['count']} ROIs"] if "count" in last else []
+    said += [f"{len(last['excluded'])} excluded"] if last.get("excluded") else []
+    said += [str(last["user"])] if claim and "user" in last else []
+    said += [show_day(last["called_at"])] if "called_at" in last else []
+
+    return ", ".join(said), old

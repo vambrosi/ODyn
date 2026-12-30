@@ -562,12 +562,17 @@ def read_qc_summary(main_folder: str | Path, project: None | str = None) -> None
 
 
 def step_records(
-    summary: dict, group_id: int, jobs: None | pd.DataFrame = None
+    summary: dict,
+    group_id: int,
+    jobs: None | pd.DataFrame = None,
+    decided: None | dict[str, dict] = None,
 ) -> dict[str, list[dict]]:
     """
     The last records of each step of group `group_id`, which say how far it is
     (`steps.progress`), from the QC view `summary` and the `jobs` of the group
-    (its rows of `my_tests`; without them, as if none was sent).
+    (its rows of `my_tests`; without them, as if none was sent). A raw check
+    among the claims `decided`, by name, counts as recorded, so that the steps
+    after it open at once.
     """
     pick, raw, approval, made = (
         (summary.get(name) or {}).get(str(group_id))
@@ -575,6 +580,8 @@ def step_records(
     )
     made = made or {}
     ended = made.get("jobs", {})
+    claimed = (decided or {}).get("raw", {"failed": "none"})
+    raw = raw if claimed.get("failed") else {**(raw or {}), **claimed}
     sent = [] if jobs is None else jobs[["step", "state", "pick_call_id"]].to_numpy()
     states = {name: [s for step, s, _ in sent if step == name] for name in STEPS}
 

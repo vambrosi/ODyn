@@ -1,7 +1,7 @@
 """
 The card of one experiment or z-stack, to read and fill in: the notes on it, on
-its session and on its mouse, and the fields of each, as the annotation
-registry has them.
+its session and on its mouse, the fields of each, as the annotation registry has
+them, and how far it is in the pipeline.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from PySide6.QtGui import QDesktopServices, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCompleter,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,16 +33,21 @@ from ..browse import (
     MOUSE,
     SESSION,
     ZSTACK,
+    Pipeline,
     Written,
     acquisition_count,
     annotation,
     facts,
+    step_note,
     where,
     written,
 )
 from ..drafts.fields import TEXT, Field
+from ..steps import CLOSED, DONE, OPEN, RUNNING, STEPS, STOPPED
+from ..steps import TITLES as STEP_TITLES
 from ..utils import show_day
 from . import style
+from .bars import line
 from .context import Context
 from .forms import Form
 from .models import blank
@@ -62,7 +68,7 @@ NOTE, FLAG = "note", "flag"
 # The fields always shown; the empty ones after them wait behind a button
 FIRST_FIELDS = 6
 
-ICON_PX = 17
+SMALL_ICON_PX, ICON_PX = 17, 20
 
 # Who wrote what is read once a row has been shown for this long, so that going
 # down the table does not queue a read of the database for each row
@@ -126,7 +132,7 @@ class NoteRow(QWidget):
         self.flag = QToolButton()
         self.flag.setObjectName("flag")
         self.flag.setCheckable(True)
-        self.flag.setIconSize(QSize(ICON_PX, ICON_PX))
+        self.flag.setIconSize(QSize(SMALL_ICON_PX, SMALL_ICON_PX))
         self.flag.setStatusTip("Mark that something went wrong")
         self.flag.toggled.connect(self._show_flag)
         self.box = NoteBox()
@@ -229,6 +235,84 @@ class Section(QWidget):
         self.more.setVisible(bool(rest))
 
 
+class ProgressList(QWidget):
+    """
+    The parts of the pipeline, each with its steps: an icon for how far it is,
+    and what is known of it.
+    """
+
+    # The icons of a part and of a step in each state, and their color
+    MARKS = {
+        DONE: ("done", "step-done", "ok"),
+        OPEN: ("open", "step-open", "info"),
+        RUNNING: ("running", "step-running", "computed"),
+        STOPPED: ("stopped", "step-stopped", "error"),
+        CLOSED: ("closed", "step-closed", "computed"),
+        "old": ("old", "step-old", "warning"),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.parts: dict[str, tuple[QLabel, QLabel]] = {}  # the icon and the status
+        self.rows: dict[str, tuple[QLabel, QLabel]] = {}  # the icon and the note
+        self.steps: dict[str, QWidget] = {}  # those of a part
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(heading("Progress"))
+
+        for part in dict.fromkeys(step.part for step in STEPS):
+            self.parts[part] = QLabel(), dim()
+            layout.addWidget(line())
+            top = QHBoxLayout()
+            top.setSpacing(10)
+            top.addWidget(self.parts[part][0])
+            top.addWidget(heading(part.capitalize()), 1)
+            top.addWidget(self.parts[part][1])
+            layout.addLayout(top)
+            self.steps[part] = QWidget()
+            grid = QGridLayout(self.steps[part])
+            grid.setContentsMargins(ICON_PX + 10, 0, 0, 0)
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(5)
+            grid.setColumnMinimumWidth(1, 100)
+            grid.setColumnStretch(2, 1)
+            layout.addWidget(self.steps[part])
+
+            for n, step in enumerate(step for step in STEPS if step.part == part):
+                self.rows[step.name] = QLabel(), dim()
+                mark, note = self.rows[step.name]
+                note.setWordWrap(True)
+                grid.addWidget(mark, n, 0, Qt.AlignmentFlag.AlignTop)
+                grid.addWidget(QLabel(STEP_TITLES[step.name]), n, 1)
+                grid.addWidget(note, n, 2)
+
+    def show_steps(self, pipeline: Pipeline) -> None:
+        for part, labels in self.parts.items():
+            states = {}
+
+            for step in STEPS:
+                if step.part == part:
+                    text, old = step_note(step, pipeline)
+                    states[step.name] = "old" if old else pipeline.states[step.name]
+                    self._say(self.rows[step.name], states[step.name], text)
+
+            # A part is where its first step not done is
+            now = next((state for state in states.values() if state != DONE), DONE)
+            text = "out of date" if now == "old" else pipeline.parts[part]
+            self._say(labels, now, text, big=True)
+            self.steps[part].setHidden(set(states.values()) == {CLOSED})
+
+    def _say(self, labels: tuple, state: str, text: str, big: bool = False) -> None:
+        """Show how far a step is, or (`big`) a part, and what is known of it."""
+        mark, note = labels
+        part, step, color = self.MARKS[state]
+        symbol, size = (part, ICON_PX) if big else (step, SMALL_ICON_PX)
+        mark.setPixmap(colored_icon(symbol, color).pixmap(size))
+        note.setText(text)
+        note.setStyleSheet(text_style("warning" if state == "old" else "computed"))
+
+
 class Card(QWidget):
     """
     One row of `browse.recordings`, by `show_row`: at once, from the row, and
@@ -261,7 +345,7 @@ class Card(QWidget):
         self.title = heading("Pick a row in the table", "path")
         self.title.linkActivated.connect(self.followed)
         mark, word = QLabel(), QLabel("Flagged")
-        mark.setPixmap(colored_icon("flag", "error").pixmap(ICON_PX))
+        mark.setPixmap(colored_icon("flag", "error").pixmap(SMALL_ICON_PX))
         word.setStyleSheet(f"{text_style('error')} font-weight: 500;")
         self.flag = QWidget()
         side = QHBoxLayout(self.flag)
@@ -288,6 +372,9 @@ class Card(QWidget):
         self.below = QVBoxLayout()
         self.below.setSpacing(style.SECTIONS_PX)
         layout.addLayout(self.below)
+        self.progress = ProgressList()
+        self.progress.hide()
+        layout.addWidget(self.progress)
         layout.addStretch(1)
 
         self.show_folder = QPushButton("Show folder")
@@ -427,6 +514,13 @@ class Card(QWidget):
         self.show_folder.setEnabled(True)
         self.save_changes.setEnabled(not self.context.worker.read_only)
         self.reading.start()
+
+    def show_progress(self, pipeline: None | Pipeline) -> None:
+        """How far the pipeline is on the experiment, if it has it."""
+        self.progress.setVisible(pipeline is not None)
+
+        if pipeline is not None:
+            self.progress.show_steps(pipeline)
 
     def _type(self, values: dict[str, dict[str, Any]]) -> None:
         """Fill in the notes and the fields of each target."""
