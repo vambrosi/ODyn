@@ -1,11 +1,12 @@
 """
 A pandas DataFrame shown as a Qt table.
 
-`FrameModel` is read-only: the tables are what the database holds, and
-changing them goes through the `Database` methods, never through a cell.
-A click on a column's header sorts by it (`sortable`); `source_row` turns a
-row of the view back into the row of the frame it shows. The rows selected
-stay selected through a sort, and through a new frame with `keep_selection`.
+`frame_table` is the table, and `FrameModel` what it shows. It is read-only:
+the tables are what the database holds, and changing them goes through the
+`Database` methods, never through a cell. A click on a column's header sorts by
+it (`sortable`); `source_row` turns a row of the view back into the row of the
+frame it shows. The rows selected stay selected through a sort, and through a
+new frame with `keep_selection`.
 """
 
 from __future__ import annotations
@@ -27,12 +28,50 @@ from PySide6.QtCore import (
     QModelIndex,
     Qt,
 )
+from PySide6.QtWidgets import QHeaderView, QTableView
+
+from .style import TABLE_ROW_PX
+
+
+def frame_table(framed: bool = False) -> QTableView:
+    """
+    A table of a DataFrame, whose rows are selected one at a time. With no
+    frame around it unless `framed`, as it meets the lines of the page.
+    """
+    view = QTableView()
+    view.setObjectName("" if framed else "registryTable")
+    view.setModel(FrameModel())
+    view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+    view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+    view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+    plain_rows(view)
+    fit_columns(view)
+    sortable(view)
+
+    return view
+
+
+def plain_rows(view: QTableView) -> None:
+    """Rows of one height with no numbers and no grid (`style` has the rest)."""
+    view.setShowGrid(False)
+    view.setWordWrap(False)
+    view.verticalHeader().hide()
+    view.verticalHeader().setMinimumSectionSize(TABLE_ROW_PX)
+    view.verticalHeader().setDefaultSectionSize(TABLE_ROW_PX)
+    header = view.horizontalHeader()
+    header.setFont(view.font())  # a Mac has a smaller one
+    header.setHighlightSections(False)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    header.setStretchLastSection(True)
+    header.setDefaultAlignment(
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+    )
 
 
 class FrameModel(QAbstractTableModel):
     """
     A DataFrame as a table, with the index as its first column, unless it is
-    only the rows' order (unnamed 0, 1, 2...), which the row numbers show.
+    only the order of the rows (unnamed 0, 1, 2...).
     """
 
     def __init__(self, frame: None | pd.DataFrame = None, parent=None):
@@ -135,10 +174,6 @@ class FrameModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             text = show(value)
             return text if len(text) > 40 else None
-
-        if role == Qt.ItemDataRole.TextAlignmentRole:
-            # Top-left, so a wrapped cell starts beside its neighbors
-            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
         return None
 

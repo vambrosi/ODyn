@@ -1690,7 +1690,8 @@ class TracesPage(QWidget):
         """
         bar = QWidget()
         row = QHBoxLayout(bar)
-        row.setContentsMargins(0, 0, 8, 6)
+        row.setContentsMargins(0, 0, 0, 6)
+        row.setSpacing(6)  # a Mac has more, and the window would be too wide
         self.condition = QComboBox()
         self.condition.currentIndexChanged.connect(self._condition_changed)
         self.odor = QComboBox()

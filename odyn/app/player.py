@@ -558,6 +558,7 @@ class VideoGrid(QWidget):
         self.area.setWidgetResizable(True)
         self.holder = QWidget()
         self.layout_grid = QGridLayout(self.holder)
+        self.layout_grid.setContentsMargins(0, 0, 0, 0)
         self.layout_grid.setSpacing(4)
         self.area.setWidget(self.holder)
 

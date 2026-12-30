@@ -19,8 +19,11 @@ from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from . import style
-from .bars import ShortcutsCard, button, foot, keys_of, side_bar
+from .bars import ShortcutsCard, button, foot, keys_of, line, side_bar
 from .notes import Note, NotesPanel
+
+# The room around a page, from the lines beside it
+PAGE_MARGINS = (8, 8, 8, 8)
 
 
 class QcWindow(QWidget):
@@ -51,14 +54,18 @@ class QcWindow(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         self.left = side_bar("Steps", row)
+        row.addWidget(line(vertical=True))
         self.pages = QStackedWidget()
+        self.pages.setContentsMargins(*PAGE_MARGINS)
         row.addWidget(self.pages, stretch=1)
         self.notes = NotesPanel()
         row.addWidget(self.notes)
+        row.addWidget(line(vertical=True))
         self.right = side_bar("Tools", row)
         self.foot = foot(self.right)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         layout.addLayout(row, stretch=1)
         self.resize(1300, 850)
 

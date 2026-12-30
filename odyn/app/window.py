@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from ..utils import logger
 from . import style
-from .bars import button, foot, side_bar
+from .bars import button, foot, line, side_bar
 from .cache import cache_folder, cache_size, human_size
 from .context import Context
 from ..drafts.draft import FOLDER_OF, Draft, drafts_folder
@@ -51,19 +51,6 @@ from .worker import DatabaseWorker
 
 # How long a message from the app (not a hovered button) stays on the bar
 STATUS_MS = 8000
-
-
-def line(vertical: bool) -> QFrame:
-    """A 1 px division in the window's line color (see `style`)."""
-    frame = QFrame()
-    frame.setObjectName("line")
-
-    if vertical:
-        frame.setFixedWidth(1)
-    else:
-        frame.setFixedHeight(1)
-
-    return frame
 
 
 class PageStack(QStackedWidget):

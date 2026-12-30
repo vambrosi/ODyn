@@ -14,12 +14,12 @@ from typing import NamedTuple
 import pandas as pd
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QScrollArea
+from PySide6.QtWidgets import QLabel, QScrollArea, QVBoxLayout, QWidget
 
+from ..utils import show_day
 from . import style
 
-PANEL_PX = 260
-MARGIN_PX = 14
+PANEL_PX = 280
 
 # One query through the index of the annotations, as over a network the whole
 # tables take a hundred times the round trips. The table keeps the older values
@@ -85,7 +85,7 @@ def read_notes(db, group_id: int) -> list[Note]:
             if not pd.isna(row.value) and row.value
         }
         last = max(written.values(), key=lambda row: row.latest, default=None)
-        by = "" if last is None else f"{last.user}, {last.called_at[:10]}"
+        by = "" if last is None else f"{last.user}, {show_day(last.called_at)}"
         text = str(written["note"].value) if "note" in written else ""
         notes.append(Note(title, by, "flag" in written, text))
 
@@ -99,35 +99,42 @@ class NotesPanel(QScrollArea):
         super().__init__(parent)
         self.shown: None | list[Note] = None
         self.text = QLabel("Not read yet")
-        self.text.setMargin(MARGIN_PX)
         self.text.setWordWrap(True)
-        self.text.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        holder = QWidget()
+        layout = QVBoxLayout(holder)
+        layout.setContentsMargins(*style.SIDE_MARGINS)
+        layout.addWidget(style.heading("Notes", "title"))
+        layout.addWidget(self.text)
+        layout.addStretch(1)
         self.setObjectName("notes")
         self.setFixedWidth(PANEL_PX)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # the arrows are the window's
         self.setWidgetResizable(True)
-        self.setWidget(self.text)
+        self.setWidget(holder)
         self.hide()
 
     def show_notes(self, notes: list[Note]) -> None:
-        """Show `notes`, each under what it is about."""
+        """Show `notes`, each under what it is about, who wrote it and when."""
         self.shown = notes
         dim, red = style.text_style("computed"), style.text_style("error")
+        # With one experiment, the title of the window says which
+        alone = sum(note.title.startswith("Experiment") for note in notes) < 2
         parts = []
 
         for note in notes:
-            lines = [
-                f"<b>{escape(note.title)}</b>",
-                f'<span style="{dim}">{escape(note.by) or "none"}</span>',
-            ]
-
-            if note.flagged:
-                lines.append(f'<b style="{red}">Flagged</b>')
+            title = note.title.split()[0] if alone and "/" in note.title else note.title
+            flag = f'&nbsp; <b style="{red}">Flagged</b>' if note.flagged else ""
+            parts.append(
+                '<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="margin-top: 14px"><tr><td><b>{escape(title)}</b>{flag}</td>'
+                f'<td align="right" style="{dim}">{escape(note.by) or "none"}</td>'
+                "</tr></table>"
+            )
 
             if note.text:
-                lines.append(escape(note.text).replace("\n", "<br>"))
-
-            parts.append(f'<p style="margin: 0 0 14px 0">{"<br>".join(lines)}</p>')
+                text = escape(note.text.strip()).replace("\n", "<br>")
+                lines = f"margin: 0; line-height: {style.LINE_HEIGHT}%"
+                parts.append(f'<p style="{lines}">{text}</p>')
 
         self.text.setText("".join(parts))

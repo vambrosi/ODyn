@@ -624,7 +624,7 @@ class CurationWindow(QcWindow):
         """Under the image, for all cells: the threshold and the area range."""
         bar = QWidget()
         row = QHBoxLayout(bar)
-        row.setContentsMargins(0, 6, 8, 0)
+        row.setContentsMargins(0, 6, 0, 0)
 
         row.addWidget(QLabel("Threshold"))
         row.addWidget(self._small("smaller cells"))
@@ -670,7 +670,7 @@ class CurationWindow(QcWindow):
     def _status(self) -> QHBoxLayout:
         """What the last click did, or what went wrong; the counts."""
         row = QHBoxLayout()
-        row.setContentsMargins(0, 2, 8, 0)
+        row.setContentsMargins(0, 2, 0, 0)
         row.addWidget(self.line, stretch=1)
         self.counts = QLabel("")
         self.counts.setStyleSheet(style.text_style("computed"))

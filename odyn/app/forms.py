@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -41,7 +42,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .style import ROW_SPACING_PX, required_label, text_style
+from .models import plain_rows
+from .style import (
+    FIELD_PX,
+    LABEL_GAP_PX,
+    ROW_SPACING_PX,
+    heading,
+    required_label,
+    text_style,
+)
 from ..recipes import block_timing, solvent_volume_ml, vial_recipe
 from ..drafts.fields import BOOLEAN, ENUM, LONG_TEXT, Field
 from ..utils import number_spans
@@ -73,6 +82,51 @@ class WheelGuard(QObject):
             QApplication.sendEvent(area.viewport(), event.clone())
 
         return True  # the box itself never sees it
+
+
+class Rows(QFormLayout):
+    """
+    The rows of a form, the same on every system: names at the left, each level
+    with the text of its field, and the fields as wide as there is room for.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setFieldGrowthPolicy(self.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.setRowWrapPolicy(self.RowWrapPolicy.DontWrapRows)
+        self.setHorizontalSpacing(LABEL_GAP_PX)
+        self.setVerticalSpacing(ROW_SPACING_PX)
+
+    def addRow(self, label: str | QLabel, field: QWidget) -> None:  # noqa: N802
+        self.insertRow(self.rowCount(), label, field)
+
+    def insertRow(  # noqa: N802 (Qt's name)
+        self, at: int, label: str | QLabel, field: QWidget
+    ) -> None:
+        label = QLabel(label) if isinstance(label, str) else label
+        # Qt gives a name 7/4 of its height, so this is what centers it
+        label.setMinimumHeight(math.ceil(FIELD_PX * 4 / 7))
+        super().insertRow(at, label, field)
+
+    def add_wide(self, field: QWidget) -> None:
+        """A row with no name, across the form."""
+        super().insertRow(self.rowCount(), field)
+
+
+def section(title: str, layout: QLayout, first: bool = False) -> QGroupBox:
+    """
+    A section of a page: its name over what is in `layout`, and a line over
+    the name unless it is the `first` one.
+    """
+    box = QGroupBox(title)
+    box.setObjectName("first" if first else "")
+    layout.setContentsMargins(0, 0, 0, 0)
+    box.setLayout(layout)
+
+    return box
 
 
 class FieldRow(QWidget):
@@ -219,9 +273,7 @@ class Form(QWidget):
         super().__init__(parent)
         self.rows: dict[str, FieldRow] = {}
 
-        layout = QFormLayout(self)
-        layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        layout.setVerticalSpacing(ROW_SPACING_PX)
+        layout = Rows(self)
 
         for field in fields:
             row = FieldRow(field)
@@ -267,7 +319,7 @@ class FormRows:
 
     def __init__(
         self,
-        form: QFormLayout,
+        form: Rows,
         title: str,
         none_text: str = "none",
         header: None | QWidget = None,
@@ -288,7 +340,7 @@ class FormRows:
         """A row below the list's last one (or its header, or "none" row)."""
         last = self.rows[-1] if self.rows else (self.header or self.none)
         at = self.form.getWidgetPosition(last)[0] + 1
-        self.form.insertRow(at, QLabel(), row)  # (text "" would give no label)
+        self.form.insertRow(at, "", row)
         self.rows.append(row)
         self._relabel()
 
@@ -444,11 +496,7 @@ class RecipeForm(QGroupBox):
         self.total_sccm = _spin(1, 100000, 1500, 0)
         self.total_volume = _spin(0.01, 1000, 5, 2)
 
-        self.form = QFormLayout()
-        self.form.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
-        )
-        self.form.setVerticalSpacing(ROW_SPACING_PX)
+        self.form = Rows()
         self.form.addRow("Position", self.position)
         self.form.addRow("Odor", self.delivered)
         self.form.addRow("Vial flow (sccm)", self.vial_sccm)
@@ -468,6 +516,7 @@ class RecipeForm(QGroupBox):
         foot.addWidget(self.remove)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(self.form)
         layout.addLayout(foot)
 
@@ -605,14 +654,12 @@ class RecipeForm(QGroupBox):
         return vial
 
 
-def _heading(form: QFormLayout, text: str) -> None:
-    """
-    A section title in the label column, so it lines up with the labels
-    below it (a row that spans both columns would sit at the left edge).
-    """
-    label = QLabel(text)
-    label.setStyleSheet("font-weight: bold; margin-top: 6px;")
+def _heading(form: Rows, text: str) -> None:
+    """The name of the rows below it."""
+    label = heading(text)
+    label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
     form.addRow(label, QWidget())
+    label.setMinimumHeight(FIELD_PX - ROW_SPACING_PX)
 
 
 def shown_value(text: str = "", kind: None | str = "computed") -> QLineEdit:
@@ -674,8 +721,8 @@ class TimingForm(QGroupBox):
 
     def __init__(self, parent=None):
         super().__init__("Quick maths", parent)
-        form = QFormLayout(self)
-        form.setVerticalSpacing(ROW_SPACING_PX)
+        self.setObjectName("column")
+        form = Rows(self)
 
         self.inputs: dict[str, QDoubleSpinBox] = {}
         self.outputs: dict[str, QLineEdit] = {}
@@ -727,8 +774,7 @@ class TimingForm(QGroupBox):
         self.overrun.setStyleSheet(text_style("error"))
         self.overrun.setWordWrap(True)
         self.overrun.setVisible(False)
-        form.addRow(self.overrun)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        form.add_wide(self.overrun)
 
         _heading(form, "ScanImage")
         self.frame_rate = _spin(0.01, 1000, 12.86, 3)
@@ -833,8 +879,8 @@ class GrabTimingForm(QGroupBox):
 
     def __init__(self, parent=None):
         super().__init__("Quick maths", parent)
-        form = QFormLayout(self)
-        form.setVerticalSpacing(ROW_SPACING_PX)
+        self.setObjectName("column")
+        form = Rows(self)
         row_px = _spin(0, 1, 0).sizeHint().height()
 
         _heading(form, "Wants")
@@ -938,13 +984,12 @@ class PanelPicker(QWidget):
 
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
-        self.table.verticalHeader().setVisible(False)
+        plain_rows(self.table)
         self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
-        self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self._box_toggled)
         # The page scrolls, the table does not: it grows to show every row
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1030,7 +1075,6 @@ class PanelPicker(QWidget):
                 self._rows.append(int(vial_id))
 
         self.table.blockSignals(False)
-        self.table.resizeRowsToContents()
         self._fit_height()
         self._show_expired()
 

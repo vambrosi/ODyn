@@ -76,7 +76,7 @@ from ..groups import (
 )
 from ..mcor_sweep import run_numbers
 from ..qc import TEST_NUMBERS, test_numbers
-from .bars import button, tip
+from .bars import button, line, tip
 from .cache import DRAFT_DELAY_MS
 from .player import Video, VideoGrid
 from .plots import RAW_COLOR, Series, ShiftPlots, read_summary, run_color
@@ -410,8 +410,9 @@ class McorWindow(QcWindow):
         self.history: list[tuple] = []
 
         self.state = QLabel("")
-        self.state.setContentsMargins(STATUS_INSET_PX, 0, STATUS_INSET_PX, 0)
+        self.state.setContentsMargins(STATUS_INSET_PX, 10, STATUS_INSET_PX, 10)
         self.layout().insertWidget(0, self.state)
+        self.layout().insertWidget(1, line())
 
         for symbol, name in STEPS:
             self._add_step(symbol, name)
@@ -422,7 +423,7 @@ class McorWindow(QcWindow):
 
         tests = QWidget()
         tests_layout = QVBoxLayout(tests)
-        tests_layout.setContentsMargins(8, 0, 8, 0)
+        tests_layout.setContentsMargins(0, 0, 0, 0)
         self.grid = VideoGrid()
         self.plots = ShiftPlots()
         self.split = QSplitter(Qt.Orientation.Vertical)
@@ -586,7 +587,7 @@ class McorWindow(QcWindow):
         """Raw and corrected, every acquisition, with their plots."""
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.full_info = QLabel("")
         layout.addWidget(self.full_info)
         self.full_grid = VideoGrid()

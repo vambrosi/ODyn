@@ -42,10 +42,24 @@ from ..drafts.draft import (
     Removals,
 )
 from ..drafts.fields import Field, annotation_fields, form_fields
-from .forms import Form, FormRows, GrabTimingForm, PanelPicker, TimingForm, fit_row
+from .forms import (
+    Form,
+    FormRows,
+    GrabTimingForm,
+    PanelPicker,
+    TimingForm,
+    fit_row,
+    section,
+)
 from .pane_registry import current_vials
 from ..drafts.recordings import make_part_folders
-from .style import COMBO_EXTRA_PX, PAGE_MAX_PX, required_label, text_style
+from .style import (
+    COLUMNS_PX,
+    COMBO_EXTRA_PX,
+    PAGE_MAX_PX,
+    required_label,
+    text_style,
+)
 from ..drafts.submit import Problem, check, report, running, submit
 
 TIMING_KEYS = (
@@ -294,7 +308,7 @@ class ExperimentForm(QWidget):
             )
             add = QPushButton("Add condition")
             add.clicked.connect(lambda: self.conditions.add())
-            left.addWidget(add)
+            left.addWidget(add, alignment=Qt.AlignmentFlag.AlignLeft)
 
         elif conditions:
             self.condition = QComboBox()
@@ -311,6 +325,7 @@ class ExperimentForm(QWidget):
             self.timing = GrabTimingForm()
 
         row = QHBoxLayout()
+        row.setSpacing(COLUMNS_PX)
         row.addLayout(left, 1)
         row.addWidget(self.timing, 0, Qt.AlignmentFlag.AlignTop)
         left.addStretch(1)
@@ -416,8 +431,8 @@ class ZStacksForm(QWidget):
         if noted.get("file"):
             title += f" ({noted['file']})"
 
-        box = QGroupBox(title)
-        box_layout = QVBoxLayout(box)
+        box_layout = QVBoxLayout()
+        box = section(title, box_layout)
 
         form = Form(self.stack_fields)
         form.set_values({k: v for k, v in noted.items() if k not in STACK_SETTINGS})
@@ -486,8 +501,8 @@ class SessionPage(QWidget):
         layout = QVBoxLayout(inner)
 
         # The session's identity, as one row
-        self.identity = QGroupBox("Session")
-        row = QHBoxLayout(self.identity)
+        row = QHBoxLayout()
+        self.identity = section("Session", row, first=True)
         self.mouse = QComboBox()
         self.mouse.setEditable(True)
         self.mouse.setMinimumWidth(120)
@@ -511,12 +526,12 @@ class SessionPage(QWidget):
         row.addStretch(1)
         layout.addWidget(self.identity)
 
-        self.info = QGroupBox("Info")
-        self.info_layout = QVBoxLayout(self.info)
+        self.info_layout = QVBoxLayout()
+        self.info = section("Info", self.info_layout)
         layout.addWidget(self.info)
 
-        vials = QGroupBox("Odor panel")
-        vials_layout = QVBoxLayout(vials)
+        vials_layout = QVBoxLayout()
+        vials = section("Odor panel", vials_layout)
         self.vial_list = PanelPicker()
         self.vial_list.changed.connect(self._vials_changed)
         vials_layout.addWidget(self.vial_list)
@@ -657,8 +672,8 @@ class PartPage(QWidget):
 
         inner = QWidget()
         layout = QVBoxLayout(inner)
-        self.box = QGroupBox("Experiment")
-        self.box_layout = QVBoxLayout(self.box)
+        self.box_layout = QVBoxLayout()
+        self.box = section("Experiment", self.box_layout, first=True)
         layout.addWidget(self.box)
 
         layout.addStretch(1)

@@ -21,6 +21,7 @@ except ImportError as error:  # a missing library, not a missing module
 
 from odyn import Database  # noqa: E402
 from odyn.app.notes import Note, NotesPanel, read_notes  # noqa: E402
+from odyn.utils import show_day  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +72,7 @@ def test_a_group_has_the_latest_notes_and_flags_about_it(db, tmp_path):
     write(Database(tmp_path, user="ben"), "experiment", note="second")
     write(db, "group", note="with e1 of m2")
 
-    today = date.today().isoformat()
+    today = show_day(date.today())
     assert read_notes(db, group_id) == [
         Note("Experiment 20260101/m1/e1", f"ben, {today}", True, "second"),
         Note("Session 20260101/m1", "", False, ""),
@@ -95,14 +96,23 @@ def test_a_group_of_two_experiments_has_the_notes_of_both(db):
 
 def test_the_panel_shows_the_notes_as_written(app):
     panel = NotesPanel()
-    panel.show_notes(
-        [
-            Note("Experiment e1", "ana, 2026-01-01", True, "z < 60 & up\nPMT off"),
-            Note("Mouse m1", "", False, ""),
-        ]
-    )
-    text = QTextDocumentFragment.fromHtml(panel.text.text()).toPlainText()
-    assert text.replace("\u2028", "\n") == (
-        "Experiment e1\nana, 2026-01-01\nFlagged\nz < 60 & up\nPMT off\n"
-        "Mouse m1\nnone"
-    )
+
+    def shown(*notes) -> list[str]:
+        panel.show_notes(list(notes))
+        text = QTextDocumentFragment.fromHtml(panel.text.text()).toPlainText()
+
+        return [" ".join(line.split()) for line in text.splitlines() if line]
+
+    e1 = Note("Experiment d/m1/e1", "ana, Jan 1", True, "z < 60 & up\nPMT off\n")
+    e2 = Note("Experiment d/m1/e2", "", False, "")
+    mouse = Note("Mouse m1", "", False, "")
+    written = ["ana, Jan 1", "z < 60 & up", "PMT off"]
+    assert shown(e1, mouse) == ["Experiment Flagged", *written, "Mouse m1", "none"]
+
+    # With two experiments, which is which
+    assert shown(e1, e2) == [
+        "Experiment d/m1/e1 Flagged",
+        *written,
+        "Experiment d/m1/e2",
+        "none",
+    ]

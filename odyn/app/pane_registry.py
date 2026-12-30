@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QHBoxLayout,
-    QHeaderView,
     QLayout,
     QLabel,
     QPushButton,
@@ -28,38 +27,33 @@ from PySide6.QtWidgets import (
 )
 
 from ..database import WILD_TYPE
+from .bars import line
 from .context import Context
 from ..drafts.fields import COLUMN_FIELDS, ODOR_FIELDS, PANEL_FIELDS
 from .forms import Form, FormRows, RecipeForm, fit_row
-from .style import BUTTON_SPACING_PX, COMBO_EXTRA_PX, FORM_PX, text_style
+from .style import (
+    BUTTON_SPACING_PX,
+    COMBO_EXTRA_PX,
+    FORM_PX,
+    SECTIONS_PX,
+    SIDE_MARGINS,
+    heading,
+    text_style,
+)
 from .symbols import icon
-from .models import FrameModel, fit_columns, sortable
+from .models import FrameModel, frame_table
 from .panel import UNLIMITED_PX
-
-
-def _table() -> QTableView:
-    view = QTableView()
-    view.setObjectName("registryTable")  # no frame: it meets the bars' lines
-    view.setModel(FrameModel())
-    view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-    view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-    view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    view.setAlternatingRowColors(True)
-    fit_columns(view)
-    sortable(view)
-
-    return view
 
 
 class TableAndForm(QWidget):
     """
     A registry page: its table on the left, its form on the right.
 
-    Like the bottom panel: the arrow at the form's edge hides the form down
-    to that edge (the table takes the rest) and brings it back, and dragging
-    the line between table and form widens the form. Every page shares one
-    form width, so switching pages does not move it, and the form opens again
-    whenever its page is shown, so it is never forgotten behind the arrow.
+    Like the bottom panel: the arrow at the foot of the form hides the form
+    down to its edge (the table takes the rest) and brings it back, and
+    dragging the line between table and form widens the form. Every page shares
+    one form width, so switching pages does not move it, and the form opens
+    again whenever its page is shown, so it is never forgotten behind the arrow.
     """
 
     # Shared by every page; dragging any page's form changes it for all
@@ -82,11 +76,6 @@ class TableAndForm(QWidget):
         self.toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.toggle.clicked.connect(lambda: self.set_open(not self.is_open()))
 
-        strip = QVBoxLayout()
-        strip.setContentsMargins(2, 0, 2, 0)
-        strip.addWidget(self.toggle)
-        strip.addStretch(1)
-
         # The form scrolls rather than squeezing when the window is short
         self.form = QScrollArea()
         self.form.setObjectName("registryForm")
@@ -96,24 +85,26 @@ class TableAndForm(QWidget):
         self.form.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.form.setMinimumWidth(FORM_PX)
 
-        # What hides with the form: it, and its buttons under it
-        self.body = QWidget()
-        body = QVBoxLayout(self.body)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        body.addWidget(self.form, 1)
+        # Under it, the arrow, which stays when the rest is hidden, and `buttons`
+        rule, ending = line(), QWidget()
+        self.hidden = (self.form, rule, ending)  # by the arrow
 
         if buttons is not None:
-            buttons.setContentsMargins(*FORM_MARGINS_PX)
-            body.addLayout(buttons)
+            buttons.setContentsMargins(0, 0, 8, 0)
+            ending.setLayout(buttons)
 
-        # The arrow's strip stays when the form is hidden
+        foot = QHBoxLayout()
+        foot.setContentsMargins(8, 8, 8, 8)
+        foot.addWidget(self.toggle)
+        foot.addWidget(ending, 1)
         self.side = QWidget()
-        side_row = QHBoxLayout(self.side)
-        side_row.setContentsMargins(0, 0, 0, 0)
-        side_row.setSpacing(0)
-        side_row.addLayout(strip)
-        side_row.addWidget(self.body, 1)
+        column = QVBoxLayout(self.side)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.form, 1)
+        column.addWidget(rule)
+        column.addLayout(foot)
+        column.setAlignment(foot, Qt.AlignmentFlag.AlignBottom)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setObjectName("tableAndForm")
@@ -131,16 +122,19 @@ class TableAndForm(QWidget):
         self.set_open(True)
 
     def is_open(self) -> bool:
-        return not self.body.isHidden()
+        return not self.form.isHidden()
 
     def set_open(self, opened: bool) -> None:
-        self.body.setHidden(not opened)
+        for part in self.hidden:
+            part.setHidden(not opened)
+
         self.toggle.setIcon(icon("form-close" if opened else "form-open"))
         tip = "Hide form" if opened else "Show form"
         self.toggle.setToolTip(tip)
         self.toggle.setStatusTip(tip)
 
         # Closed, the side is only as wide as its arrow, and cannot be dragged
+        self.side.layout().activate()  # with what is shown now
         strip_px = self.side.minimumSizeHint().width()
         self.side.setMaximumWidth(UNLIMITED_PX if opened else strip_px)
 
@@ -166,18 +160,13 @@ class TableAndForm(QWidget):
             TableAndForm.form_px = self.splitter.sizes()[1]
 
 
-# Room between a registry form (and its buttons) and the edges around it
-FORM_MARGINS_PX = (4, 8, 12, 8)
-
-
 def _titled(title: str) -> tuple[QWidget, QVBoxLayout]:
-    """A registry form's body: its title in bold over what goes in it."""
+    """A registry form's body: its title over what goes in it."""
     box = QWidget()
     layout = QVBoxLayout(box)
-    layout.setContentsMargins(*FORM_MARGINS_PX)
-    heading = QLabel(title)
-    heading.setStyleSheet("font-weight: bold;")
-    layout.addWidget(heading)
+    layout.setContentsMargins(*SIDE_MARGINS)
+    layout.setSpacing(SECTIONS_PX)
+    layout.addWidget(heading(title, "title"))
 
     return box, layout
 
@@ -466,9 +455,10 @@ def _watch_id(form: Form, key: str, note: str, stored) -> None:
 
 
 def _buttons(actions) -> tuple[QHBoxLayout, list[QPushButton]]:
-    """A row of buttons, `(text, action)` each, sharing its width."""
+    """A row of buttons, `(text, action)` each, at its right."""
     row, buttons = QHBoxLayout(), []
     row.setSpacing(BUTTON_SPACING_PX)
+    row.addStretch(1)
 
     for text, action in actions:
         button = QPushButton(text)
@@ -495,7 +485,7 @@ class MicePane(QWidget):
         self.carried: dict[int, dict[str, str]] = {}
         self.injected: dict[int, list[str]] = {}
 
-        self.table = _table()
+        self.table = frame_table()
         holder = QWidget()
         side = QVBoxLayout(holder)
         side.setContentsMargins(0, 0, 0, 0)
@@ -662,7 +652,7 @@ class OdorsPane(QWidget):
         self.made_of: dict[int, list[int]] = {}
         self.chemicals: dict[str, int] = {}  # "4 - ethyl butyrate": 4
 
-        self.table = _table()
+        self.table = frame_table()
         holder = QWidget()
         side = QVBoxLayout(holder)
         side.setContentsMargins(0, 0, 0, 0)
@@ -901,7 +891,7 @@ class PanelsPane(QWidget):
         self.added: None | str = None  # loaded once the table has it
         self.cards: list[RecipeForm] = []
 
-        self.table = _table()
+        self.table = frame_table()
         holder = QWidget()
         side = QVBoxLayout(holder)
         side.setContentsMargins(0, 0, 0, 0)
@@ -909,8 +899,7 @@ class PanelsPane(QWidget):
         self.form = Form(list(PANEL_FIELDS))
         box_layout.addWidget(self.form)
 
-        self.vials_title = QLabel("Vials")
-        self.vials_title.setStyleSheet("font-weight: bold;")
+        self.vials_title = heading("Vials")
         box_layout.addWidget(self.vials_title)
         self.cards_box = QVBoxLayout()
         box_layout.addLayout(self.cards_box)

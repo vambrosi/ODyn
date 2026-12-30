@@ -18,25 +18,23 @@ import pandas as pd
 
 from PySide6.QtWidgets import (
     QComboBox,
-    QFormLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
-    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 from ..utils import ANNOTATION_TARGETS
+from .bars import line
 from .context import Context
 from ..drafts.fields import Field, annotation_fields
-from .forms import Form
-from .models import FrameModel, fit_columns, show, sortable
-from .pane_registry import FORM_MARGINS_PX, TableAndForm
-from .style import ROW_SPACING_PX
+from .forms import Form, Rows
+from .models import FrameModel, frame_table, show
+from .pane_registry import TableAndForm
+from .style import SECTIONS_PX, SIDE_MARGINS, heading, text_style
 
 # The tables offered, in the order they are listed. `annotations_for:<target>`
 # entries are the pivoted views, one column per key.
@@ -189,25 +187,19 @@ class DetailPane(QWidget):
         self.values: dict[str, QWidget] = {}  # each column's shown value
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*FORM_MARGINS_PX)
-        self.title = QLabel("Pick a row in the table")
-        self.title.setStyleSheet("font-weight: bold;")
+        layout.setContentsMargins(*SIDE_MARGINS)
+        layout.setSpacing(SECTIONS_PX)
+        self.title = heading("Pick a row in the table", "title")
         layout.addWidget(self.title)
 
         values = QWidget()
-        self.rows = QFormLayout(values)
-        self.rows.setContentsMargins(0, 0, 0, 0)
-        self.rows.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
-        )
-        self.rows.setVerticalSpacing(ROW_SPACING_PX)
+        self.rows = Rows(values)
         layout.addWidget(values)
 
         self.annotate_box = QWidget()
         annotate = QVBoxLayout(self.annotate_box)
-        annotate.setContentsMargins(0, 12, 0, 0)
-        self.annotate_title = QLabel("Annotations")
-        self.annotate_title.setStyleSheet("font-weight: bold;")
+        annotate.setContentsMargins(0, 0, 0, 0)
+        self.annotate_title = heading("Annotations")
         annotate.addWidget(self.annotate_title)
         self.form_holder = QVBoxLayout()
         annotate.addLayout(self.form_holder)
@@ -351,6 +343,7 @@ class TablesPane(QWidget):
         self.filter.setPlaceholderText("filter rows")
         self.filter.textChanged.connect(self._apply_filter)
         self.count = QLabel("")
+        self.count.setStyleSheet(text_style("computed"))
         self.reload_button = QPushButton("Reload")
         self.reload_button.clicked.connect(self.reload)
         top.addWidget(self.picker)
@@ -358,20 +351,10 @@ class TablesPane(QWidget):
         top.addWidget(self.count)
         top.addWidget(self.reload_button)
         left_layout.addLayout(top)
+        left_layout.addWidget(line())
 
-        self.view = QTableView()
-        self.view.setObjectName("registryTable")
-        self.view.setModel(FrameModel())
-        self.view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        self.view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
-        self.view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        self.view.setAlternatingRowColors(True)
-        self.view.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
+        self.view = frame_table()
         self.view.clicked.connect(self._row_clicked)
-        fit_columns(self.view)
-        sortable(self.view)
         left_layout.addWidget(self.view)
 
         self.detail = DetailPane(context)

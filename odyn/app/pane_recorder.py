@@ -50,8 +50,6 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
-    QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -64,6 +62,7 @@ from .context import Context
 from ..drafts.draft import Draft
 from .camera import Camera, CameraSettings
 from .camera_window import CameraWindow
+from .forms import Rows, section
 from .recorder import (
     RATE,
     RESP_HP_DEFAULT,
@@ -307,8 +306,8 @@ class RecorderPane(QWidget):
 
         layout = QVBoxLayout(self)
 
-        where = QGroupBox("File details")
-        where_form = QFormLayout(where)
+        where_form = Rows()
+        where = section("File details", where_form, first=True)
         self.session_label = QLabel("no session selected")
         self.part = QLabel("")
         self.target = QLabel("")

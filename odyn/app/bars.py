@@ -47,6 +47,19 @@ COLUMN_GAP_PX = 26
 MOUSE_GAP_PX = 6
 
 
+def line(vertical: bool = False) -> QFrame:
+    """A 1 px division in the window's line color (see `style`)."""
+    frame = QFrame()
+    frame.setObjectName("line")
+
+    if vertical:
+        frame.setFixedWidth(1)
+    else:
+        frame.setFixedHeight(1)
+
+    return frame
+
+
 def icon_bar(name: str, vertical: bool = False) -> QToolBar:
     """A bar of icons across the top of a window, or at a side (`vertical`)."""
     bar = QToolBar(name)

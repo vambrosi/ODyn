@@ -46,7 +46,6 @@ import pandas as pd
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMessageBox,
     QProgressBar,
@@ -105,7 +104,7 @@ from .curation_window import (
 from ..drafts.draft import Draft
 from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import RAW_STEP, McorWindow, Run
-from .models import FrameModel, fit_columns, keep_selection, sortable
+from .models import FrameModel, frame_table, keep_selection
 from .notes import read_notes
 from .qc_window import QcWindow
 from .style import text_style
@@ -821,15 +820,7 @@ class QcPane(QWidget):
         box = QWidget()
         box_layout = QVBoxLayout(box)
         box_layout.setContentsMargins(0, 0, 0, 0)
-        view = QTableView()
-        view.setModel(FrameModel())
-        view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
-        view.setAlternatingRowColors(True)
-        view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        fit_columns(view)
-        sortable(view)
+        view = frame_table(framed=True)
         keep_selection(view)
         box_layout.addWidget(view)
 

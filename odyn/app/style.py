@@ -15,9 +15,12 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 RADIUS = 6
 
-# Text sizes, in points: the bottom panel (its tab buttons and its output) and
-# the bottom bar's texts' distance from the window's sides
+# Text sizes: the bottom panel (its tab buttons and its output), and the name of
+# a page or of what is at its side
 PANEL_FONT_PT = 13
+TITLE_PX = 15
+
+# How far the texts of the bottom bar are from the sides of the window
 STATUS_INSET_PX = 14
 
 # The icons in the side bars, and the room around the buttons: the foot is
@@ -31,14 +34,33 @@ FORM_PX = 580
 
 # The gap between a form's rows, set rather than left to the platform's style
 # so rows built from several widgets (a mouse's lines) are the same size
-ROW_SPACING_PX = 8
+ROW_SPACING_PX = 6
+
+# A field with the usual text is this tall, with this room above and below the
+# text, and this far from its name
+FIELD_PX = 32
+FIELD_PADDING_PX = 6
+LABEL_GAP_PX = 10
+
+# The height of a line in a text of several, over that of its letters
+LINE_HEIGHT = 125
+
+# The rows of a table, and the room at both sides of the text of a cell
+TABLE_ROW_PX = 33
+CELL_PADDING_PX = 8
+
+# The room around what is at the side of a table (a form, a card), and between
+# its sections
+SIDE_MARGINS = (16, 12, 16, 12)
+SECTIONS_PX = 14
 
 # The gap between the buttons at the bottom of a form
 BUTTON_SPACING_PX = 8
 
 # The session and part pages stop growing at this width and are
-# centered in what is left
+# centered in what is left. The gap between the two columns of a part
 PAGE_MAX_PX = 1000
+COLUMNS_PX = 24
 
 # What a dropdown needs besides its text: the padding on both sides, the
 # drop-down arrow's width, the border, and a little air (see STYLESHEET)
@@ -56,7 +78,7 @@ QPushButton {{
     color: palette(button-text);
     border: 1px solid palette(mid);
     border-radius: {RADIUS}px;
-    padding: 6px 14px;
+    padding: 7px 12px;
 }}
 QPushButton:hover {{
     background: palette(midlight);
@@ -103,11 +125,14 @@ QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     color: palette(text);
     border: 1px solid palette(mid);
     border-radius: {RADIUS}px;
-    padding: 5px 8px;
+    padding: {FIELD_PADDING_PX}px 8px;
 }}
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus,
 QSpinBox:focus, QDoubleSpinBox:focus {{
     border-color: palette(highlight);
+}}
+QSpinBox, QDoubleSpinBox {{
+    padding: {FIELD_PADDING_PX - 1}px 8px; /* Qt gives these some of its own */
 }}
 QLineEdit#shown {{
     background: transparent;
@@ -171,14 +196,13 @@ QTableView#registryTable, QScrollArea#registryForm {{
     /* edge to edge: the bars' and the divider's lines frame them */
     border: none;
 }}
-QGroupBox {{
-    margin-top: 12px;
-    padding-top: 8px;
+
+QLabel#title {{
+    font-size: {TITLE_PX}px;
+    font-weight: 600;
 }}
-QGroupBox::title {{
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
+QLabel#heading {{
+    font-weight: 600;
 }}
 """
 
@@ -211,6 +235,14 @@ def is_dark() -> bool:
         return False
 
     return app.palette().window().color().lightness() < 128
+
+
+def heading(text: str = "", name: str = "heading") -> QLabel:
+    """The name of a section, or of all that is at a side (`"title"`)."""
+    label = QLabel(text)
+    label.setObjectName(name)
+
+    return label
 
 
 def required_label(text: str, required: bool = True) -> QLabel:
@@ -252,15 +284,18 @@ def window_colors() -> dict[str, str]:
     The window's own colors, from the palette so light and dark both work.
 
     `line` is every division (beside the bars, above the bottom panel, above
-    the bottom bar); `soft` is the background of the bottom panel's open tab;
-    `dim` the text of the others.
+    the bottom bar), and `rule` the lighter one between the rows of a table;
+    `soft` is the background of the bottom panel's open tab, and `dim` the text
+    of the others.
     """
     palette = QApplication.palette()
     window = palette.color(QPalette.ColorRole.Window)
     text = palette.color(QPalette.ColorRole.WindowText)
+    base = palette.color(QPalette.ColorRole.Base)
 
     return {
         "line": window.darker(165 if is_dark() else 118).name(),
+        "rule": mix(base, text, 0.12).name(),
         "soft": mix(window, text, 0.12).name(),
         "dim": mix(text, window, 0.35).name(),
     }
@@ -277,8 +312,66 @@ def window_stylesheet() -> str:
 QScrollArea {{
     border: none;
 }}
-QGroupBox, QListWidget, QTableView {{
+QListWidget, QTableView {{
     border-radius: 0px;
+}}
+QTableView {{
+    outline: none; /* no frame around the cell clicked */
+}}
+QTableView::item {{
+    border: none;
+    border-bottom: 1px solid {c['rule']};
+    padding: 0px {CELL_PADDING_PX - 3}px; /* and 3 px that Qt adds */
+}}
+QTableView::item:selected {{
+    background: palette(highlight);
+    color: palette(highlighted-text);
+}}
+QHeaderView, QHeaderView::section {{
+    background: palette(window);
+    border: none;
+    font-weight: 600;
+}}
+QHeaderView::section {{
+    border-bottom: 1px solid {c['line']};
+    padding: 6px {CELL_PADDING_PX}px;
+}}
+QHeaderView::up-arrow, QHeaderView::down-arrow {{
+    image: url("{UP}");
+    width: 10px;
+    height: 6px;
+    subcontrol-position: center right;
+    right: 6px;
+}}
+QHeaderView::down-arrow {{
+    image: url("{DOWN}");
+}}
+QGroupBox {{
+    /* a section of a page: a line, its name, and what is in it */
+    border: none;
+    border-top: 1px solid {c['line']};
+    border-radius: 0px;
+    margin-top: 8px;
+    padding-top: 34px;
+    font-weight: 600;
+}}
+QGroupBox::title {{
+    subcontrol-origin: border;
+    subcontrol-position: top left;
+    top: 10px;
+    left: -2px; /* what Qt puts before the name */
+}}
+QGroupBox::title:checked, QGroupBox::title:unchecked {{
+    left: 0px; /* but not before a box to check */
+}}
+QGroupBox#first, QGroupBox#column {{
+    /* named as the page is, and as what is beside it */
+    border-top: none;
+    margin-top: 0px;
+}}
+QGroupBox#first {{
+    padding-top: 40px;
+    font-size: {TITLE_PX}px;
 }}
 QFrame#line {{
     background: {c['line']};
@@ -324,6 +417,7 @@ QSplitter#traces::handle:hover, QSplitter#traces::handle:pressed {{
 }}
 QScrollArea#notes {{
     border-left: 1px solid {c['line']};
+    border-radius: 0px;
 }}
 QTabWidget::pane {{
     border: none;

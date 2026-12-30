@@ -1203,6 +1203,21 @@ def acquisition_number(path: str | Path) -> None | int:
     return None if match is None else int(match.group(1))
 
 
+# (the names of Python's own follow the language of the computer)
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def show_day(day, year: None | bool = None) -> str:
+    """
+    A day as "Nov 12", or "Nov 12, 2025" with its `year`: when more than ten
+    months ago, unless said.
+    """
+    day = pd.Timestamp(day)
+    year = abs((pd.Timestamp.now() - day).days) > 300 if year is None else year
+
+    return f"{MONTHS[day.month - 1]} {day.day}" + (f", {day.year}" if year else "")
+
+
 def number_spans(numbers: list[int]) -> str:
     """`[3, 4, 5, 9]` as `'3-5, 9'`."""
     spans: list[list[int]] = []
