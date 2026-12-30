@@ -328,7 +328,7 @@ def test_the_qc_window_looks_as_the_main_window(app, tmp_path):
     # Every tool says its key
     tools = [a for a in window.right.actions() if a.toolTip()]
     assert all(a.toolTip().endswith(")") for a in tools)
-    assert window.fit_action.shortcut() == QKeySequence("0")
+    assert window.fit_action.shortcut() == QKeySequence("Z")
     window.close()
 
 
@@ -364,7 +364,7 @@ def test_the_qc_window_is_driven_from_the_keyboard(app, tmp_path):
     QTest.keyClick(window, Qt.Key.Key_Left)
     assert grid.index == 10
     assert grid.speed.currentText() == "240 frames/s"  # the fastest
-    QTest.keyClick(window, Qt.Key.Key_BracketLeft)
+    QTest.keyClick(window, Qt.Key.Key_A)
     assert grid.speed.currentText() == "120 frames/s"
     QTest.keyClick(window, Qt.Key.Key_Space)
     assert grid.timer.isActive()
@@ -419,7 +419,7 @@ def test_the_qc_window_is_driven_from_the_keyboard(app, tmp_path):
 
     # The mirrored pointer starts off
     assert grid.view.mirror is False
-    QTest.keyClick(window, Qt.Key.Key_H)
+    QTest.keyClick(window, Qt.Key.Key_C)
     assert grid.view.mirror is True
     window.close()
 
@@ -1029,7 +1029,7 @@ def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     )
     window = McorWindow("e1", 1, tmp_path, [], print, saved_folder=folder)
     assert window.saved_action.isEnabled()
-    assert window.saved_action.shortcut().toString() == "O"
+    assert window.saved_action.shortcut().toString() == "T"
     window.saved_action.trigger()
     assert [url.toLocalFile() for url in opened] == [str(folder)]
     window.close()

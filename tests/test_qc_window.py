@@ -87,7 +87,7 @@ def test_the_buttons_both_windows_have_are_in_the_same_place(windows):
 
     mcor, rois = windows
     assert [named(w.right)[:2] for w in windows] == [
-        [("Zoom to fit", "0"), ("Clear selection", "Esc")]
+        [("Zoom to fit", "Z"), ("Clear selection", "Esc")]
     ] * 2
     first = [action.text() for action in (mcor.fit_action, mcor.select_action)]
     assert first == [action.text() for action in (rois.fit_action, rois.select_action)]
@@ -140,6 +140,18 @@ def test_the_shortcuts_card_lists_the_page_shown(windows):
     press(rois, "?")
     assert on_card(rois)["A"] == "Back to average"
     assert "Switch between basin and image" not in on_card(rois).values()
+
+
+def test_a_key_does_one_thing_on_each_page(windows):
+    for window in windows:
+        for step in window.steps.actions():
+            if not step.isEnabled():
+                continue
+
+            step.trigger()
+            buttons, keys, _ = window._listed()
+            pressed = [one for key, _ in buttons + keys for one in key.split(", ")]
+            assert sorted(set(pressed)) == sorted(pressed)  # else none of them works
 
 
 def test_the_notes_open_by_themselves_if_there_are_any(windows):

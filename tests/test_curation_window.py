@@ -304,7 +304,7 @@ def test_a_click_selects_a_cell_and_one_elsewhere_adds_the_candidate(app, tmp_pa
 def test_b_switches_a_cell_between_its_basin_and_the_image(app, tmp_path):
     window = opened(app, tmp_path)
     window.click(10, 10)
-    press(window, "[")  # a size of its own
+    press(window, "A")  # a size of its own
     before = len(window.curation.cells[1].pixels)
     assert window.use_basin.isChecked() and window.use_basin.isEnabled()
 
@@ -369,7 +369,7 @@ def test_the_selected_cell_is_resized_by_its_slider_and_keys(app, tmp_path):
     start = len(window.curation.cells[1].pixels)
 
     height = window.card.height()
-    press(window, "]")
+    press(window, "D")
     assert len(window.curation.cells[1].pixels) == start + 1
     assert window.curation.cells[1].kind == "resized"
     assert kinds(window) == ["cellpose", "selected"]
@@ -418,7 +418,7 @@ def test_the_cells_not_kept_hide_until_shown(app, tmp_path):
     window = opened(app, tmp_path)
     window.click(10, 10)
 
-    press(window, "Delete")
+    press(window, "X")
     assert window.curation.cells[1].rejected and window.reject.text() == "Restore"
     assert window.cell_state.text() == "rejected"
     assert kinds(window) == ["cellpose", "selected"]  # dashed while selected
@@ -514,7 +514,7 @@ def test_the_card_of_the_selected_cell_leaves_it_in_view(app, tmp_path):
 def test_the_whole_image_shows_again(app, tmp_path):
     window = opened(app, tmp_path)
     window.canvas.zoom = 3.0
-    press(window, "0")
+    press(window, "Z")
     assert window.canvas.zoom == 1.0
     window.close()
 

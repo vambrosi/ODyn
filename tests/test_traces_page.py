@@ -997,14 +997,14 @@ def test_the_window_has_a_step_for_the_traces(app, tmp_path):
     QTest.keyClick(window, Qt.Key.Key_F, Qt.KeyboardModifier.ShiftModifier)
     assert page.plots.ranges[0][1] > corrected_z(9)
 
-    # H fits the colors of the heatmap again, and M hides the mean image
+    # C fits the colors of the heatmap again, and B hides the mean image
     page.typed_limit = 0.5
     page.refresh()
-    QTest.keyClick(window, Qt.Key.Key_H)
+    QTest.keyClick(window, Qt.Key.Key_C)
     assert page.typed_limit is None and page.shown["limit"] != 0.5
-    QTest.keyClick(window, Qt.Key.Key_M)
+    QTest.keyClick(window, Qt.Key.Key_B)
     assert not page.canvas.image_shown and not window.mean_action.isChecked()
-    QTest.keyClick(window, Qt.Key.Key_M)
+    QTest.keyClick(window, Qt.Key.Key_B)
     assert page.canvas.image_shown
 
     # Back to the curation, its tools again, and not the arrows

@@ -46,7 +46,7 @@ pointer (off at first), Undo (the last hide, or exclusion), Star, Hide (into
 a strip under the grid, in order; the raw video too), Exclude (the checks),
 the plots, and the report of the selected run (the tests). A click on the
 plots goes to that frame. Space plays, the arrows step (Shift: 10 frames),
-`[` and `]` change the speed.
+A and D change the speed.
 
 Everything is opened from the experiment's local copy (`cache`): played from
 the share, a video is slow.
@@ -476,7 +476,7 @@ class McorWindow(QcWindow):
             ("Space", "Play or pause", lambda: self.current_grid().toggle()),
             ("Left, Right", "Previous or next frame", frames(-1), frames(1)),
             ("Shift+Left, Shift+Right", "10 frames at a time", frames(-10), frames(10)),
-            ("[, ]", "Slower or faster", speed(-1), speed(1)),
+            ("A, D", "Slower or faster", speed(-1), speed(1)),
         ):
             self._add_key(keys, does_what, *does)
 
@@ -517,7 +517,7 @@ class McorWindow(QcWindow):
             "pointer",
             "Mirrored pointer",
             self.grid.set_mirror,
-            "H",
+            "C",
             on=self.grid.view.mirror,
         )
         self.pointer_action.toggled.connect(self.full_grid.set_mirror)
@@ -532,14 +532,14 @@ class McorWindow(QcWindow):
         )
         tools.addSeparator()
         self.plots_action = button(
-            tools, "plots", "Show plots", self.plots.setVisible, "P", on=True
+            tools, "plots", "Show plots", self.plots.setVisible, "G", on=True
         )
         self.plots_action.toggled.connect(self.full_plots.setVisible)
         self.report_action = button(
             tools, "report", "Open report of selected run", self._show_report, "R"
         )
         self.saved_action = button(
-            tools, "saved-files", "Show saved files", self._show_saved, "O"
+            tools, "saved-files", "Show saved files", self._show_saved, "T"
         )
         self.pick_action = button(
             self.foot, "pick", "Pick candidate", self._pick, "Ctrl+Return"

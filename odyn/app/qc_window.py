@@ -65,7 +65,7 @@ class QcWindow(QWidget):
         self.steps = QActionGroup(self)
         self.keys: list[tuple[str, str, list[QShortcut]]] = []  # of no button
 
-        self.fit_action = button(self.right, "fit", "Zoom to fit", self.fit, "0")
+        self.fit_action = button(self.right, "fit", "Zoom to fit", self.fit, "Z")
         self.clear_action = button(
             self.right, "clear-focus", "Clear selection", key="Esc"  # `_escape`
         )

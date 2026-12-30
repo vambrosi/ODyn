@@ -528,21 +528,21 @@ class CurationWindow(QcWindow):
         """
         tools, page = self.right, self.traces
 
-        # A menu, which I opens too (`_shortcuts`)
-        self.image_action = button(tools, "image", "Brightness and gamma", key="I")
+        # A menu, which G opens too (`_shortcuts`)
+        self.image_action = button(tools, "image", "Brightness and gamma", key="G")
         self.image_action.setMenu(self._image_menu())
         self.image_button = tools.widgetForAction(self.image_action)
         self.image_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.image_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
         self.mean_action = button(
-            tools, "mean-image", "Show mean image", page.show_mean, "M", on=True
+            tools, "mean-image", "Show mean image", page.show_mean, "B", on=True
         )
         undo_gap = tools.addSeparator()
         self.undo_action = button(tools, "undo", "Undo", self.undo, "Ctrl+Z")
         self.redo_action = button(tools, "redo", "Redo", self.redo, "Ctrl+Shift+Z")
         tools.addSeparator()
         self.outlines = button(
-            tools, "outlines", "Show outlines", self._outlines_toggled, "O", on=True
+            tools, "outlines", "Show outlines", self._outlines_toggled, "V", on=True
         )
         self.show_rejected, self.show_excluded, self.show_dropped = [
             button(tools, name, title, lambda _: self.redraw(), key, on=False)
@@ -571,7 +571,7 @@ class CurationWindow(QcWindow):
             "Shift+F",
         )
         self.fit_colors_action = button(
-            tools, "fit-colors", "Fit heatmap colors", page.fit_colors, "H"
+            tools, "fit-colors", "Fit heatmap colors", page.fit_colors, "C"
         )
         self.submit_action = button(
             self.foot, "submit", "Submit the ROIs", self._submit, "Ctrl+Return"
@@ -782,7 +782,7 @@ class CurationWindow(QcWindow):
         the arrows step the odor and the time of the trace page, and the
         others change the selected cell, some as the buttons of its card.
         """
-        QShortcut(QKeySequence("I"), self).activated.connect(self.image_button.showMenu)
+        QShortcut(QKeySequence("G"), self).activated.connect(self.image_button.showMenu)
         page = self.traces
         self.trace_keys = [
             *self._add_key(
@@ -799,8 +799,8 @@ class CurationWindow(QcWindow):
             ),
         ]
         self.curate_keys = [
-            *self._add_key("[", "Decrease cell area by 1 px", lambda: self.nudge(-1)),
-            *self._add_key("]", "Increase cell area by 1 px", lambda: self.nudge(1)),
+            *self._add_key("A", "Decrease cell area by 1 px", lambda: self.nudge(-1)),
+            *self._add_key("D", "Increase cell area by 1 px", lambda: self.nudge(1)),
         ]
 
         for action, key, title, do in (
@@ -813,7 +813,7 @@ class CurationWindow(QcWindow):
             ),
             (
                 self.reject,
-                "Backspace, Delete",
+                "X, Backspace, Delete",
                 "Reject, restore, or delete the cell",
                 self.toggle_rejection,
             ),

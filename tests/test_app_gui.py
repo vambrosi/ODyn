@@ -957,6 +957,8 @@ def test_the_roi_is_drawn_on_live_and_recorded(camera_window, tmp_path):
 
     # Cleared, the next recording takes the whole sensor
     assert shown.draw.isEnabled()
+    keys = [key.toString() for key in shown.reset_roi.shortcuts()]
+    assert keys == ["X", "Backspace"]
     shown.reset_roi.trigger()
     assert camera.roi is None and canvas.roi is None
     assert not shown.fit_roi.isEnabled()

@@ -390,7 +390,7 @@ class CameraWindow(QWidget):
         button(
             bar, "zoom-out", "Zoom out", lambda: self.canvas.zoom_by(1 / ZOOM_STEP), "-"
         )
-        button(bar, "fit", "Zoom to fit", self.canvas_fit, "0")
+        button(bar, "fit", "Zoom to fit", self.canvas_fit, "Z")
         bar.addSeparator()
 
         # A drag pans or draws the ROI, one at a time
@@ -400,7 +400,7 @@ class CameraWindow(QWidget):
             "pan",
             "Drag to pan",
             lambda: self._set_drawing(False),
-            "H",
+            "D",
             group=modes,
         )
         self.draw = button(
@@ -413,7 +413,7 @@ class CameraWindow(QWidget):
         )
         self.pan.setChecked(True)
         self.reset_roi = button(
-            bar, "reset-roi", "Clear ROI", self.clear_roi, "Backspace"
+            bar, "reset-roi", "Clear ROI", self.clear_roi, "X, Backspace"
         )
         self.fit_roi = button(bar, "fit-roi", "Zoom to ROI", self._fit_roi, "F")
         bar.addSeparator()

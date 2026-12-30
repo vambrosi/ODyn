@@ -8,11 +8,15 @@ its tools on one at the right (`side_bar`), which can have a `foot`. A
 shortcuts lists them on a card (`ShortcutsCard`), opened by the same button
 and key in each.
 
+The right hand is often on the mouse, so the keys used most are at the left
+of the keyboard, near the bottom. The others are those anyone would try (the
+arrows, Return, ?...).
+
 **USAGE**
 ```python
 tools = side_bar("Tools", row)
-button(tools, "fit", "Zoom to fit", canvas.fit, "0")
-button(tools, "plots", "Show plots", plots.setVisible, "P", on=True)
+button(tools, "fit", "Zoom to fit", canvas.fit, "Z")
+button(tools, "plots", "Show plots", plots.setVisible, "G", on=True)
 button(foot(tools), "approve", "Approve", approve, "Ctrl+Return")
 ```
 """
@@ -102,7 +106,8 @@ def button(
 ) -> QAction:
     """
     A button on `bar` that does `then`, with the icon `symbol`. Its `title`
-    says in words what it does, and `key` is its shortcut.
+    says in words what it does, and `key` is its shortcut (or several, as in
+    "X, Backspace").
 
     - With `on`, it stays pressed until pressed again. It starts as `on`
       says, and `then` gets whether it is pressed.
@@ -126,7 +131,7 @@ def button(
         group.addAction(action)
 
     if key and then is not None:
-        action.setShortcut(QKeySequence(key))
+        action.setShortcuts([QKeySequence(one) for one in key.split(", ")])
 
     bar.addAction(action)
     bar.widgetForAction(action).setFocusPolicy(Qt.FocusPolicy.NoFocus)
