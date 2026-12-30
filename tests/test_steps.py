@@ -158,10 +158,10 @@ def test_a_decision_shows_until_the_cluster_records_it():
 
     # A raw check only changes what comes after it
     assert says(raw=raw) is None and says() is None
-    assert says(raw=raw, pick=pick) == "rigid picked by bob, waiting for the cluster"
-    assert says(pick=refused) == "pick by carol refused: still correcting"
+    assert says(raw=raw, pick=pick) == "rigid picked by bob (waiting for cluster)"
+    assert says(pick=refused) == "refused pick: still correcting"
     again = says(again={"user": "dan", "runs": ["rigid"], "at": 1.0})
-    assert again == "run again by dan, waiting for the cluster"
+    assert again == "run again by dan (waiting for cluster)"
 
     # Each part shows its own, and the last one made
     checked = {"user": "bob", "path": "outputs/t.h5", "at": 7.0}

@@ -1983,7 +1983,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
 
     # Claimed: shown at once, recorded by the cluster later
     assert qc.experiments["status"].tolist() == [
-        "rigid picked by tester, waiting for the cluster"
+        "rigid picked by tester (waiting for cluster)"
     ]
     claimed = cluster_folder(tmp_path / "data") / "claims" / f"g{group_id}-pick.json"
     assert json.loads(claimed.read_text())["set_aside"] == ["s96_o48_d6"]
@@ -2424,7 +2424,7 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     claimed = cluster_folder(main) / "claims" / f"g{group_id}-raw.json"
     claimed.write_text(json.dumps({**json.loads(claimed.read_text()), "failed": "no"}))
     qc.reload()
-    wait_until(lambda: status() == "raw check by tester refused: no")
+    wait_until(lambda: status() == "refused raw check: no")
     assert draft("raw").is_file() and mcor.raw_action.isChecked()
 
     # Claimed again and recorded: gone, the draft of bob kept
@@ -3827,7 +3827,7 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
         "Run again the stopped jobs of 20260304/m1/e1: rigid, s128_o64_d6, s128 (all)?"
     ]
     assert qc.experiments["status"].iloc[0] == (
-        "run again by tester, waiting for the cluster"
+        "run again by tester (waiting for cluster)"
     )
 
     # Recorded by the cluster as the person who asked

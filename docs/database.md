@@ -318,7 +318,7 @@ sequenceDiagram
     participant T as Tick
     A->>S: create claims/g42-approve.json (exclusive)
     B->>S: list claims/ (next load)
-    S-->>B: g42 approved by alice, waiting for the cluster
+    S-->>B: g42 approved by alice (waiting for cluster)
     B->>S: create claims/g42-approve.json (exclusive)
     S-->>B: exists: alice approved it at 11:20
     T->>S: claims, oldest first
@@ -347,7 +347,7 @@ sequenceDiagram
   picked or approved again since, or the candidates were made again: they
   were curated on what the group no longer has.
 - **On the page** a claim shows at once on its experiment row ("approved
-  by alice, waiting for the cluster"), read with the `claims/` listing at
+  by alice (waiting for cluster)"), read with the `claims/` listing at
   each load; ROIs on the segmentation row. With two waiting on one
   experiment, the later one shows.
 

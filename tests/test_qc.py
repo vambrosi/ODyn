@@ -270,7 +270,7 @@ def test_the_window_of_an_experiment_opens_on_the_step_to_do(tmp_path):
     refused = {"raw": {**claimed["raw"], "failed": "no such acquisition"}}
     found = row(*swept, claimed=refused)
     assert (found["checked"], found["excluded"], found["at"]) == (False, [], 0)
-    assert found["status"] == "raw check by bob refused: no such acquisition"
+    assert found["status"] == "refused raw check: no such acquisition"
 
 
 def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):

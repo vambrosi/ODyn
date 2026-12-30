@@ -149,17 +149,17 @@ FIRST = {
 # What the status says instead while a claim waits for the cluster, and once it
 # was refused, by the name of the claim. A raw check counts at once
 CLAIMED = {
-    "pick": "{run} picked by {user}, waiting for the cluster",
-    "approve": "approved by {user}, waiting for the cluster",
-    "again": "run again by {user}, waiting for the cluster",
+    "pick": "{run} picked by {user} (waiting for cluster)",
+    "approve": "approved by {user} (waiting for cluster)",
+    "again": "run again by {user} (waiting for cluster)",
     "rois": "submitted by {user} (waiting for cluster)",
     "traces": "traces checked by {user} (waiting for cluster)",
 }
 REFUSED = {
-    "raw": "raw check by {user} refused: {failed}",
-    "pick": "pick by {user} refused: {failed}",
-    "approve": "approval by {user} refused: {failed}",
-    "again": "run again by {user} refused: {failed}",
+    "raw": "refused raw check: {failed}",
+    "pick": "refused pick: {failed}",
+    "approve": "refused approval: {failed}",
+    "again": "refused rerun: {failed}",
     "rois": "refused submission: {failed}",
     "traces": "refused traces check: {failed}",
 }
