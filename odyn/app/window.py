@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
         self.sessions.listed.connect(self._refresh_undo)
         self.sessions.reported.connect(lambda text: self.panel.show_text("Check", text))
         self.qc.restored.connect(self._restored)
-        self.qc.viewed.connect(self.experiments.show_progress)
+        self.qc.viewed.connect(self.experiments.show_view)
         self.experiments.progress_wanted.connect(lambda: self.qc.reload(build=False))
         self.experiments.mouse_wanted.connect(self._show_mouse)
         self.sessions.part_added.connect(

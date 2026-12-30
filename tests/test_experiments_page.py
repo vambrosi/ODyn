@@ -359,6 +359,30 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     assert named < set(e1)
 
 
+# As in the QC view, by experiment
+LINKED = {
+    "1": {
+        "conditions": {"baseline": "1-80", "ket/xyl": "81-160"},
+        "programs": {"passive": "1-80, 81-160"},
+        "panel": "16 Odors",
+        "made_on": "2025-12-29",
+        "videos": 160,
+    }
+}
+
+
+def test_what_goes_with_an_experiment_is_in_the_table(page):
+    page.show_view({}, LINKED)
+    page.columns.setCurrentText("All fields")
+    *others, e1 = rows_of(page.table)
+    assert (e1["Conditions"], e1["Programs"]) == ("baseline, ket/xyl", "passive")
+    assert (e1["Odor panel"], e1["Pupil videos"]) == ("16 Odors", "160")
+    assert not any(row["Conditions"] for row in others)
+
+    page.search.setText("ket/xyl")
+    assert [row["Path"] for row in rows_of(page.table)] == ["20260101/m1/e1"]
+
+
 def test_the_mouse_and_the_day_are_links(page):
     wanted = []
     page.mouse_wanted.connect(wanted.append)
@@ -553,7 +577,7 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
     pick(page, E1)
     assert page.card.progress.isHidden() and not any(steps())
 
-    page.show_progress(pipelines(summary))
+    page.show_view(pipelines(summary), {})
     assert steps() == ["", "", "", "", "ready to pick"]
     said = {name: note.text() for name, (_, note) in page.card.progress.rows.items()}
     assert said["raw"] == "1 excluded" and said["pick"] == "to do"
@@ -564,12 +588,12 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
     # A long status takes several lines, and does not widen the card
     why = "the tests changed since, so this has to be picked again " * 3
     refused = {(1, "pick"): {"user": "eva", "run": "rigid", "failed": why}}
-    page.show_progress(pipelines(summary, refused))
+    page.show_view(pipelines(summary, refused), {})
     status = page.card.progress.parts["motion correction"][1]
     assert why in status.text()
     wait_until(lambda: status.height() > 2 * status.fontMetrics().height())
     assert page.card.width() == page.card.parentWidget().width()
-    page.show_progress(pipelines(summary))
+    page.show_view(pipelines(summary), {})
 
     page.search.setText("ready to pick")
     assert page.counts[-1] == "1 of 5 recordings"
@@ -589,7 +613,7 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
         },
     }
     progress = page.card.progress
-    page.show_progress(pipelines(summary | old))
+    page.show_view(pipelines(summary | old), {})
     pick(page, E1)
     assert progress.parts["motion correction"][1].text() == "approved"
     assert progress.parts["segmentation"][1].text() == "out of date"

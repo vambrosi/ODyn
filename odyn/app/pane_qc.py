@@ -613,7 +613,9 @@ class QcPane(QWidget):
     """
 
     restored = Signal(object)
-    viewed = Signal(object)  # how far each experiment is (`browse.pipelines`)
+    # How far each experiment is (`browse.pipelines`), and what goes with it
+    # (`qc.recording_links`)
+    viewed = Signal(object, object)
 
     def __init__(self, context: Context, parent=None):
         super().__init__(parent)
@@ -882,7 +884,7 @@ class QcPane(QWidget):
                 self.stamp = self._stamp()
 
             self._fill(view, queue, everyone, user)
-            self.viewed.emit(steps)
+            self.viewed.emit(steps, read.get("links", {}))
 
         self._background(load, loaded)
 
@@ -910,7 +912,7 @@ class QcPane(QWidget):
             self.summary, view, steps = result
             self.stamp = None  # the cluster view is read again when it changes
             self._fill(view, queue, everyone, user)
-            self.viewed.emit(steps)
+            self.viewed.emit(steps, self.summary["links"])
 
         self.context.run(build, built, "build the QC view")
 

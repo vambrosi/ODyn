@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from ..browse import (
     EXPERIMENT,
+    LINKS,
     METADATA,
     MOUSE,
     MOUSE_DATA,
@@ -45,7 +46,7 @@ from .bars import line
 from .card import FLAG, NOTE, TITLES, Card
 from .context import Context
 from .grouped import GroupedTable, Heading, Mark, Row
-from .models import blank
+from .models import blank, show
 from .pane_registry import TableAndForm
 from .style import COMBO_EXTRA_PX, text_color
 from .symbols import colored_icon
@@ -148,7 +149,7 @@ class ExperimentsPane(QWidget):
     and is only let go of when asked (`let_go`).
     """
 
-    progress_wanted = Signal()  # answered with `show_progress`
+    progress_wanted = Signal()  # answered with `show_view`
     mouse_wanted = Signal(int)
     counted = Signal(str)  # how many recordings the table has, in words
 
@@ -158,6 +159,7 @@ class ExperimentsPane(QWidget):
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
         self.fields: dict[str, list[Field]] = {}
         self.progress: dict[str, Pipeline] = {}  # by path
+        self.links: dict[str, dict] = {}  # by experiment
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search mice, goals, words in notes")
@@ -230,9 +232,12 @@ class ExperimentsPane(QWidget):
         if self.table.selected in self.rows:
             self._show_card(self.table.selected)
 
-    def show_progress(self, progress: dict[str, Pipeline]) -> None:
-        """Show how far each experiment is, by path (`browse.pipelines`)."""
-        self.progress = progress
+    def show_view(self, progress: dict[str, Pipeline], links: dict[str, dict]) -> None:
+        """
+        Show how far each experiment is, by path (`browse.pipelines`), and what
+        goes with it, by id (`qc.recording_links`).
+        """
+        self.progress, self.links = progress, links
 
         if self.isVisible():
             self._show()
@@ -299,7 +304,8 @@ class ExperimentsPane(QWidget):
                 cell = partial(annotation, target=target, key=field.key)
                 columns[f"{target}_{field.key}" if around else field.key] = title, cell
 
-        read = METADATA | MOUSE_DATA
+        linked = {name: partial(self._linked, of=of) for name, of in LINKS.items()}
+        read = METADATA | linked | MOUSE_DATA
         columns |= {name: (name, cell) for name, cell in read.items()}
         columns["Notes"] = "Notes", lambda row: notes(row["kind"], row)
 
@@ -311,7 +317,7 @@ class ExperimentsPane(QWidget):
         found = {
             key: row
             for key, row in self.rows.items()
-            if all(word in f"{_words(row)} {self._qc(row)}" for word in wanted)
+            if all(word in self._words(row) for word in wanted)
         }
         cells, groups = self._cells(), {}
         marked = {"Notes": Mark(colored_icon("flag", "error"), text_color("error"))}
@@ -339,6 +345,23 @@ class ExperimentsPane(QWidget):
         pipeline = self._pipeline((row["kind"], row["id"]))
 
         return "" if pipeline is None else pipeline.status
+
+    def _linked(self, row: dict, of: str) -> Any:
+        """What goes with an experiment, one of `LINKS`, or the names of several."""
+        links = self.links.get(str(row["id"]), {}) if row["kind"] == EXPERIMENT else {}
+        found = links.get(of)
+
+        return ", ".join(found) if isinstance(found, dict) else found
+
+    def _words(self, row: dict) -> str:
+        """The texts of a row, for the search, its mouse as people write it."""
+        words = [f"m{int(row['mouse_id'])}", f"{int(row['objective'])}x"]
+        words.append(show_day(row["day"], year=True))
+        words += [value for value in row.values() if isinstance(value, str)]
+        words += [show(self._linked(row, "conditions")), self._qc(row)]
+        words += ["flagged"] * flagged(row)
+
+        return " ".join(words).lower()
 
     def _heading(self, row: dict) -> Any:
         grouping = self.grouping.currentText()
@@ -398,12 +421,3 @@ def _goal(row: dict) -> Any:
     goals = (annotation(row, target, "goal") for target in (EXPERIMENT, SESSION))
 
     return next(filter(_said, goals), None)
-
-
-def _words(row: dict) -> str:
-    """Every text of a row, for the search, with its mouse as people write it."""
-    words = [f"m{int(row['mouse_id'])}", f"{int(row['objective'])}x"]
-    words.append(show_day(row["day"], year=True))
-    words += [value for value in row.values() if isinstance(value, str)]
-
-    return " ".join(words + ["flagged"] * flagged(row)).lower()

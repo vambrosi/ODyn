@@ -6,7 +6,7 @@ file, and the same wherever the main folder is mounted.
 import json
 import os
 
-from generate_data import a_tested_experiment
+from generate_data import a_tested_experiment, some_recordings
 
 from odyn.cluster.slurm import _job_state
 from odyn.qc import (
@@ -14,6 +14,7 @@ from odyn.qc import (
     qc_path,
     qc_summary,
     read_qc_summary,
+    recording_links,
     write_qc_summary,
 )
 
@@ -34,6 +35,71 @@ def test_the_view_holds_paths_inside_the_main_folder(tmp_path, monkeypatch):
 
     # Every user's rows, each saying whose
     assert {row["user"] for row in summary["recordings"]} == {"tester"}
+
+
+def test_the_view_has_what_goes_with_each_experiment(tmp_path):
+    db = some_recordings(tmp_path)
+
+    # Five acquisitions, in two runs of a program, one condition after another,
+    # and one with no trial. Vials made on two days, and two videos
+    with db._writing() as cur:
+        cur.execute("DELETE FROM acquisitions;")
+        cur.executescript("""
+            INSERT INTO odors (odor_id, odor_name) VALUES (901, 'lemon');
+            INSERT INTO panels (panel_id, panel_name) VALUES (9, 'Two odors');
+            INSERT INTO panel_positions (panel_id, vial_position, odor_id)
+                VALUES (9, 1, 901), (9, 2, 901);
+            INSERT INTO vials ( vial_id, panel_id, vial_position, vial_sccm
+                              , total_sccm, total_volume_ml, made_on )
+                VALUES (1, 9, 1, 100, 1000, 5, '2025-12-30')
+                     , (2, 9, 2, 100, 1000, 5, '2025-12-27');
+            INSERT INTO experiment_vials VALUES (1, 1), (1, 2);
+            INSERT INTO programs ( program_id, exp_id, program_name, program_type
+                                 , program_start, program_path )
+                VALUES (1, 1, 'passive', 'passive', '2026-01-01 10:00:00', 'a')
+                     , (2, 1, 'passive', 'passive', '2026-01-01 11:00:00', 'b');
+            """)
+
+        for n, program_id in enumerate((1, 1, 2, 2, None), start=2):
+            when = f"2026-01-01 1{n}:00:00"
+            cur.execute(
+                "INSERT INTO acquisitions VALUES (?, 1, ?, ?, 400);",
+                (n, when, f"20260101/m1/e1/raw/m1_e1_0000{n}.tif"),
+            )
+
+            if program_id is not None:
+                cur.execute(
+                    "INSERT INTO trials VALUES (?, ?, ?, ?, 901, 'na', ?, ?, 1);",
+                    (n, when, when, when, n, program_id),
+                )
+
+        for name in ("one.mp4", "two.mp4"):
+            cur.execute(
+                "INSERT INTO streams (exp_id, stream_type, file_path, method_call_id)"
+                " VALUES (1, 'pupil_video', ?, 1);",
+                (name,),
+            )
+
+    for acq_id, condition in ((2, "ket/xyl"), (2, "baseline"), (3, "baseline")):
+        db.add_annotations(
+            target_type="acquisition", target_id=acq_id, values={"condition": condition}
+        )
+
+    db.add_annotations(
+        target_type="acquisition", target_id=5, values={"condition": "ket/xyl"}
+    )
+
+    # By TIFF number. The last condition counts, and the oldest vial
+    assert recording_links(db) == {
+        1: {
+            "conditions": {"baseline": "2-3", "ket/xyl": "5"},
+            "programs": {"passive": "2-3, 4-5"},
+            "panel": "Two odors",
+            "made_on": "2025-12-27",
+            "videos": 2,
+        }
+    }
+    assert qc_summary(db)["links"]["1"]["videos"] == 2
 
 
 def test_a_view_of_another_version_is_not_read(tmp_path):

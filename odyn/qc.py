@@ -55,7 +55,7 @@ from .locking import file_lock
 from .mcor_sweep import run_numbers
 from .shared import read_json, write_json
 from .steps import STOPPED_STATES
-from .utils import jsonable
+from .utils import acquisition_number, jsonable, number_spans
 
 QC_FILE = "qc.json"
 
@@ -480,6 +480,72 @@ def my_missing(db, mine: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 
 
+# The acquisitions in the order they were taken, each with the condition it was
+# annotated with and the olfactometer program it came with
+ACQUISITIONS_QUERY = """
+SELECT a.exp_id, a.raw_path, t.program_id, p.program_name, (
+       SELECT value FROM annotations
+        WHERE target_type = 'acquisition' AND target_id = a.acq_id
+          AND key = 'condition'
+        ORDER BY annotation_id DESC LIMIT 1
+       ) AS condition
+  FROM acquisitions AS a
+  LEFT JOIN trials AS t USING (acq_id)
+  LEFT JOIN programs AS p USING (program_id)
+ ORDER BY a.exp_id, a.acq_start;
+"""
+
+# The odor panel of each experiment, and when the oldest of its vials was made
+PANELS_QUERY = """
+SELECT exp_id, GROUP_CONCAT(DISTINCT panel_name) AS panel, MIN(made_on) AS made_on
+  FROM experiment_vials
+  JOIN vials USING (vial_id)
+  JOIN panels USING (panel_id)
+ GROUP BY exp_id;
+"""
+
+VIDEOS_QUERY = """
+SELECT exp_id, COUNT(*) AS videos FROM streams
+ WHERE stream_type = 'pupil_video' GROUP BY exp_id;
+"""
+
+
+def recording_links(db) -> dict[int, dict]:
+    """
+    What goes with each experiment, by its id: the TIFF numbers of each of its
+    `conditions` and olfactometer `programs` (`{"baseline": "1-80"}`), its odor
+    `panel` and when the vials were `made_on`, and how many pupil `videos` it
+    has. What it has not is left out.
+    """
+    found: dict[int, dict] = {}
+    acquisitions = db.from_query(ACQUISITIONS_QUERY)
+    acquisitions["number"] = acquisitions["raw_path"].map(acquisition_number)
+
+    for exp_id, taken in acquisitions.dropna(subset="number").groupby("exp_id"):
+        links = {
+            "conditions": _numbers(taken, "condition", "condition"),
+            "programs": _numbers(taken, "program_id", "program_name"),
+        }
+        found[int(exp_id)] = {name: of for name, of in links.items() if of}
+
+    for query in (PANELS_QUERY, VIDEOS_QUERY):
+        for exp_id, row in db.from_query(query).set_index("exp_id").iterrows():
+            found.setdefault(int(exp_id), {}).update(row.dropna())
+
+    return found
+
+
+def _numbers(taken: pd.DataFrame, by: str, name: str) -> dict[str, str]:
+    """The TIFF numbers of `taken`, `by` a column, under the `name` of each."""
+    said: dict[str, list[str]] = {}
+
+    for _, some in taken.groupby(by, sort=False):
+        numbers = sorted(some["number"].astype(int))
+        said.setdefault(str(some[name].iloc[0]), []).append(number_spans(numbers))
+
+    return {one: ", ".join(spans) for one, spans in said.items()}
+
+
 def qc_summary(db) -> dict:
     """
     Everything the QC page shows, for every user, as JSON: the recordings and
@@ -487,7 +553,8 @@ def qc_summary(db) -> dict:
     `my_tests`), each group's latest pick, raw check and approval, how far
     its segmentation is (`segmentation_states`), the users' names, what the
     cluster did last, and the file list of every folder a download takes
-    (`files`, a `Listing.seen`). Reads the database and lists
+    (`files`, a `Listing.seen`). And what goes with each experiment
+    (`recording_links`), for the Experiments page. Reads the database and lists
     the share: quick on the cluster, slow over a network.
     """
     listing = Listing()
@@ -518,6 +585,7 @@ def qc_summary(db) -> dict:
             "raw_checks": latest_raw_checks(db),
             "approvals": latest_approvals(db),
             "segmentation": segmentation_states(db),
+            "links": recording_links(db),
             "users": dict(zip(users["user_name"], users["display_name"])),
             "heartbeat": heartbeat(db.main_folder, db.project),
             "requests_waiting": len(pending_requests(db.main_folder, db.project)),

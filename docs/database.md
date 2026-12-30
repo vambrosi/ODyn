@@ -360,7 +360,11 @@ each group's latest pick, raw check and approval, how far its
 segmentation is (the latest call of each step and the newest job of each
 kind), the users' names, what the cluster did last, and the file list
 (names, sizes, times) of every folder a download takes. Paths in it are
-inside the main folder, which each machine mounts elsewhere.
+inside the main folder, which each machine mounts elsewhere. For the
+Experiments page, it also has what goes with each experiment: the TIFF
+numbers of its conditions and programs, its odor panel, and its videos.
+Asking the database for them would hold its lock for about 50 page reads
+each time an experiment is looked at.
 
 - **Written on the cluster,** by one function, `qc_summary(db)`: in full by
   each tick, and again by each motion correction job as it ends (`python -m

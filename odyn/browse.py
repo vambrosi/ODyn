@@ -167,6 +167,16 @@ MOUSE_DATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
 }
 
 
+# And what goes with an experiment, from the QC view (`qc.recording_links`)
+LINKS = {
+    "Conditions": "conditions",
+    "Programs": "programs",
+    "Odor panel": "panel",
+    "Vials made on": "made_on",
+    "Pupil videos": "videos",
+}
+
+
 def _annotations(db, target_type: str) -> pd.DataFrame:
     """`db.annotations_for`, empty when the project annotates none of them."""
     if target_type not in db.annotation_keys.index.get_level_values("applies_to"):
