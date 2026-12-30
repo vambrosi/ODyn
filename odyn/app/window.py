@@ -2,7 +2,7 @@
 The main window: two bars of buttons around the page being shown, a panel of
 text under it, a bottom bar, and the worker thread that owns the database.
 
-- **Left bar**: DB views and insertions at the top, the Recorder at the bottom.
+- **Left bar**: the pages, with the tables of the database at the foot.
 - **Right bar**: the day's sessions, each followed by its parts (experiments
   `e1`, `e2`..., and its z-stacks), at the top, and what you can do to them
   at the bottom (add, remove, undo, check, and submit).
@@ -40,6 +40,7 @@ from .context import Context
 from ..drafts.draft import FOLDER_OF, Draft, drafts_folder
 from .forms import WheelGuard
 from .guide import Guide
+from .pane_experiments import ExperimentsPane
 from .pane_qc import QcPane
 from .pane_recorder import RecorderPane
 from .pane_registry import MicePane, OdorsPane, PanelsPane, UsersPane
@@ -159,6 +160,7 @@ class MainWindow(QMainWindow):
         self.group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
 
         self.users = UsersPane(self.context)
+        self.experiments = ExperimentsPane(self.context)
         self.mice = MicePane(self.context)
         self.odors = OdorsPane(self.context)
         self.panels = PanelsPane(self.context)
@@ -175,8 +177,9 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.sessions.part_page)
         self.pages.addWidget(self.sessions.no_session_page)
 
-        # Left: registries and browsing
+        # Left: the pages, the tables as they are at the foot
         self.left = side_bar("Pages", self.row)
+        self.left_foot = foot(self.left)
         self.row.addWidget(line(vertical=True))
         self.row.addWidget(middle, 1)
         self.row.addWidget(line(vertical=True))
@@ -185,10 +188,10 @@ class MainWindow(QMainWindow):
         for entry in (
             ("users", "Users", self.users),
             None,
+            ("experiments", "Experiments", self.experiments),
             ("mice", "Mice", self.mice),
             ("odors", "Odors", self.odors),
             ("panels", "Panels", self.panels),
-            ("tables", "Tables", self.tables),
             None,
             ("qc", "Quality Control", self.qc),
         ):
@@ -197,6 +200,8 @@ class MainWindow(QMainWindow):
             else:
                 key, title, pane = entry
                 self._page_action(self.left, key, title, pane)
+
+        self._page_action(self.left_foot, "tables", "Tables", self.tables)
 
         # Right: the day's sessions (rebuilt as they change), the day's
         # actions at the foot
@@ -246,6 +251,12 @@ class MainWindow(QMainWindow):
         self.tip.setObjectName("tip")
         bar.addWidget(self.tip)
         self.tip.hide()
+        # What the page shown says of itself, while there is no other text
+        self.resting = QLabel()
+        self.resting.setContentsMargins(style.STATUS_INSET_PX, 0, 0, 0)
+        bar.addWidget(self.resting)
+        self.pages.currentChanged.connect(lambda _: self.resting.setText(""))
+        self.experiments.counted.connect(self.resting.setText)
         # A database this computer cannot write: said once, and kept in view,
         # first of the widgets at the right
         self.read_only_label = QLabel("Read-only database")
@@ -298,6 +309,7 @@ class MainWindow(QMainWindow):
         self.sessions.listed.connect(self._refresh_undo)
         self.sessions.reported.connect(lambda text: self.panel.show_text("Check", text))
         self.qc.restored.connect(self._restored)
+        self.experiments.mouse_wanted.connect(self._show_mouse)
         self.sessions.part_added.connect(
             lambda name: self.open_part(self.context.draft, name)
         )
@@ -310,11 +322,8 @@ class MainWindow(QMainWindow):
         self.guide = Guide(
             central,
             lambda: [
-                (
-                    self.left,
-                    [a for p, a in self.page_actions.items() if p is not self.recorder],
-                    {},
-                ),
+                (self.left, self.left.actions(), {}),
+                (self.left_foot, self.left_foot.actions(), {}),
                 (
                     self.foot,
                     self.commands,
@@ -538,6 +547,10 @@ class MainWindow(QMainWindow):
 
         return action
 
+    def _show_mouse(self, mouse_id: int) -> None:
+        self.show_page(self.mice)
+        self.mice.reload(show=mouse_id)
+
     # ----------------------------------------------------------------- #
     # The bottom bar
     # ----------------------------------------------------------------- #
@@ -551,6 +564,7 @@ class MainWindow(QMainWindow):
         """The bottom bar's left box, hidden when there is nothing to say."""
         self.tip.setText(text)
         self.tip.setVisible(bool(text))
+        self.resting.setVisible(not text)
 
     def event(self, event: QEvent) -> bool:
         """What a hovered button does goes to the bottom bar's left label."""
@@ -574,6 +588,10 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        if not self.experiments.let_go():
+            event.ignore()
+            return
+
         if self.recorder.active:
             answer = QMessageBox.question(
                 self,

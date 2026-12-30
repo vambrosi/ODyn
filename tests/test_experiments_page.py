@@ -1,0 +1,428 @@
+"""
+The Experiments page, offscreen: the table with its headings, the card that
+reads and writes notes and fields, and what happens to what was typed.
+"""
+
+import os
+import time
+
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Needs Qt and the system libraries it loads: skipped where either is missing
+try:
+    from PySide6.QtCore import QEventLoop, QPoint, Qt
+    from PySide6.QtGui import QTextDocumentFragment
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+except ImportError as error:  # a missing library, not a missing module
+    pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
+
+from generate_data import some_recordings  # noqa: E402
+
+from odyn import Database  # noqa: E402
+from odyn.app.context import Context  # noqa: E402
+from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
+from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
+from odyn.app.worker import DatabaseWorker  # noqa: E402
+from odyn.utils import show_day  # noqa: E402
+
+E1, E2, OTHER = ("experiment", 1), ("experiment", 2), ("experiment", 3)
+STACK = ("zstack", 2)
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait_until(condition, seconds: float = 20) -> None:
+    """Spin the event loop until `condition()` holds."""
+    deadline = time.monotonic() + seconds
+
+    while not condition():
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
+        assert time.monotonic() < deadline
+
+
+@pytest.fixture
+def page(app, tmp_path):
+    """The page of a database with some notes, as ben."""
+    db = some_recordings(tmp_path)
+
+    for target, values in (
+        ("experiment", {"note": "PMT off\nduring acq 81\n", "flag": True}),
+        ("experiment", {"goal": "deep cells", "pmt_gain": 20, "laser_power_920": 30}),
+        ("session", {"note": "pupil covered", "goal": "before and after ket"}),
+    ):
+        db.add_annotations(target_type=target, target_id=1, values=values)
+
+    worker = DatabaseWorker(tmp_path, None, user="ben")
+    opened = []
+    worker.opened.connect(lambda: opened.append(True))
+    worker.start()
+    wait_until(lambda: opened)
+    context = Context(worker, tmp_path, tmp_path / "drafts")
+    page = ExperimentsPane(context)
+    page.counts = []
+    page.counted.connect(page.counts.append)
+    page.resize(1400, 900)
+    page.show()
+    settle(page)
+
+    yield page
+
+    worker.stop()
+
+
+def settle(page) -> None:
+    """Wait for the database, and for the card to have read who wrote what."""
+    wait_until(lambda: not (page.context.pending or page.card.reading.isActive()))
+
+
+def pick(page, key) -> None:
+    """Select a row, as a click does."""
+    table = page.table
+    rows = [item for item in lines(table) if table.heading_of(item) is None]
+    keys = [row.key for row in table._shown]
+    table.setCurrentItem(rows[keys.index(key)])
+    settle(page)
+
+
+def lines(table) -> list:
+    """The items of a table from the top, headings included."""
+    found = []
+
+    for i in range(table.topLevelItemCount()):
+        heading = table.topLevelItem(i)
+        found += [heading, *(heading.child(j) for j in range(heading.childCount()))]
+
+    return found
+
+
+def shown(table) -> list[Heading | list[str]]:
+    """The headings of a table, and the texts of its rows."""
+    return [
+        table.heading_of(one) or [one.text(i) for i in range(table.columnCount())]
+        for one in lines(table)
+    ]
+
+
+def rows_of(table) -> list[dict[str, str]]:
+    """The texts of its rows, by column."""
+    rows = [row for row in shown(table) if not isinstance(row, Heading)]
+
+    return [dict(zip(table.columns, row)) for row in rows]
+
+
+def click(table, item, x: int) -> None:
+    """Click on the line of `item`, `x` px from the left."""
+    middle = table.visualItemRect(item).center().y()
+    left = Qt.MouseButton.LeftButton
+    QTest.mouseClick(table.viewport(), left, pos=QPoint(x, middle))
+
+
+def notes_of(card) -> list[tuple[str, str, str, bool]]:
+    """Each note: what it is about, who wrote it and when, its text and flag."""
+    return [
+        (one.title.text(), one.by.text(), one.box.toPlainText(), one.flag.isChecked())
+        for one in card.notes
+    ]
+
+
+def annotations(page) -> list[tuple]:
+    """What was written by ben: target, id, key and value."""
+    db = Database(page.context.main_folder)
+    query = """
+        SELECT target_type, target_id, key, value FROM annotations
+        JOIN method_calls USING (method_call_id) WHERE user = 'ben'
+        ORDER BY annotation_id;
+    """
+
+    return [tuple(row) for row in db.from_query(query).itertuples(index=False)]
+
+
+def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
+    table, picked = GroupedTable(), []
+    table.picked.connect(picked.append)
+    m2, m1 = Heading("m2", "Thy1-GCaMP", "2 days"), Heading("m1")
+    days = [date(2026, 1, day) for day in (9, 8, 7)]
+    groups = [
+        (m2, [Row("a", [days[0], 10.0]), Row("b", [days[1], 9.0])]),
+        (m1, [Row("c", [days[2], None]), Row("d", ["two\nlines", 3.0])]),
+    ]
+    table.fill(["Day", "Depth"], groups)
+    assert shown(table) == [
+        m2,
+        [show_day(days[0]), "10"],
+        [show_day(days[1]), "9"],
+        m1,
+        [show_day(days[2]), ""],
+        ["two lines", "3"],
+    ]
+
+    # Numbers as numbers and blanks last, under each heading: up, down, and as is
+    for depths in (["9", "10", "3", ""], ["10", "9", "3", ""], ["10", "9", "", "3"]):
+        table.header().sectionClicked.emit(1)
+        assert [row["Depth"] for row in rows_of(table)] == depths
+
+    # The keys go from row to row, past the headings
+    table.show()
+    table.setCurrentItem(lines(table)[1])
+
+    for key in (Qt.Key.Key_Down, Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Up):
+        QTest.keyClick(table, key)
+
+    QTest.keyClick(table, Qt.Key.Key_Up)  # there is none above
+    assert picked == ["a", "b", "c", "b", "a"]
+    picked.clear()
+
+    # A row is picked, and a heading folded
+    first, *_, last = lines(table)
+    table.setCurrentItem(last)
+    assert picked == ["d"]
+    click(table, first, 60)
+    assert not first.isExpanded() and table.grab().width()  # draws them
+
+    # Both stay when it is filled again, even after the row was gone for a while,
+    # and a search shows what is folded
+    table.fill(["Day", "Depth"], groups[:1])
+    assert not lines(table)[0].isExpanded() and table.currentItem() is None
+    table.fill(["Day", "Depth"], groups, unfold=True)
+    assert lines(table)[0].isExpanded()
+    assert table.currentItem() is lines(table)[-1] and picked == ["d"]
+
+    # A name can be a link, beside which the heading folds
+    named = []
+    table.named.connect(named.append)
+    table.links = True
+    click(table, lines(table)[0], 45)
+    assert named == ["m2"] and lines(table)[0].isExpanded()
+    click(table, lines(table)[0], 300)
+    assert named == ["m2"] and not lines(table)[0].isExpanded()
+
+    # Rows need no heading
+    table.fill(["Day", "Depth"], [(None, groups[0][1])])
+    assert [row["Depth"] for row in rows_of(table)] == ["10", "9"]
+
+
+def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
+    first, second = show_day("2026-01-01"), show_day("2026-01-02")
+    assert [row[:3] for row in shown(page.table)] == [
+        ("m2", "", "3 recordings"),
+        [second, "z-stack (e1)", ""],
+        [second, "e1", ""],
+        [second, "z-stack", ""],
+        ("m1", "DAT-Cre (het), TIGRE2 (het), F", "2 recordings"),
+        [first, "e2 grab", "before and after ket"],
+        [first, "e1", "deep cells"],
+    ]
+    assert page.counts[-1] == "5 recordings of 2 mice"
+    assert [row["Notes"] for row in rows_of(page.table)][-2:] == [
+        "pupil covered (session)",
+        "PMT off during acq 81; pupil covered (session)",
+    ]
+
+    page.grouping.setCurrentText("Day")
+    assert shown(page.table)[0] == ("Jan 2, 2026", "", "3 recordings")
+    assert shown(page.table)[1][:2] == ["m2", "z-stack (e1)"]
+
+    # Rows with every word, wherever it is
+    for words in ("PMT m1", "flagged", "tigre2 jan loop"):
+        page.search.setText(words)
+        assert [row["Exp"] for row in rows_of(page.table)] == ["e1"]
+        assert page.counts[-1] == "1 of 5 recordings"
+
+    page.search.clear()
+    page.columns.setCurrentText("All fields")
+    e1 = rows_of(page.table)[-1]
+    assert e1["PMT gain"] == "20" and "30" in e1.values()  # typed, and read
+    assert e1["Session: Goal"] == "before and after ket"
+
+
+def test_the_mouse_and_the_day_are_links(page):
+    wanted = []
+    page.mouse_wanted.connect(wanted.append)
+    page.table.named.emit("m2")
+    pick(page, E1)
+    page.card.title.linkActivated.emit("mouse")
+    assert wanted == [2, 1]
+
+    page.search.setText("m1")
+    page.card.title.linkActivated.emit("day")
+    assert page.grouping.currentText() == "Day" and page.table.selected == E1
+    assert page.counts[-1] == "5 recordings of 2 mice"
+
+
+def test_the_card_writes_what_changed_and_nothing_else(page):
+    card, today = page.card, show_day(date.today())
+    assert not card.save_changes.isEnabled()  # nothing is shown yet
+
+    pick(page, E1)
+    title = QTextDocumentFragment.fromHtml(card.title.text()).toPlainText()
+    assert title == "m1 › Jan 1, 2026 › e1"
+    assert "3 acquisitions" in card.facts.text()
+    assert notes_of(card) == [
+        ("Experiment", f"ana, {today}", "PMT off\nduring acq 81\n", True),
+        ("Session", f"ana, {today}", "pupil covered", False),
+        ("Mouse", "none", "", False),
+    ]
+    assert not card.flag.isHidden()
+    own = card.sections["experiment"].form.rows
+    assert own["goal"].value() == "deep cells"
+    assert own["goal"].editor.toolTip().endswith(f"ana, {today}")
+
+    card.save()
+    assert annotations(page) == []  # nothing was typed (a line ends the note)
+
+    # A text, a number emptied and another filled in, a flag taken back
+    assert card.notes[2].box.isHidden()  # with nothing in it, until asked for
+    menu = card.add_note.menu()
+    menu.aboutToShow.emit()
+    assert [one.text() for one in menu.actions()] == ["Experiment", "Session", "Mouse"]
+    menu.actions()[2].trigger()
+    assert not card.notes[2].box.isHidden()
+    card.notes[2].box.setPlainText("left bulb ")
+    card.notes[0].flag.setChecked(False)
+    assert card.flag.isHidden()
+    own["pmt_gain"].editor.clear()
+    own["block_iti_s"].editor.setText("35")
+    card.save_changes.click()
+    assert not card.save_changes.isEnabled()  # until it is written
+    settle(page)
+    assert sorted(annotations(page)) == [
+        ("experiment", 1, "block_iti_s", 35.0),
+        ("experiment", 1, "flag", None),
+        ("experiment", 1, "pmt_gain", None),
+        ("mouse", 1, "note", "left bulb"),
+    ]
+    assert card.save_changes.isEnabled() and not card.typing()
+    assert notes_of(card)[2] == ("Mouse", f"ben, {today}", "left bulb", False)
+
+    # The other experiment of the mouse has its note too, in the table as well
+    assert shown(page.table)[-2][-1] == ("pupil covered (session); left bulb (mouse)")
+    pick(page, E2)
+    assert notes_of(card)[2][2] == "left bulb"
+
+    # What cannot be read is said, and nothing is written
+    card.sections["experiment"].form.rows["pmt_gain"].editor.setText("high")
+    card.save()
+    assert page.context.last_report[0] == "Save changes"
+    assert len(annotations(page)) == 4
+
+
+def test_a_zstack_has_a_card_too(page):
+    pick(page, STACK)
+    card = page.card
+    assert "61 slices of 2 µm" in card.facts.text()
+    assert card.notes[0].title.text() == "Z-stack"
+    assert card.sections["experiment"].isHidden()
+    card.sections["zstack"].form.rows["z_landmark"].editor.setText("bubble")
+    card.save()
+    settle(page)
+    assert annotations(page) == [("zstack", 2, "z_landmark", "bubble")]
+
+
+def test_the_empty_fields_wait_behind_a_button(page):
+    pick(page, E1)
+    section = page.card.sections["experiment"]
+    rows = list(section.form.rows.values())
+    seen = [row for row in rows if not row.isHidden()]
+    assert seen[:6] == rows[:6] and len(seen) < len(rows)
+    assert section.more.text() == f"Show {len(rows) - len(seen)} more fields"
+
+    section.more.click()
+    assert not any(row.isHidden() for row in rows)
+    pick(page, E2)  # and stay for the next one
+    assert not any(row.isHidden() for row in rows)
+    section.more.click()
+    assert sum(not row.isHidden() for row in rows) == 6
+
+
+def test_what_was_typed_is_not_lost_without_asking(page, monkeypatch):
+    asked, card = [], page.card
+
+    def answer(yes):
+        monkeypatch.setattr(
+            page.context, "confirm", lambda *text: asked.append(text[1]) or yes
+        )
+
+    answer(False)
+    pick(page, E1)
+    pick(page, E2)
+    assert not asked  # nothing was typed
+
+    card.notes[0].box.setPlainText("woke up")
+    pick(page, E1)
+    assert asked == ["Discard the changes to 20260101/m1/e2?"]
+    assert card.key == page.table.selected == E2
+    assert not page.let_go()  # as when the app closes
+
+    # Others write, and the page is shown again: the text stays
+    page.reload()
+    settle(page)
+    assert card.notes[0].box.toPlainText() == "woke up"
+
+    answer(True)
+    pick(page, E1)
+    assert card.key == E1 and page.let_go()
+    pick(page, E2)
+    assert card.notes[0].box.toPlainText() == ""
+
+
+def test_what_could_not_be_saved_is_still_there(page, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError("the network is down")
+
+    pick(page, E2)
+    page.card.notes[0].box.setPlainText("woke up")
+    monkeypatch.setattr(Database, "add_annotations", refuse)
+    page.card.save()
+    assert not page.card.typing()  # it is on its way
+    settle(page)
+    assert page.card.typing()  # and is asked about again
+
+    page.card.save()
+    pick(page, E1)
+    title, message = page.context.last_report
+    assert title == "save the changes to 20260101/m1/e2 failed"
+    assert "the network is down" in message
+    assert page.card.notes[0].box.toPlainText() == "PMT off\nduring acq 81\n"
+
+    monkeypatch.undo()
+    pick(page, E2)
+    assert page.card.notes[0].box.toPlainText() == "woke up"
+    page.card.save()
+    settle(page)
+    assert annotations(page) == [("experiment", 2, "note", "woke up")]
+
+
+def test_a_read_only_database_is_only_read(page):
+    page.context.worker.read_only = "no write permission"
+    pick(page, E1)
+    assert page.card.show_folder.isEnabled()
+    assert not page.card.save_changes.isEnabled()
+
+
+def test_the_folder_of_a_recording_opens(page, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        "odyn.app.card.QDesktopServices.openUrl",
+        lambda url: opened.append(url.toLocalFile()) or True,
+    )
+    main = page.context.main_folder
+    (main / "20260101/m1/e1").mkdir(parents=True)
+
+    for key in (E1, STACK):  # a folder, and the one of a file
+        pick(page, key)
+        page.card.show_folder.click()
+
+    assert [Path(one) for one in opened] == [
+        main / "20260101/m1/e1",
+        main / "20260102/m2/zstacks/raw",
+    ]

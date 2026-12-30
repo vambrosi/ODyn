@@ -57,8 +57,9 @@ class TableAndForm(QWidget):
     again whenever its page is shown, so it is never forgotten behind the arrow.
     """
 
-    # Shared by every page; dragging any page's form changes it for all
-    form_px = FORM_PX
+    # Shared by every page; dragging any page's form changes it for all. (A
+    # class made from this one has its own.)
+    form_px = least_px = FORM_PX
 
     def __init__(
         self,
@@ -84,7 +85,7 @@ class TableAndForm(QWidget):
         self.form.setWidgetResizable(True)
         self.form.setFrameShape(QScrollArea.Shape.NoFrame)
         self.form.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.form.setMinimumWidth(FORM_PX)
+        self.form.setMinimumWidth(self.least_px)
 
         # Under it, the arrow, which stays when the rest is hidden, and `buttons`
         rule, ending = line(), QWidget()
@@ -153,12 +154,12 @@ class TableAndForm(QWidget):
 
         if total:
             least = self.side.minimumSizeHint().width()
-            own = max(min(TableAndForm.form_px, total - 100), least)
+            own = max(min(self.form_px, total - 100), least)
             self.splitter.setSizes([total - own, own])
 
     def _moved(self, *_) -> None:
         if self.is_open():
-            TableAndForm.form_px = self.splitter.sizes()[1]
+            type(self).form_px = self.splitter.sizes()[1]
 
 
 def _titled(title: str) -> tuple[QWidget, QVBoxLayout]:
@@ -525,7 +526,9 @@ class MicePane(QWidget):
         self.virus_list.load(None, [])
         self.table.clearSelection()
 
-    def reload(self) -> None:
+    def reload(self, show: None | int = None) -> None:
+        """Read the mice again, and then `show` one of them, if there is it."""
+
         def load(db):
             carried = {
                 int(mouse_id): dict(zip(rows["line_name"], rows["genotype"]))
@@ -544,12 +547,15 @@ class MicePane(QWidget):
                 [str(name) for name in db.viruses.index],
             )
 
-        self.context.run(load, self._loaded, "mice", one_lock=True)
+        def loaded(found):
+            self.mice, self.carried, self.injected, lines, viruses = found
+            self.line_list.names, self.virus_list.names = lines, viruses
+            _model(self.table).set_frame(self.mice)
 
-    def _loaded(self, loaded) -> None:
-        self.mice, self.carried, self.injected, lines, viruses = loaded
-        self.line_list.names, self.virus_list.names = lines, viruses
-        _model(self.table).set_frame(self.mice)
+            if self.stored(show):
+                self.load(show)
+
+        self.context.run(load, loaded, "mice", one_lock=True)
 
     def stored(self, mouse_id) -> bool:
         return self.mice is not None and mouse_id in self.mice.index

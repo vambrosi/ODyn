@@ -44,6 +44,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication
 
+from .style import text_color
+
 FONT_FILE = (
     Path(__file__).parent / "assets/material-symbols" / "MaterialSymbolsRounded.ttf"
 )
@@ -90,6 +92,11 @@ GLYPHS = {
     "odors": ("labs", "", "o"),
     "panels": ("lab_panel", "", "p"),
     "tables": ("table", "", "t"),
+    "experiments": ("science", "", "e"),
+    "flag": ("flag", "", "!"),
+    "add": ("add", "", "+"),
+    "folded": ("chevron_right", "", ">"),
+    "unfolded": ("keyboard_arrow_down", "", "v"),
     "qc": ("fact_check", "", "q"),
     "add-session": ("calendar_today", "add_circle", "+s"),
     "add-experiment": ("science", "add_circle", "+e"),
@@ -168,6 +175,18 @@ def icon(name: str) -> QIcon:
         glyph = badge = ""
 
     return _shaded(glyph, badge, fallback, *_shades())
+
+
+def colored_icon(name: str, kind: str, filled: bool = True) -> QIcon:
+    """The named icon in one of the text colors (`style.text_color`)."""
+    glyph, badge, fallback = GLYPHS[name]
+    glyph, badge = (glyph, badge) if _family() else ("", "")
+    shape = _draw(glyph, badge, fallback, filled=filled)
+    made = QIcon(_tint(shape, text_color(kind).name()))
+    chosen = _shades()[2]  # on the row selected, as its text
+    made.addPixmap(_tint(shape, chosen), QIcon.Mode.Selected)
+
+    return made
 
 
 def label_icon(text: str) -> QIcon:

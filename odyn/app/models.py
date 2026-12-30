@@ -129,12 +129,12 @@ class FrameModel(QAbstractTableModel):
             name, direction = self._sorted_by
             column = self._columns.index(name)
             values = [row[column] for row in self._unsorted]
-            filled = [i for i in order if not _blank(values[i])]
+            filled = [i for i in order if not blank(values[i])]
             filled.sort(
-                key=lambda i: _sort_key(values[i]),
+                key=lambda i: sort_key(values[i]),
                 reverse=direction == Qt.SortOrder.DescendingOrder,
             )
-            order = filled + [i for i in order if _blank(values[i])]
+            order = filled + [i for i in order if blank(values[i])]
 
         self._order = order
         self._rows = [self._unsorted[i] for i in order]
@@ -233,7 +233,8 @@ def keep_selection(view) -> None:
     model.modelReset.connect(restore)
 
 
-def _blank(value: Any) -> bool:
+def blank(value: Any) -> bool:
+    """Whether a cell has nothing to show."""
     if value is None:
         return True
 
@@ -243,7 +244,7 @@ def _blank(value: Any) -> bool:
         return False
 
 
-def _sort_key(value: Any) -> tuple:
+def sort_key(value: Any) -> tuple:
     """Numbers by value, then dates, then text (ignoring case)."""
     if isinstance(value, bool):
         return (0, int(value), "")

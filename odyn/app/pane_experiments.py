@@ -1,0 +1,329 @@
+"""
+The Experiments page: every experiment and z-stack, under its mouse or its day,
+with a search, and the one selected on a card at the side (`card`), where its
+notes and fields are filled in.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable
+from datetime import date
+from functools import partial
+from typing import Any
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QLineEdit,
+    QPushButton,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..browse import (
+    EXPERIMENT,
+    MOUSE,
+    SESSION,
+    annotation,
+    flagged,
+    notes,
+    recordings,
+    where,
+)
+from ..drafts.fields import TEXT, Field, registry_fields
+from ..utils import show_day
+from .bars import line
+from .card import FLAG, NOTE, TITLES, Card
+from .context import Context
+from .grouped import GroupedTable, Heading, Mark, Row
+from .models import blank
+from .pane_registry import TableAndForm
+from .style import COMBO_EXTRA_PX, text_color
+from .symbols import colored_icon
+
+BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
+OVERVIEW, ALL_FIELDS = "Overview", "All fields"
+
+CARD_PX = 450
+
+Cells = dict[str, Callable[[dict], Any]]  # each column, and its cell for a row
+
+
+class Choice(QComboBox):
+    """A dropdown with what it picks before the pick ("Group by: Mouse")."""
+
+    def __init__(self, title: str, options: tuple[str, ...], parent=None):
+        super().__init__(parent)
+        self.title = f"{title}: "
+        self.setObjectName("choice")
+        self.addItems(options)
+
+    def _bold(self) -> QFont:
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.DemiBold)
+
+        return font
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt's name)
+        title = self.fontMetrics().horizontalAdvance(self.title)
+        bold = QFontMetrics(self._bold())
+        picks = [bold.horizontalAdvance(self.itemText(n)) for n in range(self.count())]
+        wide = title + max(picks, default=0) + COMBO_EXTRA_PX
+
+        return QSize(wide, super().sizeHint().height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 (Qt's name)
+        painter, option = QStylePainter(self), QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        room = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox,
+            option,
+            QStyle.SubControl.SC_ComboBoxEditField,
+            self,
+        )
+
+        for text, font in (
+            (self.title, self.font()),
+            (self.currentText(), self._bold()),
+        ):
+            painter.setFont(font)
+            painter.drawText(room, Qt.AlignmentFlag.AlignVCenter, text)
+            room.setLeft(room.left() + painter.fontMetrics().horizontalAdvance(text))
+
+
+class ListAndCard(TableAndForm):
+    """The card narrower than the forms, for the notes to fit in the list."""
+
+    form_px = least_px = CARD_PX
+
+
+class ExperimentsPane(QWidget):
+    """
+    The table of `browse.recordings`, and the card of the row selected.
+
+    The table is read again each time the page is shown, and when something is
+    written here. What was typed on the card and not saved stays through both,
+    and is only let go of when asked (`let_go`).
+    """
+
+    mouse_wanted = Signal(int)
+    counted = Signal(str)  # how many recordings the table has, in words
+
+    def __init__(self, context: Context, parent=None):
+        super().__init__(parent)
+        self.context = context
+        self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
+        self.fields: dict[str, list[Field]] = {}
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search mice, goals, words in notes")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _: self._show())
+        self.grouping = Choice("Group by", (BY_MOUSE, BY_DAY, NOT_GROUPED))
+        self.columns = Choice("Columns", (OVERVIEW, ALL_FIELDS))
+
+        for box in (self.grouping, self.columns):
+            box.currentTextChanged.connect(lambda _: self._show())
+
+        again = QPushButton("Reload")
+        again.clicked.connect(self.reload)
+        top = QHBoxLayout()
+        top.setContentsMargins(8, 8, 8, 8)
+        top.setSpacing(8)
+        top.addWidget(self.search, stretch=1)
+        top.addWidget(self.grouping)
+        top.addWidget(self.columns)
+        top.addWidget(again)
+
+        self.table = GroupedTable()
+        self.table.picked.connect(self._pick)
+        self.table.named.connect(lambda name: self.mouse_wanted.emit(int(name[1:])))
+        left = QWidget()
+        side = QVBoxLayout(left)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(0)
+        side.addLayout(top)
+        side.addWidget(line())
+        side.addWidget(self.table)
+
+        self.card = Card(context)
+        self.card.followed.connect(self._follow)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(ListAndCard(left, self.card, self.card.buttons))
+        context.changed.connect(lambda: self.isVisible() and self.reload())
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        # Others write too. With nothing new, this is one look at the file
+        self.reload()
+        super().showEvent(event)
+
+    def reload(self) -> None:
+        def load(db):
+            fields = {kind: registry_fields(db, kind) for kind in TITLES}
+
+            return recordings(db).reset_index().to_dict("records"), fields
+
+        self.context.run(load, self._loaded, "experiments", one_lock=True)
+
+    def _loaded(self, loaded) -> None:
+        rows, self.fields = loaded
+        self.rows = {(row["kind"], row["id"]): row for row in rows}
+        self._show()
+
+        if self.card.typing():
+            return
+
+        typed = {
+            kind: [field for field in fields if field.editable]
+            for kind, fields in self.fields.items()
+        }
+        self.card.set_fields(typed, self._answers())
+
+        if self.table.selected in self.rows:
+            self.card.show_row(self.table.selected, self.rows[self.table.selected])
+
+    def _answers(self) -> dict[str, dict[str, list[str]]]:
+        """The texts given before for each field, the most used first."""
+        answers: dict[str, dict[str, list[str]]] = {}
+
+        for target, fields in self.fields.items():
+            answers[target] = {}
+
+            for key in (field.key for field in fields if field.value_type == TEXT):
+                texts = [annotation(row, target, key) for row in self.rows.values()]
+                used = Counter(text for text in texts if isinstance(text, str))
+                answers[target][key] = [text for text, _ in used.most_common()]
+
+        return answers
+
+    def _cells(self) -> Cells:
+        """The columns picked, without the one the rows are grouped by."""
+        cells: Cells = {
+            "Day": lambda row: date.fromisoformat(row["day"]),
+            "Mouse": lambda row: f"m{int(row['mouse_id'])}",
+            "Exp": lambda row: row["name"]
+            + (" grab" if row["exp_type"] == "grab" else ""),
+            "Goal": _goal,
+            "Depth goal": partial(annotation, target=EXPERIMENT, key="depth_goal"),
+            "Obj": lambda row: f"{int(row['objective'])}x",
+            "Notes": notes,
+        }
+
+        if self.columns.currentText() == ALL_FIELDS:
+            for target, fields in self.fields.items():
+                of = f"{TITLES[target]}: " if target in (SESSION, MOUSE) else ""
+
+                for field in fields:
+                    if field.key not in (NOTE, FLAG):
+                        cell = partial(annotation, target=target, key=field.key)
+                        cells.setdefault(f"{of}{field.prompt}", cell)
+
+        hidden = {BY_MOUSE: "Mouse", BY_DAY: "Day"}.get(self.grouping.currentText())
+
+        return {title: cell for title, cell in cells.items() if title != hidden}
+
+    def _show(self) -> None:
+        """Fill the table with the rows that have every word of the search."""
+        wanted = self.search.text().lower().split()
+        found = {
+            key: row
+            for key, row in self.rows.items()
+            if all(word in _words(row) for word in wanted)
+        }
+        cells, groups = self._cells(), {}
+        flag = Mark(colored_icon("flag", "error"), text_color("error"))
+        marked = {list(cells).index("Notes"): flag}
+
+        for key, row in found.items():
+            values = [cell(row) for cell in cells.values()]
+            shown = Row(key, values, marked if flagged(row) else {})
+            groups.setdefault(self._heading(row), []).append(shown)
+
+        self.table.links = self.grouping.currentText() == BY_MOUSE
+        self.table.fill(
+            list(cells),
+            [(self._titled(name, rows), rows) for name, rows in groups.items()],
+            unfold=bool(wanted),
+        )
+        total, mice = _count(len(self.rows)), {r["mouse_id"] for r in found.values()}
+        of = "1 mouse" if len(mice) == 1 else f"{len(mice)} mice"
+
+        if self.isVisible():  # else it would be said of another page
+            said = f"{len(found)} of {total}" if wanted else f"{total} of {of}"
+            self.counted.emit(said)
+
+    def _heading(self, row: dict) -> Any:
+        grouping = self.grouping.currentText()
+
+        return {BY_MOUSE: row["mouse_id"], BY_DAY: row["day"]}.get(grouping)
+
+    def _titled(self, name: Any, rows: list[Row]) -> None | Heading:
+        """A heading in words: the mouse and its lines, or the day."""
+        if name is None:
+            return None
+
+        if self.grouping.currentText() == BY_DAY:
+            return Heading(show_day(name, year=True), count=_count(len(rows)))
+
+        first = self.rows[rows[0].key]
+        about = [first[key] for key in ("lines", "viruses", "mouse_sex")]
+        known = ", ".join(str(value) for value in about if _said(value))
+
+        return Heading(f"m{name}", known, _count(len(rows)))
+
+    def _follow(self, link: str) -> None:
+        """Go where the title of the card points: to the mouse, or the day."""
+        if link == "mouse":
+            self.mouse_wanted.emit(self.card.targets[MOUSE])
+        else:
+            self.search.clear()
+            self.grouping.setCurrentText(BY_DAY)
+
+    def _pick(self, key: tuple[str, int]) -> None:
+        if self.let_go():
+            self.card.show_row(key, self.rows[key])
+        else:
+            self.table.select(self.card.key)
+
+    def let_go(self) -> bool:
+        """Whether the card can show something else: asks if it was typed on."""
+        if self.card.typing() and not self.context.confirm(
+            "Unsaved changes",
+            f"Discard the changes to {where(self.card.key[0], self.card.row)}?",
+            "Discard",
+        ):
+            return False
+
+        return True
+
+
+def _count(rows: int) -> str:
+    return "1 recording" if rows == 1 else f"{rows} recordings"
+
+
+def _said(value: Any) -> bool:
+    return not blank(value)
+
+
+def _goal(row: dict) -> Any:
+    """What a recording was for, or its day when it does not say."""
+    goals = (annotation(row, target, "goal") for target in (EXPERIMENT, SESSION))
+
+    return next(filter(_said, goals), None)
+
+
+def _words(row: dict) -> str:
+    """Every text of a row, for the search, with its mouse as people write it."""
+    words = [f"m{int(row['mouse_id'])}", f"{int(row['objective'])}x"]
+    words.append(show_day(row["day"], year=True))
+    words += [value for value in row.values() if isinstance(value, str)]
+
+    return " ".join(words + ["flagged"] * flagged(row)).lower()

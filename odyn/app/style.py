@@ -149,6 +149,10 @@ QLineEdit#locked, QPlainTextEdit#locked {{
     /* read-only, looking like a locked field, but its text can be copied */
     background: palette(window);
 }}
+QComboBox#choice {{
+    /* picks how a page shows, so it looks as a button */
+    background: palette(button);
+}}
 QComboBox::drop-down {{
     subcontrol-origin: padding;
     subcontrol-position: center right;
@@ -188,11 +192,11 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     height: 6px;
 }}
 
-QListWidget, QTableView, QScrollArea, QGroupBox {{
+QListWidget, QTableView, QTreeView, QScrollArea, QGroupBox {{
     border: 1px solid palette(mid);
     border-radius: {RADIUS}px;
 }}
-QTableView#registryTable, QScrollArea#registryForm {{
+QTableView#registryTable, QTreeView#registryTable, QScrollArea#registryForm {{
     /* edge to edge: the bars' and the divider's lines frame them */
     border: none;
 }}
@@ -201,8 +205,18 @@ QLabel#title {{
     font-size: {TITLE_PX}px;
     font-weight: 600;
 }}
+QLabel#path {{
+    font-size: {TITLE_PX}px;
+}}
 QLabel#heading {{
     font-weight: 600;
+}}
+QPushButton#small {{
+    padding: 5px 10px;
+}}
+QPushButton::menu-indicator {{
+    image: none;
+    width: 0px;
 }}
 """
 
@@ -256,9 +270,14 @@ def required_label(text: str, required: bool = True) -> QLabel:
     return label
 
 
+def text_color(kind: str) -> QColor:
+    """The color of `computed`, `error`, `warning`, `ok` or `info` text."""
+    return QColor(TEXT_COLORS["dark" if is_dark() else "light"][kind])
+
+
 def text_style(kind: str) -> str:
-    """A `color:` stylesheet for `computed`, `error`, `warning`, `ok` or `info` text."""
-    return f"color: {TEXT_COLORS['dark' if is_dark() else 'light'][kind]};"
+    """The same color (see `text_color`), as a stylesheet."""
+    return f"color: {text_color(kind).name()};"
 
 
 def apply(app: None | QApplication = None) -> None:
@@ -285,8 +304,8 @@ def window_colors() -> dict[str, str]:
 
     `line` is every division (beside the bars, above the bottom panel, above
     the bottom bar), and `rule` the lighter one between the rows of a table;
-    `soft` is the background of the bottom panel's open tab, and `dim` the text
-    of the others.
+    `band` is the background of a heading among those; `soft` is that of the
+    bottom panel's open tab, and `dim` the text of the others.
     """
     palette = QApplication.palette()
     window = palette.color(QPalette.ColorRole.Window)
@@ -296,6 +315,7 @@ def window_colors() -> dict[str, str]:
     return {
         "line": window.darker(165 if is_dark() else 118).name(),
         "rule": mix(base, text, 0.12).name(),
+        "band": mix(base, text, 0.045).name(),
         "soft": mix(window, text, 0.12).name(),
         "dim": mix(text, window, 0.35).name(),
     }
@@ -312,18 +332,18 @@ def window_stylesheet() -> str:
 QScrollArea {{
     border: none;
 }}
-QListWidget, QTableView {{
+QListWidget, QTableView, QTreeView {{
     border-radius: 0px;
 }}
-QTableView {{
+QTableView, QTreeView {{
     outline: none; /* no frame around the cell clicked */
 }}
-QTableView::item {{
+QTableView::item, QTreeView::item {{
     border: none;
     border-bottom: 1px solid {c['rule']};
     padding: 0px {CELL_PADDING_PX - 3}px; /* and 3 px that Qt adds */
 }}
-QTableView::item:selected {{
+QTableView::item:selected, QTreeView::item:selected {{
     background: palette(highlight);
     color: palette(highlighted-text);
 }}
@@ -372,6 +392,31 @@ QGroupBox#first, QGroupBox#column {{
 QGroupBox#first {{
     padding-top: 40px;
     font-size: {TITLE_PX}px;
+}}
+QFrame#box {{
+    background: palette(base);
+    border: 1px solid {c['rule']};
+    border-radius: {RADIUS}px;
+}}
+QTextEdit#note {{
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+}}
+QToolButton#flag {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+}}
+QPushButton#link {{
+    background: transparent;
+    border: none;
+    padding: 2px 0px;
+    color: {text_color("info").name()};
+}}
+QPushButton#link:hover {{
+    text-decoration: underline;
 }}
 QFrame#line {{
     background: {c['line']};

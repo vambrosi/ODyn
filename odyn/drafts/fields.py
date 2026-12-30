@@ -231,7 +231,7 @@ def form_fields(db, applies_to: str) -> list[Field]:
     readable in the database, but nothing is typed under them.
     """
     return list(COLUMN_FIELDS.get(applies_to, ())) + [
-        field for field in _registry_fields(db, applies_to) if field.editable
+        field for field in registry_fields(db, applies_to) if field.editable
     ]
 
 
@@ -240,10 +240,10 @@ def annotation_fields(db, applies_to: str) -> list[Field]:
     The registry's keys a person fills in for this kind of thing: what a form
     that annotates an existing row (rather than a draft) should show.
     """
-    return [field for field in _registry_fields(db, applies_to) if field.editable]
+    return [field for field in registry_fields(db, applies_to) if field.editable]
 
 
-def _registry_fields(db, applies_to: str) -> list[Field]:
+def registry_fields(db, applies_to: str) -> list[Field]:
     """The annotation keys registered for this kind of thing."""
     registry = db.annotation_keys
 

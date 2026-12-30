@@ -156,9 +156,19 @@ def open_window(tmp_path, camera=None):
 
 
 def test_window_opens_on_users_with_every_page_in_the_left_bar(window):
-    tips = [a.toolTip() for a in window.left.actions() if not a.isSeparator()]
+    tips = [a.toolTip() for a in window.left.actions() if a.toolTip()]
 
-    assert tips == ["Users", "Mice", "Odors", "Panels", "Tables", "Quality Control"]
+    assert tips == [
+        "Users",
+        "Experiments",
+        "Mice",
+        "Odors",
+        "Panels",
+        "Quality Control",
+    ]
+    assert [a.toolTip() for a in window.left_foot.actions() if a.toolTip()] == [
+        "Tables"
+    ]
     assert window.pages.currentWidget() is window.users
     assert window.page_actions[window.users].isChecked()
     assert "tester" in window.user_label.text()
@@ -2203,6 +2213,26 @@ def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch)
     assert "rigid" in [run.name for run in qc.experiments.iloc[0]["finished"]]
 
 
+def test_the_experiments_page_leads_to_the_mice(window, tmp_path):
+    db = Database(tmp_path / "data", user="tester")
+    db.set_mouse(mouse_id=9, sex="M")
+    window.show_page(window.experiments)
+    settle(window.context)
+    assert window.resting.text() == "0 recordings of 0 mice"
+
+    window.experiments.mouse_wanted.emit(9)
+    settle(window.context)
+    assert window.pages.currentWidget() is window.mice
+    assert window.mice.form.values() == {"mouse_id": 9, "sex": "M"}
+    assert window.resting.text() == ""
+
+
+def test_closing_stops_for_what_was_typed(window, monkeypatch):
+    monkeypatch.setattr(window.experiments, "let_go", lambda: False)
+    assert not window.close() and window.isVisible()
+    monkeypatch.undo()
+
+
 def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monkeypatch):
     import gc
 
@@ -3463,13 +3493,14 @@ def test_guide_points_at_every_bar_button_with_no_session(window):
 
     pointers = guide.pointers()
     texts = [p.text for p in pointers]
-    assert texts[:6] == [
+    assert texts[:7] == [
         "Users",
+        "Experiments",
         "Mice",
         "Odors",
         "Panels",
-        "Tables",
         "Quality Control",
+        "Tables",
     ]
     assert "Add session" in texts and "Undo the last remove" in texts
     assert "Record the selected experiment" in texts
