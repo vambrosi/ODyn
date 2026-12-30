@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QStyle
 
 RADIUS = 6
 
@@ -327,6 +327,9 @@ def window_stylesheet() -> str:
     division lines everywhere; only buttons and input fields are rounded.
     """
     c = window_colors()
+    # What Qt leaves at both sides of the text of a cell: more on a Mac
+    metric = QStyle.PixelMetric.PM_FocusFrameHMargin
+    own = QApplication.style().pixelMetric(metric) + 1
 
     return f"""
 QScrollArea {{
@@ -341,7 +344,7 @@ QTableView, QTreeView {{
 QTableView::item, QTreeView::item {{
     border: none;
     border-bottom: 1px solid {c['rule']};
-    padding: 0px {CELL_PADDING_PX - 3}px; /* and 3 px that Qt adds */
+    padding: 0px {CELL_PADDING_PX - own}px;
 }}
 QTableView::item:selected, QTreeView::item:selected {{
     background: palette(highlight);

@@ -269,19 +269,18 @@ class ExperimentsPane(QWidget):
             if all(word in f"{_words(row)} {self._qc(row)}" for word in wanted)
         }
         cells, groups = self._cells(), {}
-        flag = Mark(colored_icon("flag", "error"), text_color("error"))
-        marked = {list(cells).index("Notes"): flag}
+        marked = {"Notes": Mark(colored_icon("flag", "error"), text_color("error"))}
 
         for key, row in found.items():
-            values = [cell(row) for cell in cells.values()]
+            values = {title: cell(row) for title, cell in cells.items()}
             shown = Row(key, values, marked if flagged(row) else {})
             groups.setdefault(self._heading(row), []).append(shown)
 
         self.table.links = self.grouping.currentText() == BY_MOUSE
+        self.table.searching = bool(wanted)
         self.table.fill(
             list(cells),
             [(self._titled(name, rows), rows) for name, rows in groups.items()],
-            unfold=bool(wanted),
         )
         total, mice = _count(len(self.rows)), {r["mouse_id"] for r in found.values()}
         of = "1 mouse" if len(mice) == 1 else f"{len(mice)} mice"

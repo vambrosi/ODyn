@@ -15,10 +15,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
-    from PySide6.QtCore import QEventLoop, QPoint, Qt
+    from PySide6.QtCore import QEventLoop, QPoint, QSize, Qt
     from PySide6.QtGui import QTextDocumentFragment
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import (
+        QApplication,
+        QProxyStyle,
+        QStyle,
+        QStyleOptionViewItem,
+    )
 
 except ImportError as error:  # a missing library, not a missing module
     pytest.skip(f"Qt cannot load here: {error}", allow_module_level=True)
@@ -29,6 +34,7 @@ from odyn import Database  # noqa: E402
 from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
+from odyn.app.style import window_stylesheet  # noqa: E402
 from odyn.app.worker import DatabaseWorker  # noqa: E402
 from odyn.browse import pipelines  # noqa: E402
 from odyn.utils import show_day  # noqa: E402
@@ -153,9 +159,13 @@ def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
     table.picked.connect(picked.append)
     m2, m1 = Heading("m2", "Thy1-GCaMP", "2 days"), Heading("m1")
     days = [date(2026, 1, day) for day in (9, 8, 7)]
+
+    def row(key, day, depth):
+        return Row(key, {"Day": day, "Depth": depth})
+
     groups = [
-        (m2, [Row("a", [days[0], 10.0]), Row("b", [days[1], 9.0])]),
-        (m1, [Row("c", [days[2], None]), Row("d", ["two\nlines", 3.0])]),
+        (m2, [row("a", days[0], 10.0), row("b", days[1], 9.0)]),
+        (m1, [row("c", days[2], None), row("d", "two\nlines", 3.0)]),
     ]
     table.fill(["Day", "Depth"], groups)
     assert shown(table) == [
@@ -194,7 +204,8 @@ def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
     # and a search shows what is folded
     table.fill(["Day", "Depth"], groups[:1])
     assert not lines(table)[0].isExpanded() and table.currentItem() is None
-    table.fill(["Day", "Depth"], groups, unfold=True)
+    table.searching = True
+    table.fill(["Day", "Depth"], groups)
     assert lines(table)[0].isExpanded()
     assert table.currentItem() is lines(table)[-1] and picked == ["d"]
 
@@ -210,6 +221,95 @@ def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
     # Rows need no heading
     table.fill(["Day", "Depth"], [(None, groups[0][1])])
     assert [row["Depth"] for row in rows_of(table)] == ["10", "9"]
+
+
+class MacMargins(QProxyStyle):
+    """Leaves as much around the text of a cell as macOS does."""
+
+    def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802
+        if metric == QStyle.PixelMetric.PM_FocusFrameHMargin:
+            return 4
+
+        return super().pixelMetric(metric, option, widget)
+
+
+@pytest.fixture
+def mac_margins(app):
+    before = app.style().name()
+    app.setStyle(MacMargins("Fusion"))
+
+    yield
+
+    app.setStyle(before)
+
+
+def test_columns_fit_their_texts_and_stay_as_they_were_left(app, mac_margins):
+    table = GroupedTable()
+    table.setStyleSheet(window_stylesheet())
+    table.resize(700, 400)
+    table.show()
+    days = [date(2026, 12, day) for day in range(10, 30)]
+    goals = ["pre and post ket"] * 19 + ["the glomerular layer, " * 20]
+    everything = {"Day": days, "Goal": goals, "Mouse": ["m301"] * 20, "Notes": goals}
+
+    def fill(columns, rows=range(20)):
+        cells = [{name: everything[name][n] for name in columns} for n in rows]
+        table.fill(columns, [(None, [Row(n, row) for n, row in zip(rows, cells)])])
+
+    def cut(name) -> int:
+        """How many texts of a column do not fit in it."""
+        option, column = QStyleOptionViewItem(), table.columns.index(name)
+        table.initViewItemOption(option)
+        option.features |= option.ViewItemFeature.HasDisplay
+        kind, needed = QStyle.ContentsType.CT_ItemViewItem, []
+
+        for item in lines(table):
+            option.text = item.text(column)
+            size = table.style().sizeFromContents(kind, option, QSize(), table)
+            needed.append(size.width())
+
+        return sum(width > table.columnWidth(column) for width in needed)
+
+    # What is short shows in full, and the one text longer than most does not
+    fill(["Day", "Goal", "Notes"])
+    assert (cut("Day"), cut("Goal")) == (0, 1)
+    day, goal = table.columnWidth(0), table.columnWidth(1)
+
+    # A double click shows more of it, but not so much that it hides the rest
+    table.header().sectionHandleDoubleClicked.emit(1)
+    assert goal < table.columnWidth(1) < 600
+    table.header().sectionHandleDoubleClicked.emit(0)
+    assert table.columnWidth(0) == day
+
+    # Other columns, what a search finds, and back: each is as it was left
+    table.setColumnWidth(1, 333)
+    fill(["Day", "Mouse", "Goal", "Notes"])
+    table.searching = True
+    fill(["Day", "Mouse", "Goal", "Notes"], rows=[0])
+    table.searching = False
+    fill(["Goal", "Day", "Notes"])
+    assert [table.columnWidth(n) for n in (0, 1)] == [333, day]
+
+    # The last one has the room left, or enough for its texts if there is none.
+    # The table then scrolls, and stays there when its rows change
+    assert table.header().length() == table.viewport().width()
+    table.setColumnWidth(0, 640)
+    fill(["Goal", "Day", "Notes"])
+    assert table.columnWidth(2) > 500
+    wait_until(lambda: table.horizontalScrollBar().maximum() > 90)
+    table.horizontalScrollBar().setValue(90)
+    fill(["Goal", "Day", "Notes"], rows=[0, 19])
+    assert table.horizontalScrollBar().value() == 90
+
+    # One dragged to another place stays there, among others too
+    table.setColumnWidth(0, 200)
+    table.header().moveSection(1, 0)
+    fill(["Goal", "Day", "Notes"])
+    assert table.columns == ["Day", "Goal", "Notes"]
+    assert [table.header().visualIndex(n) for n in range(3)] == [0, 1, 2]
+    assert [table.columnWidth(n) for n in (0, 1)] == [day, 200]
+    fill(["Mouse", "Goal", "Day", "Notes"])
+    assert table.columns == ["Mouse", "Day", "Goal", "Notes"]
 
 
 def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):

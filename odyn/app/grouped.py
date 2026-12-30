@@ -5,7 +5,7 @@ A table with its rows under headings (experiments under their mouse, say).
 ```python
 table = GroupedTable()
 table.picked.connect(show)  # the key of the row selected
-rows = [Row(12, [date(2026, 11, 12), "deep"])]
+rows = [Row(12, {"Day": date(2026, 11, 12), "Goal": "deep"})]
 table.fill(["Day", "Goal"], [(Heading("m301", "Thy1-GCaMP, M", "1 day"), rows)])
 ```
 """
@@ -25,9 +25,15 @@ from .models import HEADER_PADDING_PX, blank, show, sort_key
 from .style import CELL_PADDING_PX, TABLE_ROW_PX, text_color, window_colors
 from .symbols import colored_icon
 
-# How wide the texts of a column can be: the few longer than most are cut, unless
-# they are short. The last column takes the room left, or this
-SHORT_TEXT_PX, MAX_TEXT_PX = 100, 200
+# How wide the texts of a column can be at first: the few longer than most are
+# cut, unless they are short. And how wide after a double click
+SHORT_TEXT_PX, MAX_TEXT_PX, LONG_TEXT_PX = 140, 200, 500
+
+# The room a text needs in its cell: the padding, and what is lost in rounding
+TEXT_ROOM_PX = 2 * CELL_PADDING_PX + 2
+
+# The last column takes the room left, if there is this much. With less, one has
+# to scroll to it, so it is as wide as its texts
 LAST_COLUMN_PX = 120
 
 HEADING_SIZE, ROW_SIZE = QSize(0, 37), QSize(0, TABLE_ROW_PX)
@@ -51,25 +57,27 @@ class Mark(NamedTuple):
 
 class Row(NamedTuple):
     """
-    A row: its `key` (what `picked` says), its `cells`, one for each column, and
-    a `Mark` for those that have one, by column.
+    A row: its `key` (what `picked` says), its `cells` by column, and a `Mark`
+    for those that have one.
     """
 
     key: Any
-    cells: list[Any]
-    marks: dict[int, Mark] = {}
+    cells: dict[str, Any]
+    marks: dict[str, Mark] = {}
 
 
 class GroupedTable(QTreeWidget):
     """
     Rows of values under headings, which a click folds. `picked` fires with the
     key of the row selected, and `named` with the name of a heading clicked, if
-    the names are `links`.
+    the names are `links`. While `searching`, what was folded shows too.
 
     A click on the name of a column sorts the rows under each heading by it, then
     the other way, then not at all; the headings stay in order, and blanks go
-    last. The row selected, what is folded, the sorting and the scroll stay when
-    the table is filled again.
+    last. A double click between two names fits the first to its longest text,
+    and a name can be dragged to another place. The row selected, what is
+    folded, the sorting, the scroll, and how wide and where each column was left
+    stay when the table is filled again, with the same columns or with others.
     """
 
     picked = Signal(object)
@@ -77,14 +85,15 @@ class GroupedTable(QTreeWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.columns: list[str] = []
+        self.columns: list[str] = []  # as shown
         self.groups: list[tuple[None | Heading, list[Row]]] = []
-        self.links = False
+        self.links = self.searching = False
         self.selected: Any = None  # a key, still known while no row has it
         self.folded: set[str] = set()  # by name
         self.sorted_by: None | tuple[str, bool] = None  # a column, whether down
+        self.widths: dict[str, int] = {}  # of the columns shown so far, by name
+        self.places: list[str] = []  # the columns, as last dragged
         self._shown: list[Row] = []  # an item has the place of its row in it
-        self._fitted: set[str] = set()  # the columns as wide as their texts
 
         self.setObjectName("registryTable")  # no frame: it meets the bars' lines
         self.setIndentation(0)
@@ -94,18 +103,18 @@ class GroupedTable(QTreeWidget):
         header = self.header()
         header.setFont(self.font())  # a Mac has a smaller one
         header.setSectionsClickable(True)
-        header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.sectionClicked.connect(self._sort)
+        header.sectionMoved.connect(self._moved)
         self.currentItemChanged.connect(self._picked)
 
-    def fill(self, columns: list[str], groups: list, unfold: bool = False) -> None:
-        """
-        Show `groups`, `(heading, rows)` each, or rows with no heading (`None`).
-        `unfold` shows the rows under every heading, for a search.
-        """
+    def fill(self, columns: list[str], groups: list) -> None:
+        """Show `groups`: `(heading, rows)` each, or `(None, rows)`."""
+        columns = self._placed(columns)
         again = columns == self.columns
-        scroll = self.verticalScrollBar().value()
+        bars = self.verticalScrollBar(), self.horizontalScrollBar()
+        scrolled = [bar.value() for bar in bars]
+        self._keep_widths()
         self.columns, self.groups = columns, groups
         self._shown = []
         lines, tops = [], []  # an item for each row, and what goes in the table
@@ -124,12 +133,16 @@ class GroupedTable(QTreeWidget):
         self.clear()
         self.setColumnCount(len(columns))
         self.setHeaderLabels(columns)
+
+        for n in range(len(columns)):  # they are in their places already
+            self.header().moveSection(self.header().visualIndex(n), n)
+
         self.addTopLevelItems(tops)
 
         for item in tops:
             if (heading := self.heading_of(item)) is not None:
                 item.setFirstColumnSpanned(True)
-                item.setExpanded(unfold or heading.name not in self.folded)
+                item.setExpanded(self.searching or heading.name not in self.folded)
 
         for item, row in zip(lines, self._shown):
             if row.key == self.selected:
@@ -143,10 +156,11 @@ class GroupedTable(QTreeWidget):
         if name in columns:
             self.header().setSortIndicator(columns.index(name), order)
 
-        self._fit(again)
+        self._fit()
 
         if again:
-            self.verticalScrollBar().setValue(scroll)
+            for bar, value in zip(bars, scrolled):
+                bar.setValue(value)
         else:
             self.scrollToItem(self.currentItem())
 
@@ -162,20 +176,21 @@ class GroupedTable(QTreeWidget):
 
     def _row(self, row: Row) -> QTreeWidgetItem:
         """A line for `row`."""
-        texts = [_line(value) for value in row.cells]
+        values = [row.cells[name] for name in self.columns]
+        texts = [_line(value) for value in values]
         item = QTreeWidgetItem(texts)
         item.setData(0, Qt.ItemDataRole.UserRole, len(self._shown))
         self._shown.append(row)
 
-        for column, value in enumerate(row.cells):
+        for column, value in enumerate(values):
             item.setSizeHint(column, ROW_SIZE)
 
             if len(texts[column]) > 20:
                 item.setToolTip(column, show(value))
 
-        for column, mark in row.marks.items():
-            item.setIcon(column, mark.icon)
-            item.setForeground(column, QBrush(mark.color))
+        for name, mark in row.marks.items():
+            item.setIcon(self.columns.index(name), mark.icon)
+            item.setForeground(self.columns.index(name), QBrush(mark.color))
 
         return item
 
@@ -185,11 +200,10 @@ class GroupedTable(QTreeWidget):
             return rows
 
         name, down = self.sorted_by
-        column = self.columns.index(name)
-        filled = [row for row in rows if not blank(row.cells[column])]
-        filled.sort(key=lambda row: sort_key(row.cells[column]), reverse=down)
+        filled = [row for row in rows if not blank(row.cells[name])]
+        filled.sort(key=lambda row: sort_key(row.cells[name]), reverse=down)
 
-        return filled + [row for row in rows if blank(row.cells[column])]
+        return filled + [row for row in rows if blank(row.cells[name])]
 
     def _sort(self, section: int) -> None:
         name = self.columns[section]
@@ -323,29 +337,81 @@ class GroupedTable(QTreeWidget):
     # The columns
     # ----------------------------------------------------------------- #
 
-    def _fit(self, again: bool) -> None:
+    def _placed(self, columns: list[str]) -> list[str]:
         """
-        Each column as wide as most of its texts, and as its name. Those fitted
-        before stay as they are, dragged or not, when filled `again`.
+        `columns` as they were last dragged. One that was not there then goes
+        after the one before it.
         """
-        texts, names = self.fontMetrics(), self.header().fontMetrics()
-        self._fitted = self._fitted if again else set()
+        placed = [name for name in self.places if name in columns]
+
+        for n, name in enumerate(columns):
+            if name not in placed:
+                placed.insert(placed.index(columns[n - 1]) + 1 if n else 0, name)
+
+        return placed
+
+    def _moved(self) -> None:
+        if not self.signalsBlocked():  # else it is `fill` that moves them
+            seen = map(self.header().logicalIndex, range(len(self.columns)))
+            self.places = [self.columns[column] for column in seen]
+
+    def _keep_widths(self) -> None:
+        """Remember how wide each column was left, but for the one stretched."""
+        last = self.header().logicalIndex(len(self.columns) - 1)
 
         for column, name in enumerate(self.columns):
-            if name in self._fitted:
-                continue
+            if name in self.widths and column != last:
+                self.widths[name] = self.columnWidth(column)
 
-            widths = sorted(
-                texts.horizontalAdvance(_line(row.cells[column]))
-                for row in self._shown
-                if not blank(row.cells[column])
-            ) or [0]
-            most = max(widths[len(widths) * 9 // 10], min(widths[-1], SHORT_TEXT_PX))
-            width = min(most, MAX_TEXT_PX) + 2 * CELL_PADDING_PX + 2
-            width = LAST_COLUMN_PX if name == self.columns[-1] else width
-            named = names.horizontalAdvance(name) + HEADER_PADDING_PX
-            self.setColumnWidth(column, max(width, named))
-            self._fitted |= {name} if widths[-1] else set()
+    def _fit(self) -> None:
+        """Each column as wide as it was left, or as it is at first."""
+        last = len(self.columns) - 1
+        self.header().setStretchLastSection(False)
+
+        for column in range(last):
+            self.setColumnWidth(column, self._first_width(self.columns[column]))
+
+        others = sum(self.columnWidth(column) for column in range(last))
+        fits = others + LAST_COLUMN_PX <= self.viewport().width()
+        least = LAST_COLUMN_PX if fits else self.sizeHintForColumn(last)
+        self.setColumnWidth(last, least)
+        self.header().setStretchLastSection(True)
+
+    def _first_width(self, name: str) -> int:
+        """As a column was left, or enough for most of its texts."""
+        if name not in self.widths:
+            texts = self._texts(name)
+            most = max(texts[len(texts) * 9 // 10], min(texts[-1], SHORT_TEXT_PX))
+            width = self._width(name, min(most, MAX_TEXT_PX))
+
+            if self.searching or not texts[-1]:  # more may come
+                return width
+
+            self.widths[name] = width
+
+        return self.widths[name]
+
+    def _texts(self, name: str) -> list[int]:
+        """How wide the texts of a column are, from the shortest."""
+        metrics = self.fontMetrics()
+
+        return sorted(
+            metrics.horizontalAdvance(_line(row.cells[name]))
+            for row in self._shown
+            if not blank(row.cells[name])
+        ) or [0]
+
+    def _width(self, name: str, text: int) -> int:
+        """How wide a column is for its `name` and a `text` of so many px."""
+        named = self.header().fontMetrics().horizontalAdvance(name)
+
+        return max(text + TEXT_ROOM_PX, named + HEADER_PADDING_PX)
+
+    def sizeHintForColumn(self, column: int) -> int:  # noqa: N802 (Qt's name)
+        """As wide as the longest text of a column, for a double click."""
+        name = self.columns[column]
+
+        return self._width(name, min(self._texts(name)[-1], LONG_TEXT_PX))
 
 
 def _line(value: Any) -> str:
