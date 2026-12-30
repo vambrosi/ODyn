@@ -525,6 +525,16 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
     assert not page.card.progress.isHidden()
     assert page.card.progress.steps["segmentation"].isHidden()  # not there yet
 
+    # A long status takes several lines, and does not widen the card
+    why = "the tests changed since, so this has to be picked again " * 3
+    refused = {(1, "pick"): {"user": "eva", "run": "rigid", "failed": why}}
+    page.show_progress(pipelines(summary, refused))
+    status = page.card.progress.parts["motion correction"][1]
+    assert why in status.text()
+    wait_until(lambda: status.height() > 2 * status.fontMetrics().height())
+    assert page.card.width() == page.card.parentWidget().width()
+    page.show_progress(pipelines(summary))
+
     page.search.setText("ready to pick")
     assert page.counts[-1] == "1 of 5 recordings"
     page.search.clear()

@@ -262,13 +262,16 @@ class ProgressList(QWidget):
         layout.addWidget(heading("Progress"))
 
         for part in dict.fromkeys(step.part for step in STEPS):
-            self.parts[part] = QLabel(), dim()
+            mark, status = self.parts[part] = QLabel(), dim()
+            status.setWordWrap(True)  # or a long one would widen the card
+            sides = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            status.setAlignment(sides)
             layout.addWidget(line())
             top = QHBoxLayout()
             top.setSpacing(10)
-            top.addWidget(self.parts[part][0])
-            top.addWidget(heading(part.capitalize()), 1)
-            top.addWidget(self.parts[part][1])
+            top.addWidget(mark)
+            top.addWidget(heading(part.capitalize()))
+            top.addWidget(status, 1)
             layout.addLayout(top)
             self.steps[part] = QWidget()
             grid = QGridLayout(self.steps[part])
@@ -278,13 +281,14 @@ class ProgressList(QWidget):
             grid.setColumnMinimumWidth(1, 100)
             grid.setColumnStretch(2, 1)
             layout.addWidget(self.steps[part])
+            first_line = Qt.AlignmentFlag.AlignTop  # of a note that wraps
 
             for n, step in enumerate(step for step in STEPS if step.part == part):
                 self.rows[step.name] = QLabel(), dim()
                 mark, note = self.rows[step.name]
                 note.setWordWrap(True)
-                grid.addWidget(mark, n, 0, Qt.AlignmentFlag.AlignTop)
-                grid.addWidget(QLabel(STEP_TITLES[step.name]), n, 1)
+                grid.addWidget(mark, n, 0, first_line)
+                grid.addWidget(QLabel(STEP_TITLES[step.name]), n, 1, first_line)
                 grid.addWidget(note, n, 2)
 
     def show_steps(self, pipeline: Pipeline) -> None:
