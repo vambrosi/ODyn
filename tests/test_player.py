@@ -652,6 +652,7 @@ def test_the_full_run_page_streams_every_acquisition(app, tmp_path):
     assert "half resolution" in window.full_info.text()
     assert window.full_plots.marker == 150
     assert window.full_plots.shown == ["corrected"]
+    assert not window.full_plots.isHidden() and window.plots_action.isEnabled()
 
     # The same selection tools as the tests; the tests' own greyed
     assert not window.report_action.isEnabled()
@@ -700,7 +701,10 @@ def test_the_raw_check_opens_on_the_raw_video_before_any_correction(app, tmp_pat
     assert window.pages.currentIndex() == FULL_PAGE
     assert [tile.video.name for tile in window.full_grid.tiles] == ["raw"]
     assert window.check_action.isVisible() and window.exclude_action.isEnabled()
-    assert "No per-frame numbers" in window.full_missing.text()
+
+    # No plots with nothing to plot, and G does nothing until the tests
+    assert window.full_plots.isHidden() and not window.plots_action.isEnabled()
+    assert window.full_missing.text() == ""
 
     # No final check without the corrected video, done or not: the open
     # step before it

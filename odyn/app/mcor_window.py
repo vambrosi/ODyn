@@ -11,8 +11,9 @@ they play (too long to hold), with the acquisition shown and the plots over
 every frame. Two steps show it, on the same page:
 
 **Raw check** shows the raw video alone, which is there before any
-correction. E excludes the acquisition shown; Finish raw check, at the foot
-of the bar, claims the list (the cluster records it as `Group.check_raw`).
+correction, and so with nothing to plot yet: the plots stay hidden until
+there is. E excludes the acquisition shown; Finish raw check, at the foot of
+the bar, claims the list (the cluster records it as `Group.check_raw`).
 
 **Final check** shows raw | corrected, once the picked correction is saved:
 the frames of the corrected video alone, so the acquisitions the raw check
@@ -532,9 +533,8 @@ class McorWindow(QcWindow):
         )
         tools.addSeparator()
         self.plots_action = button(
-            tools, "plots", "Show plots", self.plots.setVisible, "G", on=True
+            tools, "plots", "Show plots", self._show_plots, "G", on=True
         )
-        self.plots_action.toggled.connect(self.full_plots.setVisible)
         self.report_action = button(
             tools, "report", "Open report of selected run", self._show_report, "R"
         )
@@ -554,6 +554,11 @@ class McorWindow(QcWindow):
             self._approve,
             "Ctrl+Return",
         )
+
+    def _show_plots(self, on: bool) -> None:
+        """The plots of both pages; those of the full run once it has numbers."""
+        self.plots.setVisible(on)
+        self.full_plots.setVisible(on and self.full_data is not None)
 
     def fit(self) -> None:
         """Zoom out to the whole frame."""
@@ -653,16 +658,13 @@ class McorWindow(QcWindow):
         self.full_data = data
         self.full_x = None
 
-        if data is None:
-            self.full_plots.set_series([])
-            self.full_missing.setText(
-                "No per-frame numbers to plot (written while correcting)"
-            )
-        else:
+        if data is not None:
             self.full_plots.set_series([Series("corrected", run_color(0), data)])
             self.full_plots.show_runs(["corrected"])
-            self.full_missing.setText("")
+        elif corrected is not None:  # written while correcting
+            self.full_missing.setText("No per-frame numbers to plot")
 
+        self._show_plots(self.plots_action.isChecked())
         self._show_steps()
         self.show_step(self.at)
         self._show_exclusions()
@@ -1097,6 +1099,7 @@ class McorWindow(QcWindow):
         self.approve_action.setVisible(approving)
         self.approve_action.setEnabled(approving)
         self.exclude_action.setEnabled(full and self.full_frames is not None)
+        self.plots_action.setEnabled(tests or self.full_data is not None)
         run = self._picked_run() if tests else None
         self.report_action.setEnabled(
             run is not None and (run.folder / "shifts.png").is_file()
