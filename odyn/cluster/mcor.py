@@ -36,9 +36,9 @@ from .records import (
     experiment_owner,
     group_objective,
     group_paths,
+    last_calls,
     last_runs,
     latest_approvals,
-    latest_reruns,
     step_jobs,
 )
 from .slurm import _mcor_script, _odyn_command, _sbatch
@@ -141,7 +141,7 @@ def submit_reruns(
     """
     jobs = {step: step_jobs(db.main_folder, project, step) for step in STEPS}
 
-    for group_id, rerun in sorted(latest_reruns(db).items()):
+    for group_id, rerun in sorted(last_calls(db, "run_again").items()):
         call_id = rerun["call_id"]
         last = {
             job["run"]: job for job in last_runs(jobs[SWEEP_STEP].get(group_id, []))
@@ -153,7 +153,7 @@ def submit_reruns(
         }
         due = [
             last[name]
-            for name in rerun["runs"]
+            for name in rerun["inputs"].get("runs") or []
             if name in last and last[name].get("rerun_call_id") != call_id
         ]
 

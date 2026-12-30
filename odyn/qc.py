@@ -430,10 +430,6 @@ def latest_raw_checks(db) -> dict[int, dict]:
     its `call_id` and the acquisitions `excluded`.
     """
     calls = db.calls
-
-    if calls.empty:
-        return {}
-
     methods = ["Group.prepare_mcor", "Group.check_raw"]
     calls = calls[calls["method_name"].isin(methods)]
     found = {

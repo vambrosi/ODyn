@@ -62,37 +62,43 @@ def group_objective(db: Database, group_id: int) -> None | int:
     return objectives.pop() if len(objectives) == 1 else None
 
 
+def last_calls(db: Database, method: str, output: None | str = None) -> dict[int, dict]:
+    """
+    Each group's last call of `Group.<method>` that worked: its `call_id`,
+    `user`, `called_at`, `inputs` and `output`. One worked when it left an
+    output, and with `output`, when that key of it is not empty.
+    """
+    calls = db.calls
+    calls = calls[calls["method_name"] == f"Group.{method}"].sort_index()
+
+    return {
+        int(call["group_id"]): {
+            "call_id": int(call_id),
+            "user": str(call["user"]),
+            "called_at": call["called_at"],
+            "inputs": call["parameter_inputs"] or {},
+            "output": call["call_output"],
+        }
+        for call_id, call in calls.iterrows()
+        if isinstance(call["call_output"], dict)
+        and (output is None or call["call_output"].get(output))
+    }
+
+
 def latest_picks(db: Database) -> dict[int, dict]:
     """
     The latest `pick_mcor_candidate` call of each group: `call_id`, `user`,
     `run` and `settings`.
     """
-    calls = db.calls
-
-    if calls.empty:
-        return {}
-
-    method = calls["method_name"].map(lambda m: str(m).rsplit(".", 1)[-1])
-    picks: dict[int, dict] = {}
-
-    for call_id, call in calls[method == "pick_mcor_candidate"].iterrows():
-        output = call["call_output"]
-        inputs = call["parameter_inputs"]
-
-        if not isinstance(output, dict) or not isinstance(inputs, dict):
-            continue  # it failed
-
-        group_id = int(call["group_id"])
-
-        if group_id not in picks or int(call_id) > picks[group_id]["call_id"]:
-            picks[group_id] = {
-                "call_id": int(call_id),
-                "user": str(call["user"]),
-                "run": str(output.get("run")),
-                "settings": dict(inputs.get("settings") or {}),
-            }
-
-    return picks
+    return {
+        group_id: {
+            "call_id": call["call_id"],
+            "user": call["user"],
+            "run": str(call["output"].get("run")),
+            "settings": dict(call["inputs"].get("settings") or {}),
+        }
+        for group_id, call in last_calls(db, "pick_mcor_candidate").items()
+    }
 
 
 # What an approved experiment keeps of its tests, in `processed/mcor/report/`:
@@ -113,53 +119,15 @@ def latest_approvals(db: Database) -> dict[int, dict]:
     Each group's latest `approve_mcor_files` that worked: `call_id`, `user`,
     `called_at` and the acquisitions `excluded`.
     """
-    calls = db.calls
-
-    if calls.empty:
-        return {}
-
-    approvals: dict[int, dict] = {}
-
-    approved = calls[calls["method_name"] == "Group.approve_mcor_files"]
-
-    for call_id, call in approved.sort_index().iterrows():
-        output = call["call_output"]
-
-        if isinstance(output, dict) and output.get("approved"):
-            approvals[int(call["group_id"])] = {
-                "call_id": int(call_id),
-                "user": str(call["user"]),
-                "called_at": call["called_at"],
-                "excluded": list(output.get("excluded") or []),
-            }
-
-    return approvals
-
-
-def latest_candidates(db: Database) -> dict[int, dict]:
-    """
-    Each group's latest `save_cellpose_candidates` that worked: `call_id`,
-    `called_at` and the `candidates` file (relative to the main folder).
-    """
-    calls = db.calls
-
-    if calls.empty:
-        return {}
-
-    made: dict[int, dict] = {}
-    saved = calls[calls["method_name"] == "Group.save_cellpose_candidates"]
-
-    for call_id, call in saved.sort_index().iterrows():
-        output = call["call_output"]
-
-        if isinstance(output, dict) and output.get("candidates"):
-            made[int(call["group_id"])] = {
-                "call_id": int(call_id),
-                "called_at": call["called_at"],
-                "candidates": str(output["candidates"]),
-            }
-
-    return made
+    return {
+        group_id: {
+            "call_id": call["call_id"],
+            "user": call["user"],
+            "called_at": call["called_at"],
+            "excluded": list(call["output"].get("excluded") or []),
+        }
+        for group_id, call in last_calls(db, "approve_mcor_files", "approved").items()
+    }
 
 
 # The calls of the segmentation of a group, by step (`segmentation_states`)
@@ -186,34 +154,31 @@ def segmentation_states(db: Database) -> dict[int, dict]:
     """
     calls = db.calls
     states: dict[int, dict] = {}
+    step_of = {method: step for step, method in SEGMENTATION_STEPS.items()}
+    made = calls[calls["method_name"].isin(step_of)].sort_index()
 
-    if not calls.empty:
-        step_of = {method: step for step, method in SEGMENTATION_STEPS.items()}
+    for call_id, call in made.iterrows():
+        output = call["call_output"]
 
-        for call_id, call in calls[calls["method_name"].isin(step_of)].iterrows():
-            output = call["call_output"]
+        if int(call["call_flag"]) & CallFlag.RAISED:
+            state = "failed"
+        else:
+            state = "running" if pd.isna(call["ended_at"]) else "done"
 
-            if int(call["call_flag"]) & CallFlag.RAISED:
-                state = "failed"
-            else:
-                state = "running" if pd.isna(call["ended_at"]) else "done"
+        found = {
+            "call_id": int(call_id),
+            "user": str(call["user"]),
+            "called_at": str(call["called_at"]),
+            "state": state,
+        }
 
-            found = {
-                "call_id": int(call_id),
-                "user": str(call["user"]),
-                "called_at": str(call["called_at"]),
-                "state": state,
-            }
+        if call["method_name"] == "Group.import_mask" and isinstance(output, dict):
+            found["count"] = len(output.get("labels") or [])
+            found["path"] = output.get("mask_path")
 
-            if call["method_name"] == "Group.import_mask" and isinstance(output, dict):
-                found["count"] = len(output.get("labels") or [])
-                found["path"] = output.get("mask_path")
-
-            mine = states.setdefault(int(call["group_id"]), {})
-            step = step_of[call["method_name"]]
-
-            if step not in mine or int(call_id) > mine[step]["call_id"]:
-                mine[step] = found
+        # The later calls replace the earlier ones
+        mine = states.setdefault(int(call["group_id"]), {})
+        mine[step_of[call["method_name"]]] = found
 
     # The newest job of each kind and group, from the names of the job logs
     folder = cluster_folder(db.main_folder, db.project)
@@ -268,15 +233,15 @@ def record_rois(db: Database, group_id: int, content: dict) -> None:
     if pick is not None and pick["call_id"] > approval["call_id"]:
         raise ValueError("motion correction checked again")
 
-    made = latest_candidates(db).get(group_id)
+    made = last_calls(db, "save_cellpose_candidates", "candidates").get(group_id)
 
     # Made before the latest approval: new ones are on their way
     if made is None or made["call_id"] < approval["call_id"]:
         raise ValueError("new Cellpose candidates being computed")
 
-    if read_fingerprint(db.main_folder / made["candidates"]) != content.get(
-        "candidates"
-    ):
+    file = db.main_folder / made["output"]["candidates"]
+
+    if read_fingerprint(file) != content.get("candidates"):
         raise ValueError("new Cellpose candidates")
 
     db.groups[group_id].import_mask(mask_path=content["path"])
@@ -427,29 +392,6 @@ def pick_candidate(
     db.groups[group_id].pick_mcor_candidate(
         run=run, settings=candidate_settings(settings), set_aside=list(set_aside)
     )
-
-
-def latest_reruns(db: Database) -> dict[int, dict]:
-    """Each group's latest `Group.run_again` call: `call_id`, `user`, `runs`."""
-    calls = db.calls
-
-    if calls.empty:
-        return {}
-
-    latest: dict[int, dict] = {}
-    asked = calls[calls["method_name"] == "Group.run_again"].sort_index()
-
-    for call_id, call in asked.iterrows():
-        inputs, output = call["parameter_inputs"], call["call_output"]
-
-        if isinstance(inputs, dict) and isinstance(output, dict):
-            latest[int(call["group_id"])] = {
-                "call_id": int(call_id),
-                "user": str(call["user"]),
-                "runs": list(inputs.get("runs") or []),
-            }
-
-    return latest
 
 
 def groups_without_mean_images(db: Database) -> list[tuple[int, str, bool]]:
