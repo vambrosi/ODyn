@@ -339,11 +339,24 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
         assert [row["Exp"] for row in rows_of(page.table)] == ["e1"]
         assert page.counts[-1] == "1 of 5 recordings"
 
+    # What matters to someone recording, then everything there is
     page.search.clear()
+    page.grouping.setCurrentText("Mouse")
+    page.columns.setCurrentText("Acq overview")
+    first, *others, last = page.table.columns
+    assert (first, last) == ("Day", "Notes") and "QC" not in others
+    e1 = rows_of(page.table)[-1]
+    assert (e1["PMT gain"], e1["Laser power 920 nm (%)"]) == ("20", "30")
+    assert (e1["Size (px)"], e1["Goal"]) == ("1024 x 512", "deep cells")
+    assert {"Headplate", "Mouse weight (g)", "Power at z end (%)"} < set(others)
+
     page.columns.setCurrentText("All fields")
     e1 = rows_of(page.table)[-1]
-    assert e1["PMT gain"] == "20" and "30" in e1.values()  # typed, and read
     assert e1["Session: Goal"] == "before and after ket"
+    assert (e1["Size (µm)"], e1["Path"]) == ("1000 x 500", "20260101/m1/e1")
+    fields = [field for known in page.fields.values() for field in known]
+    named = {one.prompt for one in fields if one.key not in ("note", "flag")}
+    assert named < set(e1)
 
 
 def test_the_mouse_and_the_day_are_links(page):

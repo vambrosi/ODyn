@@ -28,7 +28,9 @@ from PySide6.QtWidgets import (
 
 from ..browse import (
     EXPERIMENT,
+    METADATA,
     MOUSE,
+    MOUSE_DATA,
     SESSION,
     Pipeline,
     annotation,
@@ -49,11 +51,43 @@ from .style import COMBO_EXTRA_PX, text_color
 from .symbols import colored_icon
 
 BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
-OVERVIEW, ALL_FIELDS = "Overview", "All fields"
+ALL_FIELDS = "All fields"
+
+# The columns of each overview, after the day, the mouse and the name of a
+# recording and before its notes. A field goes by its column in `recordings`,
+# and what is not a field by its name
+OVERVIEWS = {
+    "QC overview": ("Goal", "Obj", "depth_goal", "QC"),
+    "Acq overview": (
+        "Goal",
+        "Obj",
+        "depth_goal",
+        "fov_description",
+        "z_landmark",
+        "Size (px)",
+        "Frame rate (Hz)",
+        "pmt_gain",
+        "laser_power_920",
+        "laser_power_1040",
+        "power_start_pct",
+        "power_end_pct",
+        "camera_exposure_ms",
+        "session_mouse_weight_g",
+        "session_headplate",
+        "session_pitch_angle",
+        "session_left_right_correction",
+    ),
+}
+
+# What is in the columns "Exp", "Goal", "Obj" and "Notes" already
+SAID_ALREADY = {"Type", "Objective", "goal"} | {
+    around + key for around in ("", "session_", "mouse_") for key in (NOTE, FLAG)
+}
 
 CARD_PX = 450
 
-Cells = dict[str, Callable[[dict], Any]]  # each column, and its cell for a row
+Cell = Callable[[dict], Any]  # what a column says of a row
+Cells = dict[str, Cell]
 
 
 class Choice(QComboBox):
@@ -130,7 +164,7 @@ class ExperimentsPane(QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda _: self._show())
         self.grouping = Choice("Group by", (BY_MOUSE, BY_DAY, NOT_GROUPED))
-        self.columns = Choice("Columns", (OVERVIEW, ALL_FIELDS))
+        self.columns = Choice("Columns", (*OVERVIEWS, ALL_FIELDS))
 
         for box in (self.grouping, self.columns):
             box.currentTextChanged.connect(lambda _: self._show())
@@ -234,31 +268,46 @@ class ExperimentsPane(QWidget):
         return answers
 
     def _cells(self) -> Cells:
-        """The columns picked, without the one the rows are grouped by."""
+        """The columns picked, but for the one the rows are grouped by."""
+        columns = self._columns()
+        picked = OVERVIEWS.get(self.columns.currentText())
+
+        if picked is not None:
+            wanted = ("Day", "Mouse", "Exp", *picked, "Notes")
+            columns = {one: columns[one] for one in wanted if one in columns}
+
+        columns.pop(self.grouping.currentText(), None)
+
+        return dict(columns.values())
+
+    def _columns(self) -> dict[str, tuple[str, Cell]]:
+        """Every column, as in `OVERVIEWS`, with its title and its cell."""
         cells: Cells = {
             "Day": lambda row: date.fromisoformat(row["day"]),
             "Mouse": lambda row: f"m{int(row['mouse_id'])}",
             "Exp": lambda row: row["name"]
             + (" grab" if row["exp_type"] == "grab" else ""),
             "Goal": _goal,
-            "Depth goal": partial(annotation, target=EXPERIMENT, key="depth_goal"),
-            "Obj": lambda row: f"{int(row['objective'])}x",
+            "Obj": METADATA["Objective"],
             "QC": self._qc,
-            "Notes": lambda row: notes(row["kind"], row),
         }
+        columns = {name: (name, cell) for name, cell in cells.items()}
 
-        if self.columns.currentText() == ALL_FIELDS:
-            for target, fields in self.fields.items():
-                of = f"{TITLES[target]}: " if target in (SESSION, MOUSE) else ""
+        for target, fields in self.fields.items():
+            around = target in (SESSION, MOUSE)
+            taken = {title for title, _ in columns.values()}
 
-                for field in fields:
-                    if field.key not in (NOTE, FLAG):
-                        cell = partial(annotation, target=target, key=field.key)
-                        cells.setdefault(f"{of}{field.prompt}", cell)
+            for field in fields:
+                known = around and field.prompt in taken  # of the recording too
+                title = f"{TITLES[target]}: {field.prompt}" if known else field.prompt
+                cell = partial(annotation, target=target, key=field.key)
+                columns[f"{target}_{field.key}" if around else field.key] = title, cell
 
-        hidden = {BY_MOUSE: "Mouse", BY_DAY: "Day"}.get(self.grouping.currentText())
+        read = METADATA | MOUSE_DATA
+        columns |= {name: (name, cell) for name, cell in read.items()}
+        columns["Notes"] = "Notes", lambda row: notes(row["kind"], row)
 
-        return {title: cell for title, cell in cells.items() if title != hidden}
+        return {one: columns[one] for one in columns if one not in SAID_ALREADY}
 
     def _show(self) -> None:
         """Fill the table with the rows that have every word of the search."""

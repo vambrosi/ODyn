@@ -9,6 +9,8 @@ from generate_data import some_recordings
 
 from odyn import Database
 from odyn.browse import (
+    METADATA,
+    MOUSE_DATA,
     Pipeline,
     annotation,
     facts,
@@ -76,6 +78,32 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     )
     assert notes("zstack", stack) == "left bulb (mouse)"
     assert flagged(row) and not flagged(stack)
+
+
+def test_every_column_of_the_files_and_the_mouse_has_a_name(tmp_path):
+    class Reads(dict):
+        """A row that knows what was read from it."""
+
+        read: set = set()
+
+        def __getitem__(self, column):
+            self.read.add(column)
+
+            return super().__getitem__(column)
+
+    db = some_recordings(tmp_path)
+    table = recordings(db)
+    loop, stack = [Reads(table.loc[key]) for key in (("experiment", 1), ("zstack", 1))]
+    said = {name: cell(loop) for name, cell in (METADATA | MOUSE_DATA).items()}
+    assert (said["Type"], said["Start"], said["Group"]) == ("loop", "10:00", 1)
+    assert (said["Size (px)"], said["Size (µm)"]) == ("1024 x 512", "1000 x 500")
+    assert said["Mouse lines"] == "DAT-Cre (het), TIGRE2 (het)"
+    said = {name: cell(stack) for name, cell in METADATA.items()}
+    assert (said["Type"], said["Slices"], said["Z end (µm)"]) == ("z-stack", 61, -120)
+
+    # Only what joins the tables is left out, and what names a recording
+    joins = {"session_id", "exp_id", "mouse_id", "exp_number", "day", "name"}
+    assert set(table.columns) - Reads.read == joins
 
 
 def test_a_new_project_has_no_recordings(tmp_path):

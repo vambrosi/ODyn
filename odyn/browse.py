@@ -17,7 +17,7 @@ No Qt in here: the Experiments page shows it, and a notebook can read it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -135,6 +135,37 @@ def annotation(row: Mapping[str, Any], target: str, key: str) -> Any:
     return row.get(name + ANNOTATED, row.get(name))
 
 
+def _rounded(column: str, digits: int) -> Callable[[Mapping[str, Any]], Any]:
+    return lambda row: round(row[column], digits)
+
+
+# What a row of `recordings` has besides its annotations, by name: every column
+# of its tables but the ids that join them. What its files say is `METADATA`,
+# blank for what it has not (the slices of a loop)
+METADATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
+    "Type": lambda row: "z-stack" if pd.isna(row["exp_type"]) else row["exp_type"],
+    "Objective": lambda row: f"{int(row['objective'])}x",
+    "Start": lambda row: f"{row['start']:%H:%M}",
+    "Size (px)": lambda row: f"{int(row['width_px'])} x {int(row['height_px'])}",
+    "Size (µm)": lambda row: f"{row['width_um']:.0f} x {row['height_um']:.0f}",
+    "Frame rate (Hz)": _rounded("frame_rate", 2),
+    "Frames per slice": lambda row: row["frames_per_slice"],
+    "Z (µm)": _rounded("z_um", 1),
+    "Z start (µm)": _rounded("z_start_um", 1),
+    "Z end (µm)": _rounded("z_end_um", 1),
+    "Z step (µm)": _rounded("z_step_um", 1),
+    "Slices": lambda row: row["slice_count"],
+    "Group": lambda row: row["group_id"],
+    "Path": lambda row: row["path"],
+}
+MOUSE_DATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
+    "Mouse sex": lambda row: row["mouse_sex"],
+    "Mouse DOB": lambda row: row["mouse_dob"],
+    "Mouse lines": lambda row: row["lines"],
+    "Mouse viruses": lambda row: row["viruses"],
+}
+
+
 def _annotations(db, target_type: str) -> pd.DataFrame:
     """`db.annotations_for`, empty when the project annotates none of them."""
     if target_type not in db.annotation_keys.index.get_level_values("applies_to"):
@@ -199,9 +230,9 @@ def where(kind: str, row: Mapping[str, Any]) -> str:
 
 
 def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) -> str:
-    """What the files of a row of `recordings` say, in a line."""
-    size = f"{row['width_um']:.0f} x {row['height_um']:.0f} µm"
-    said = [f"{int(row['objective'])}x {row['exp_type'] if kind == EXPERIMENT else ''}"]
+    """What matters most of `METADATA`, in a line."""
+    size = f"{METADATA['Size (µm)'](row)} µm"
+    said = [METADATA["Objective"](row)]
 
     if kind == ZSTACK:
         said += [
@@ -211,6 +242,8 @@ def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) ->
             Path(str(row["path"])).name,
         ]
     else:
+        said[0] += f" {row['exp_type']}"
+
         if row["exp_type"] == "grab":
             minutes = row["frames_per_slice"] / row["frame_rate"] / 60
             said.append(f"{minutes:.1f} min")
@@ -221,7 +254,7 @@ def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) ->
         said += [] if pd.isna(row["z_um"]) else [f"z {row['z_um']:g} µm"]
         said += [f"group {int(row['group_id'])}"] if row["group_id"] > 0 else []
 
-    return ", ".join(part.strip() for part in said)
+    return ", ".join(said)
 
 
 def notes(kind: str, row: Mapping[str, Any]) -> str:
