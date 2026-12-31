@@ -452,7 +452,7 @@ LINKED = {
 
 
 def test_what_goes_with_an_experiment_is_in_the_table(page):
-    page.show_view({}, LINKED)
+    page.show_view({}, {"links": LINKED})
     page.columns.setCurrentText("All fields")
     *others, e1 = rows_of(page.table)
     assert (e1["Conditions"], e1["Programs"]) == ("baseline, ket/xyl", "passive")
@@ -464,10 +464,12 @@ def test_what_goes_with_an_experiment_is_in_the_table(page):
 
 
 def test_filters_choose_the_rows_too(page):
+    added = [{"kind": kind, "id": n, "user": "ana"} for kind, n in (E1, E2, STACK)]
+    page.show_view({}, {"recordings": added, "users": {"ana": "Ana"}})
     page.filter.trigger()
     panel = page.filters.panel
-    names = [panel.names.item(n).text() for n in range(3)]
-    assert names == ["Mouse", "Exp", "Group"]
+    names = [panel.names.item(n).text() for n in range(4)]
+    assert names == ["Added by", "Mouse", "Exp", "Group"]
 
     def pick_value(name, text):
         [column] = panel.names.findItems(name, Qt.MatchFlag.MatchExactly)
@@ -475,7 +477,11 @@ def test_filters_choose_the_rows_too(page):
         [value] = panel.values.findItems(text, Qt.MatchFlag.MatchExactly)
         panel.values.itemClicked.emit(value)
 
-    pick_value("Obj", "20x (4)")
+    # Who added each comes with the QC view, by name
+    pick_value("Added by", "Ana (3)")
+    assert page.counts[-1] == "3 of 5 recordings"
+    pick_value("Obj", "20x (3)")
+    pick_value("Added by", "Ana (3)")
     panel.hide()
     assert page.counts[-1] == "4 of 5 recordings"
     assert {row["Obj"] for row in rows_of(page.table)} == {"20x"}
@@ -507,7 +513,7 @@ def test_the_mouse_and_the_day_are_links(page):
 
 
 def test_the_card_is_divided_as_the_forms_are(page):
-    page.show_view({}, LINKED)
+    page.show_view({}, {"links": LINKED})
     pick(page, E1)
     card, about = page.card, page.card.sections
     assert read(about["experiment"].above) == {"Type": "loop", "Objective": "20x"}
@@ -541,7 +547,7 @@ def test_the_card_is_divided_as_the_forms_are(page):
 
 def test_the_card_leads_to_what_goes_with_a_recording(page, monkeypatch):
     page.rows[STACK]["mouse_id"] = 1  # another day of the mouse
-    page.show_view({}, LINKED)
+    page.show_view({}, {"links": LINKED})
     pick(page, E1)
     assert read(page.card.linked) == {
         "Pupil videos": "160",

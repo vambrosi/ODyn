@@ -60,6 +60,7 @@ from .symbols import colored_icon
 
 BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
 ALL_FIELDS = "All fields"
+ADDED_BY = "Added by"
 
 # The columns every view starts with, but for the one the rows are grouped by.
 # They stay when the others scroll
@@ -171,6 +172,7 @@ class ExperimentsPane(QWidget):
         self.fields: dict[str, list[Field]] = {}
         self.progress: dict[str, Pipeline] = {}  # by path
         self.links: dict[str, dict] = {}  # by experiment
+        self.added_by: dict[tuple[str, int], str] = {}  # by kind and id
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search mice, goals, words in notes")
@@ -257,12 +259,17 @@ class ExperimentsPane(QWidget):
         if self.table.selected in self.rows:
             self._show_card(self.table.selected)
 
-    def show_view(self, progress: dict[str, Pipeline], links: dict[str, dict]) -> None:
+    def show_view(self, progress: dict[str, Pipeline], summary: dict) -> None:
         """
-        Show how far each experiment is, by path (`browse.pipelines`), and what
-        goes with it, by id (`qc.recording_links`).
+        Show how far each experiment is, by path (`browse.pipelines`), and from
+        the QC view (`qc.read_qc_summary`), what goes with it and who added it.
         """
-        self.progress, self.links = progress, links
+        self.progress, self.links = progress, summary.get("links", {})
+        names = summary.get("users", {})
+        self.added_by = {
+            (one["kind"], one["id"]): names.get(one["user"], one["user"])
+            for one in summary.get("recordings", ())
+        }
 
         if self.isVisible():
             self._show()
@@ -352,6 +359,7 @@ class ExperimentsPane(QWidget):
             "Goal": _goal,
             "Obj": objective,
             "QC": self._qc,
+            ADDED_BY: lambda row: self.added_by.get((row["kind"], row["id"])),
         }
         columns = {name: (name, cell) for name, cell in cells.items()}
 
@@ -384,9 +392,9 @@ class ExperimentsPane(QWidget):
         }
 
     def _offer_filters(self) -> None:
-        """What is in view first."""
+        """What someone may look for first: who did it, and what is in view."""
         columns = dict(self._columns().values())
-        first = dict.fromkeys((*FIRST_COLUMNS, *self._cells()))
+        first = dict.fromkeys((ADDED_BY, *FIRST_COLUMNS, *self._cells()))
         found = [*self._searched().values()]
         self.filters.offer(columns, first, found, self.search)
 
@@ -447,6 +455,7 @@ class ExperimentsPane(QWidget):
         words.append(show_day(row["day"], year=True))
         words += [value for value in row.values() if isinstance(value, str)]
         words += [show(self._linked(row, "conditions")), self._qc(row)]
+        words += [self.added_by.get((row["kind"], row["id"]), "")]
         words += ["flagged"] * flagged(row)
 
         return " ".join(words).lower()
