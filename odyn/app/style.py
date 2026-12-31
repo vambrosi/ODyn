@@ -359,6 +359,10 @@ QHeaderView::section {{
     border-bottom: 1px solid {c['line']};
     padding: 6px {CELL_PADDING_PX}px;
 }}
+QHeaderView#frozen {{
+    /* over the names of the other columns, with a line between them */
+    border-right: 1px solid {c['line']};
+}}
 QHeaderView::up-arrow, QHeaderView::down-arrow {{
     image: url("{UP}");
     width: 10px;

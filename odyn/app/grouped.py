@@ -18,7 +18,13 @@ from typing import Any, NamedTuple
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter
-from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem
+from PySide6.QtWidgets import (
+    QHeaderView,
+    QStyle,
+    QStyleOptionViewItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
 
 from ..utils import show_day
 from .models import HEADER_PADDING_PX, blank, show, sort_key
@@ -75,7 +81,8 @@ class GroupedTable(QTreeWidget):
     A click on the name of a column sorts the rows under each heading by it, then
     the other way, then not at all; the headings stay in order, and blanks go
     last. A double click between two names fits the first to its longest text,
-    and a name can be dragged to another place. The row selected, what is
+    and a name can be dragged to another place, but for the `frozen` ones: these
+    stay first, and in view when the others scroll. The row selected, what is
     folded, the sorting, the scroll, and how wide and where each column was left
     stay when the table is filled again, with the same columns or with others.
     """
@@ -88,6 +95,7 @@ class GroupedTable(QTreeWidget):
         self.columns: list[str] = []  # as shown
         self.groups: list[tuple[None | Heading, list[Row]]] = []
         self.links = self.searching = False
+        self.frozen = 0  # how many columns
         self.selected: Any = None  # a key, still known while no row has it
         self.folded: set[str] = set()  # by name
         self.sorted_by: None | tuple[str, bool] = None  # a column, whether down
@@ -108,10 +116,23 @@ class GroupedTable(QTreeWidget):
         header.sectionMoved.connect(self._moved)
         self.currentItemChanged.connect(self._picked)
 
+        # The names of the frozen columns, over the others while they scroll
+        names = self.names = QHeaderView(Qt.Orientation.Horizontal, self)
+        names.setObjectName("frozen")
+        names.setModel(self.model())
+        names.setFont(self.font())
+        names.setDefaultAlignment(header.defaultAlignment())
+        names.setSectionsClickable(True)
+        names.sectionClicked.connect(self._sort)
+        names.sectionHandleDoubleClicked.connect(self.resizeColumnToContents)
+        names.sectionResized.connect(lambda n, _, wide: self.setColumnWidth(n, wide))
+        names.hide()
+        header.sectionResized.connect(self._freeze)
+
     def fill(self, columns: list[str], groups: list) -> None:
         """Show `groups`: `(heading, rows)` each, or `(None, rows)`."""
         columns = self._placed(columns)
-        again = columns == self.columns
+        again = sorted(columns) == sorted(self.columns)
         bars = self.verticalScrollBar(), self.horizontalScrollBar()
         scrolled = [bar.value() for bar in bars]
         self._keep_widths()
@@ -151,10 +172,12 @@ class GroupedTable(QTreeWidget):
         self.blockSignals(False)
         name, down = self.sorted_by or (None, False)
         order = Qt.SortOrder.DescendingOrder if down else Qt.SortOrder.AscendingOrder
-        self.header().setSortIndicatorShown(name in columns)
 
-        if name in columns:
-            self.header().setSortIndicator(columns.index(name), order)
+        for header in (self.header(), self.names):
+            header.setSortIndicatorShown(name in columns)
+
+            if name in columns:
+                header.setSortIndicator(columns.index(name), order)
 
         self._fit()
 
@@ -162,7 +185,8 @@ class GroupedTable(QTreeWidget):
             for bar, value in zip(bars, scrolled):
                 bar.setValue(value)
         else:
-            self.scrollToItem(self.currentItem())
+            self.horizontalScrollBar().setValue(0)
+            self.scrollTo(self.currentIndex())
 
     def _heading(self, heading: Heading) -> QTreeWidgetItem:
         """A line for `heading`, which `drawRow` draws."""
@@ -236,7 +260,7 @@ class GroupedTable(QTreeWidget):
         """Select the row of `key`, if it is shown, without saying so."""
         self.selected = key
         self.fill(self.columns, self.groups)
-        self.scrollToItem(self.currentItem())
+        self.scrollTo(self.currentIndex())
 
     # ----------------------------------------------------------------- #
     # The headings: drawn across the columns, folded and followed here
@@ -298,6 +322,10 @@ class GroupedTable(QTreeWidget):
 
         if heading is None:
             super().drawRow(painter, option, index)
+
+            if self.header().offset():
+                self._draw_frozen(painter, option, index)
+
             return
 
         colors, sides = window_colors(), Qt.AlignmentFlag
@@ -335,6 +363,63 @@ class GroupedTable(QTreeWidget):
         painter.restore()
 
     # ----------------------------------------------------------------- #
+    # The frozen columns: drawn again over what is scrolled under them
+    # ----------------------------------------------------------------- #
+
+    def _frozen_px(self) -> int:
+        return sum(self.columnWidth(column) for column in range(self.frozen))
+
+    def _freeze(self, *_) -> None:
+        """The names of the frozen columns in their places, once scrolled."""
+        header = self.header()
+        self.names.setHidden(not (self.frozen and header.offset()))
+
+        for column in range(self.frozen):
+            self.names.resizeSection(column, self.columnWidth(column))
+
+        size = QSize(self._frozen_px() + 1, header.height())  # and a line
+        self.names.setGeometry(QRect(header.pos(), size))
+
+    def _draw_frozen(self, painter: QPainter, option, index) -> None:
+        """The frozen cells of a row, over what is under them, and a line."""
+        cell, line = QStyleOptionViewItem(option), QColor(window_colors()["line"])
+        left, y, high = 0, option.rect.y(), option.rect.height()
+        painter.fillRect(0, y, self._frozen_px(), high, self.palette().base())
+        painter.fillRect(self._frozen_px(), y, 1, high, line)
+
+        if self.selectionModel().isSelected(index):
+            cell.state |= QStyle.StateFlag.State_Selected
+
+        for column in range(self.frozen):
+            cell.rect = QRect(left, y, self.columnWidth(column), high)
+            left += cell.rect.width()
+            self.itemDelegate().paint(painter, cell, index.siblingAtColumn(column))
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802 (Qt's name)
+        super().scrollContentsBy(dx, dy)
+
+        if dx:  # what is frozen has moved with the rest
+            self.viewport().update()
+            self._freeze()
+
+    def scrollTo(self, index, hint=QTreeWidget.ScrollHint.EnsureVisible):  # noqa: N802
+        """Up or down to a row, and never sideways."""
+        bar = self.horizontalScrollBar()
+        scrolled = bar.value()
+        super().scrollTo(index, hint)
+        bar.setValue(scrolled)
+
+    def indexAt(self, position):  # noqa: N802 (Qt's name)
+        """The cell at a place of the view, the frozen ones over the others."""
+        index, scrolled = super().indexAt(position), self.header().offset()
+
+        if index.isValid() and scrolled and position.x() < self._frozen_px():
+            at_rest = self.header().logicalIndexAt(position.x() - scrolled)
+            index = index.siblingAtColumn(at_rest)
+
+        return index
+
+    # ----------------------------------------------------------------- #
     # The columns
     # ----------------------------------------------------------------- #
 
@@ -351,10 +436,17 @@ class GroupedTable(QTreeWidget):
 
         return placed
 
-    def _moved(self) -> None:
-        if not self.signalsBlocked():  # else it is `fill` that moves them
-            seen = map(self.header().logicalIndex, range(len(self.columns)))
-            self.places = [self.columns[column] for column in seen]
+    def _moved(self, _column: int, old: int, new: int) -> None:
+        if self.signalsBlocked():  # not dragged
+            return
+
+        if min(old, new) < self.frozen:
+            self.blockSignals(True)
+            self.header().moveSection(new, old)
+            self.blockSignals(False)
+
+        seen = map(self.header().logicalIndex, range(len(self.columns)))
+        self.places = [self.columns[column] for column in seen]
 
     def _keep_widths(self) -> None:
         """Remember how wide each column was left, but for the one stretched."""

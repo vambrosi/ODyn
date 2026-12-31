@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
-    from PySide6.QtCore import QEventLoop, QPoint, QSize, Qt
+    from PySide6.QtCore import QEventLoop, QPoint, QRect, QSize, Qt
     from PySide6.QtGui import QTextDocumentFragment
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
@@ -325,6 +325,65 @@ def test_columns_fit_their_texts_and_stay_as_they_were_left(app, mac_margins):
     assert table.columns == ["Mouse", "Day", "Goal", "Notes"]
 
 
+def test_the_first_columns_stay_in_view(app):
+    table, places = GroupedTable(), ("Day", "Exp", *(f"Field {n}" for n in range(12)))
+    table.setStyleSheet(window_stylesheet())
+    table.resize(500, 300)
+    table.show()
+    cells = [{name: f"{name} of {n}" for name in places} for n in range(30)]
+    cells[3]["Exp"] = "one that is longer than most of them are"
+    rows = [Row(n, one) for n, one in enumerate(cells)]
+    table.frozen = 2
+    table.fill([*places], [(Heading("m1"), rows)])
+    header, names, bar = table.header(), table.names, table.horizontalScrollBar()
+    wait_until(lambda: bar.maximum() > 700)
+    wide = table.columnWidth(0) + table.columnWidth(1)
+
+    def drawn():
+        """The names and the cells at the left, as they are drawn."""
+        return table.grab(QRect(0, 0, wide, table.height() - 40)).toImage()
+
+    at_rest = drawn()
+    assert names.isHidden()
+    bar.setValue(700)
+    assert drawn() == at_rest and not names.isHidden()
+    assert names.width() == wide + 1
+
+    # A row is found there, with the text of the cell that is seen, and picking
+    # one does not scroll the table sideways
+    row = table.visualItemRect(lines(table)[4]).center().y()
+    assert table.itemAt(5, row) is lines(table)[4]
+    assert table.indexAt(QPoint(5, row)).column() == 0
+    assert table.indexAt(QPoint(wide - 5, row)).column() == 1
+    assert table.indexAt(QPoint(wide + 5, row)).column() > 1
+    left = Qt.MouseButton.LeftButton
+    QTest.mouseClick(table.viewport(), left, pos=QPoint(5, row))
+    assert table.selected == 3 and bar.value() == 700
+    table.select(25)
+    assert table.selected == 25 and bar.value() == 700
+    line = table.visualItemRect(table.currentItem())
+    assert 0 < line.top() and line.bottom() < table.viewport().height()
+
+    # The names do as those of the others: a click sorts, and a double click
+    # beside one fits it
+    QTest.mouseClick(names.viewport(), left, pos=QPoint(20, 10))
+    assert table.sorted_by == ("Day", False) and bar.value() == 700
+    names.sectionHandleDoubleClicked.emit(1)
+    fitted = table.columnWidth(1)
+    assert fitted == names.sectionSize(1) > wide - table.columnWidth(0)
+    names.resizeSection(0, 90)
+    assert table.columnWidth(0) == 90 and names.width() == 90 + fitted + 1
+
+    # They stay first: none is dragged away, nor another put before
+    bar.setValue(0)
+    header.moveSection(0, 5)
+    header.moveSection(6, 1)
+    assert [header.visualIndex(n) for n in range(14)] == [*range(14)]
+    header.moveSection(6, 2)
+    table.fill([*places], [(Heading("m1"), rows)])
+    assert table.columns[:4] == ["Day", "Exp", "Field 4", "Field 0"]
+
+
 def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     first, second = show_day("2026-01-01"), show_day("2026-01-02")
     assert [row[:4] for row in shown(page.table)] == [
@@ -361,6 +420,7 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
         assert page.table.columns[:3] == ["Mouse", "Exp", "Group"]
         page.grouping.setCurrentText("Mouse")
         assert page.table.columns[:3] == ["Day", "Exp", "Group"]
+        assert page.table.frozen == 3
 
     # What matters to someone recording, then everything there is
     page.columns.setCurrentText("Acq overview")

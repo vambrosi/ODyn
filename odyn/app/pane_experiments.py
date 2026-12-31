@@ -61,7 +61,8 @@ from .symbols import colored_icon
 BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
 ALL_FIELDS = "All fields"
 
-# The columns every view starts with, but for the one the rows are grouped by
+# The columns every view starts with, but for the one the rows are grouped by.
+# They stay when the others scroll
 FIRST_COLUMNS = ("Day", "Mouse", "Exp", "Group")
 
 # The columns of each overview, after those and before the notes. A field goes
@@ -410,6 +411,7 @@ class ExperimentsPane(QWidget):
 
         self.table.links = self.grouping.currentText() == BY_MOUSE
         self.table.searching = some
+        self.table.frozen = sum(name in FIRST_COLUMNS for name in cells)
         self.table.fill(
             list(cells),
             [(self._titled(name, rows), rows) for name, rows in groups.items()],
