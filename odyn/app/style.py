@@ -474,30 +474,6 @@ QScrollArea#notes {{
     border-left: 1px solid {c['line']};
     border-radius: 0px;
 }}
-QTabWidget::pane {{
-    border: none;
-}}
-QTabBar {{
-    /* drawn the same on every system (macOS would draw its own buttons) */
-    qproperty-drawBase: 0;
-}}
-QTabBar::tab {{
-    background: palette(window);
-    color: {c['dim']};
-    border: 1px solid {c['line']};
-    border-bottom: none;
-    border-top-left-radius: {RADIUS}px;
-    border-top-right-radius: {RADIUS}px;
-    padding: 4px 14px;
-    margin-right: 2px;
-}}
-QTabBar::tab:selected {{
-    background: palette(base);
-    color: palette(text);
-}}
-QTabBar::tab:hover:!selected {{
-    color: palette(text);
-}}
 QToolBar {{
     background: palette(window);
     border: none;
