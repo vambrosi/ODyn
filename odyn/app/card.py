@@ -316,7 +316,8 @@ class Card(QWidget):
 
     followed = Signal(str)
 
-    def __init__(self, context: Context, parent=None):
+    def __init__(self, context: Context, first: bool = False, parent=None):
+        """With the progress `first`, it is above the notes, not at the end."""
         super().__init__(parent)
         self.context = context
         self.known: dict[str, list[Field]] = {}  # by what they are about
@@ -364,12 +365,13 @@ class Card(QWidget):
         layout.addLayout(self.below)
         self.metadata, self.linked = ReadOnly("Metadata"), ReadOnly("Linked")
         self.linked.followed.connect(self.followed)
-        self.progress = ProgressList()
 
-        for part in (self.metadata, self.linked, self.progress):
+        for part in (self.metadata, self.linked):
             layout.addWidget(part)
 
+        self.progress = ProgressList()
         self.progress.hide()
+        layout.insertWidget(1 if first else layout.count(), self.progress)
         layout.addStretch(1)
 
         self.show_folder = QPushButton("Show folder")
@@ -487,6 +489,7 @@ class Card(QWidget):
         if key != self.key:  # else what is known of it stays until read again
             self.title.setText(_path(row))
             self.facts.setText(facts(kind, row))
+            self.facts.show()
 
             for note in self.notes:
                 note.by.setText("")
@@ -535,18 +538,15 @@ class Card(QWidget):
         self.save_changes.setEnabled(not self.context.worker.read_only)
         self.reading.start()
 
-    def show_only(self, title: str, facts: str = "") -> None:
+    def show_only(self, title: str) -> None:
         """Show what something is called (`title`), and no row of the table."""
         self.key, self.row, self.targets, self.stored = None, {}, {}, {}
         self.reading.stop()
         self.title.setText(title)
-        self.facts.setText(facts)
+        parts = [self.facts, self.about, self.flag, self.metadata, self.linked]
 
-        for part in (self.about, self.flag, self.metadata, self.linked, self.progress):
+        for part in (*parts, self.progress, *self.sections.values()):
             part.hide()
-
-        for section in self.sections.values():
-            section.hide()
 
         for button in (self.show_folder, self.save_changes):
             button.setEnabled(False)

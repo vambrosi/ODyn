@@ -170,11 +170,11 @@ FIRST = {
 # What the status says instead while a claim waits for the cluster, and once it
 # was refused, by the name of the claim. A raw check counts at once
 CLAIMED = {
-    "pick": "{run} picked by {user} (waiting for cluster)",
-    "approve": "approved by {user} (waiting for cluster)",
-    "again": "run again by {user} (waiting for cluster)",
-    "rois": "submitted by {user} (waiting for cluster)",
-    "traces": "traces checked by {user} (waiting for cluster)",
+    "pick": "{run} picked by {user}",
+    "approve": "approved by {user}",
+    "again": "run again by {user}",
+    "rois": "submitted by {user}",
+    "traces": "traces checked by {user}",
 }
 REFUSED = {
     "raw": "refused raw check: {failed}",
@@ -294,6 +294,19 @@ def why_closed(name: str, states: Mapping[str, str]) -> None | str:
     return f"{FIRST[step.name]} {ends}"
 
 
+def claim_text(name: str, found: Mapping) -> str:
+    """
+    What is said of a claim (`found`, by its `name`): that it waits for the
+    cluster, or why it was refused. Blank for one that counts at once.
+    """
+    if found.get("failed"):
+        return REFUSED[name].format(**found)
+
+    waits = f"{CLAIMED[name]} (waiting for cluster)" if name in CLAIMED else ""
+
+    return waits.format(**found)
+
+
 def claim_status(part: str, claimed: Mapping[str, Mapping]) -> None | str:
     """
     What the status of an experiment says instead of `status` while one of its
@@ -305,11 +318,10 @@ def claim_status(part: str, claimed: Mapping[str, Mapping]) -> None | str:
     parts = {step.claim or step.name: step.part for step in decisions}
 
     for name in sorted(claimed, key=lambda name: claimed[name].get("at") or 0)[::-1]:
-        found = claimed[name]
-        text = (REFUSED if found.get("failed") else CLAIMED).get(name)
+        text = claim_text(name, claimed[name])
 
         # Running stopped jobs again is no step, and only for motion correction
-        if text is not None and parts.get(name, MCOR) == part:
-            return text.format(**found)
+        if text and parts.get(name, MCOR) == part:
+            return text
 
     return None

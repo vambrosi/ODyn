@@ -41,7 +41,7 @@ from ..drafts.draft import FOLDER_OF, Draft, drafts_folder
 from .downloads import DownloadLine
 from .forms import WheelGuard
 from .guide import Guide
-from .pane_experiments import ExperimentsPane
+from .pane_experiments import BY_DAY, ExperimentsPane
 from .pane_qc import QcPane
 from .pane_recorder import RecorderPane
 from .pane_registry import MicePane, OdorsPane, PanelsPane, UsersPane
@@ -259,7 +259,13 @@ class MainWindow(QMainWindow):
         self.resting.setContentsMargins(style.STATUS_INSET_PX, 0, 0, 0)
         bar.addWidget(self.resting)
         self.pages.currentChanged.connect(lambda _: self.resting.setText(""))
-        self.experiments.counted.connect(self.resting.setText)
+
+        for page in (self.experiments, self.qc):
+            page.counted.connect(self.resting.setText)
+            page.mouse_wanted.connect(self._show_mouse)
+            page.panel_wanted.connect(self._show_panel)
+
+        self.qc.recording_wanted.connect(self._show_recording)
         # A database this computer cannot write: said once, and kept in view,
         # first of the widgets at the right
         self.read_only_label = QLabel("Read-only database")
@@ -316,8 +322,6 @@ class MainWindow(QMainWindow):
         self.sessions.listed.connect(self._refresh_undo)
         self.sessions.reported.connect(lambda text: self.panel.show_text("Check", text))
         self.board.restored.connect(self._restored)
-        self.experiments.mouse_wanted.connect(self._show_mouse)
-        self.experiments.panel_wanted.connect(self._show_panel)
         self.sessions.part_added.connect(
             lambda name: self.open_part(self.context.draft, name)
         )
@@ -559,6 +563,14 @@ class MainWindow(QMainWindow):
         self.show_page(self.mice)
         self.mice.reload(show=mouse_id)
 
+    def _show_recording(self, key: tuple[str, int], by_day: bool) -> None:
+        self.show_page(self.experiments)
+
+        if by_day:
+            self.experiments.grouping.setCurrentText(BY_DAY)
+
+        self.experiments.show_recording(key)
+
     def _show_panel(self, name: str) -> None:
         self.show_page(self.panels)
         self.panels.reload(show=name)
@@ -600,7 +612,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
-        if not self.experiments.let_go():
+        if not (self.experiments.let_go() and self.qc.let_go()):
             event.ignore()
             return
 

@@ -240,7 +240,7 @@ The schema version is `PRAGMA user_version`, checked against
 > `file_lock`), the inbox, the QC view and claims. The QC page is the
 > first user.
 
-The QC page shows a few KB: four short tables and the files to download.
+The QC page shows a few KB: a list of what to do, and the files to download.
 They change only when someone makes a QC decision or a cluster job ends.
 Yet a load rebuilt them from about 285 folder listings, 95 file reads and
 several database reads (about a minute over a VPN), only to learn whether
@@ -346,10 +346,9 @@ sequenceDiagram
   one file per decision. ROIs are refused when the motion correction was
   picked or approved again since, or the candidates were made again: they
   were curated on what the group no longer has.
-- **On the page** a claim shows at once on its experiment row ("approved
-  by alice (waiting for cluster)"), read with the `claims/` listing at
-  each load; ROIs on the segmentation row. With two waiting on one
-  experiment, the later one shows.
+- **On the page** a claim shows at once, read with the `claims/` listing at
+  each load: the experiment goes under "On the cluster" ("approved by
+  alice"), and its card says so at the step.
 
 ### The QC view: `qc.json`
 

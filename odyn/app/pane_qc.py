@@ -1,558 +1,249 @@
 """
-The QC page: what is waiting on the person using the app.
+The QC page: what is waiting on each experiment, by the step of the pipeline it
+is at. Then what the cluster is at, and what is done.
 
-Five lists, a tab each, with how many rows each has in its name. The drafts
-this user submitted that the cluster has not added yet
-(`submissions.queued`), with how far their copy got or why they failed, and
-what can be done about each: add it now, submit it again, or take it back to
-edit. The recordings (experiments, z-stacks) the cluster added for
-this user, with what processing their sync file found, and a way to process an
-experiment's again. The required annotations still empty on them. Their
-experiments' motion corrections, one row per experiment: its status (the
-step it is at, from its jobs and checks: see `qc_rows.my_experiments`), a way to
-download its test files to this computer and to open its folder and its window
-from there. And the segmentation of each experiment approved
-(`qc_rows.segmentation_rows`): its Cellpose candidates, its ROIs and their
-traces, with Curate ROIs to open the window its ROIs are curated in.
+It is the Experiments page with other rows, those of `qc_rows.to_do`: an
+experiment has one for each step it is at, and a session submitted has one until
+the cluster adds it. Each has the card of its experiment, with the progress
+first, and what can be done now at each step (`QcBoard.offers`).
 
-The rows, and what the buttons do, are those of the `qc_board`.
-
-Hide done, on by default, keeps the approved experiments out of the motion
-correction tab, and those with their traces checked out of the segmentation
-one. The page opens on the first tab with rows; once a tab is picked,
-reloads keep it until the user changes.
+The page starts with what the user added, if anything, through a filter. Without
+it, there is what everyone did, to take over the QC of someone else: what is
+done is recorded as done by the user.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
+from collections import Counter
+from typing import Any
 
-import pandas as pd
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import QLabel
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QTableView,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
-)
-
-from ..groups import FULL_FOLDER
-from ..qc import COLUMNS
-from ..steps import MCOR, OVER, SEGMENTATION
-from . import cache
+from ..browse import Pipeline, annotation
+from ..steps import STEPS
 from .context import Context
-from .models import FrameModel, frame_table, keep_selection
-from .qc_board import QcBoard
-from .qc_rows import (
-    EXPERIMENT_COLUMNS,
-    QUEUE_COLUMNS,
-    SEGMENTATION_COLUMNS,
-    TO_DOWNLOAD,
+from .grouped import Heading, Row
+from .models import blank
+from .pane_experiments import (
+    ADDED_BY,
+    FIRST_COLUMNS,
+    OVERVIEWS,
+    Cells,
+    ExperimentsPane,
 )
+from .qc_board import QcBoard
+from .qc_rows import DRAFT_STEPS, FILL_IN, FINISHED, HEADINGS, ON_CLUSTER
 from .style import text_style
 
-# The recordings added, with the groups of each experiment (`group_column`),
-# to find them from a notebook or the cluster
-ADDED_COLUMNS = [*COLUMNS[: COLUMNS.index("path") + 1], "group"]
-ADDED_COLUMNS += [name for name in COLUMNS if name not in ADDED_COLUMNS]
+BY_STEP, TO_DO = "Step", "To do"
+
+# The columns only this page has, by what each shows of a `ToDo`
+SAID = {"What is waiting": "what", "Since": "since", "Files here": "files"}
 
 # How often the page looks for a newer view while on screen
 POLL_MS = 30_000
 
 
-def group_column(added: pd.DataFrame, experiments: pd.DataFrame) -> list:
+class QcPane(ExperimentsPane):
     """
-    The groups of each recording of `added` (from `my_recordings`), by the
-    paths of each group of `experiments` (from `my_experiments`, which has
-    the groups with a job): the id, the ids of several ("3, 12"), or
-    blank (a z-stack, or an experiment with no job yet).
+    The list of the `board`, with a row for each path and step.
+    `recording_wanted` fires with a recording to show on the Experiments page,
+    by kind and id, and whether among those of its day.
     """
-    groups: dict[str, list[int]] = {}
 
-    for path, group_id in zip(experiments["path"], experiments["group_id"]):
-        for one in str(path).split(", "):
-            groups.setdefault(one, []).append(int(group_id))
+    recording_wanted = Signal(tuple, bool)
 
-    found = []
-
-    for kind, path in zip(added["kind"], added["path"]):
-        ids = sorted(set(groups.get(str(path), []))) if kind == "experiment" else []
-        found.append(ids[0] if len(ids) == 1 else ", ".join(map(str, ids)))
-
-    return found
-
-
-class QcPane(QWidget):
-    """
-    What is waiting on the current user, or on every user with "Show all
-    users" (to take over someone's QC; what is done is recorded as done by
-    the current user).
-    """
+    groupings = (BY_STEP, *ExperimentsPane.groupings)
+    overviews = {TO_DO: (BY_STEP, *SAID, ADDED_BY), **OVERVIEWS}
+    progress_first = True
 
     def __init__(self, context: Context, board: QcBoard, parent=None):
-        super().__init__(parent)
-        self.context, self.board = context, board
-        # The rows of the board that are of the user, or of everyone
-        self.queue, self.mine = board.queue, board.recordings
-        self.mine_ids: list[int] = []  # each row's experiment or z-stack id
-        self.experiments, self.segmentation = board.experiments, board.segmentation
-        # The rows in the tables: those not hidden (Hide done), in the order
-        # each table has them before it sorts
-        self.experiments_shown = self.experiments
-        self.segmentation_shown = self.segmentation
-        self.everyone_shown = False  # whose each row is, a column
-        self.tab_names: list[str] = []
-        self.tab_picked = False  # by the user, since the user last changed
-
-        layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        self.who = QLabel("")
-        reload = QPushButton("Reload")
-        reload.clicked.connect(lambda: self.reload())
-        # Every tab, every user's: to take over someone's QC
-        self.everyone = QCheckBox("Show all users")
-        self.everyone.setStatusTip(
-            "Show every user's recordings, annotations and experiments in each tab"
-        )
-        self.everyone.toggled.connect(lambda _: self._fill())
-        top.addWidget(self.who, stretch=1)
-        top.addWidget(self.everyone)
-        top.addWidget(reload)
-        layout.addLayout(top)
-        self.cluster = QLabel("")
-        layout.addWidget(self.cluster)
-
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabBarClicked.connect(self._tab_clicked)
-        layout.addWidget(self.tabs)
-
-        self.add_now = QPushButton("Add now")
-        self.add_now.setStatusTip(
-            "Add it at the cluster's next run, without waiting for its TIFFs"
-        )
-        self.add_now.clicked.connect(self._add_now)
-        self.submit_again = QPushButton("Submit again")
-        self.submit_again.setStatusTip(
-            "Look at it again, once what stopped it is fixed"
-        )
-        self.submit_again.clicked.connect(self._submit_again)
-        self.edit_draft = QPushButton("Edit draft")
-        self.edit_draft.setStatusTip("Take it back from the cluster to edit it here")
-        self.edit_draft.clicked.connect(self._edit_draft)
-        self.queue_view = self._table(
-            "Waiting",
-            "Submitted, waiting for the cluster to add them",
-            [self.add_now, self.submit_again, self.edit_draft],
-        )
-
-        self.rerun_sync = QPushButton("Rerun sync")
-        self.rerun_sync.setStatusTip(
-            "Process the experiment's sync file again at the cluster's next run"
-        )
-        self.rerun_sync.clicked.connect(self._rerun_sync)
-        self.recordings_view = self._table(
-            "Added", "Added to the database by the cluster", [self.rerun_sync]
-        )
-        self.missing_view = self._table(
-            "Annotations", "Required annotations that were not filled"
-        )
-
-        self.download = QPushButton("Download")
-        self.download.setStatusTip(
-            "Copy the selected experiments' test files to this computer"
-        )
-        self.download.clicked.connect(lambda: self._download(self._picked()))
-        self.download_all = QPushButton("Download all")
-        self.download_all.setStatusTip(
-            "Copy the test files of every experiment listed not on this computer"
-        )
-        self.download_all.clicked.connect(lambda: self._download(self._not_here()))
-        self.delete_local = QPushButton("Delete local copy")
-        self.delete_local.setStatusTip(
-            "Delete the selected experiments' files from this computer "
-            "(not the server's)"
-        )
-        self.delete_local.clicked.connect(self._delete_local)
-        self.show_folder = QPushButton("Show folder")
-        self.show_folder.clicked.connect(self._show_folder)
-        self.check = QPushButton("Check")
-        self.check.clicked.connect(self._check)
-        self.run_again = QPushButton("Run again")
-        self.run_again.clicked.connect(self._run_again)
-        self.hide_approved = self._hide_box("Hide approved (ROIs in the next tab)")
-        self.tests_view = self._table(
-            "Motion correction",
-            "Motion correction progress",
-            [
-                self.download,
-                self.download_all,
-                self.delete_local,
-                self.show_folder,
-                self.run_again,
-                self.check,
-            ],
-            left=self.hide_approved,
-        )
-        self.tests_view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
-
-        self.curate = QPushButton("Curate ROIs")
-        self.curate.setStatusTip("Curate ROIs from Cellpose candidates")
-        self.curate.clicked.connect(self._curate)
-        self.hide_traced = self._hide_box("Hide the experiments with traces checked")
-        self.segmentation_view = self._table(
-            "Segmentation",
-            "ROI curation progress",
-            [self.curate],
-            left=self.hide_traced,
-        )
-        self.segmentation_view.doubleClicked.connect(self._curate)
-
-        self.tests_view.doubleClicked.connect(self._check)
-
-        for view in (
-            self.queue_view,
-            self.recordings_view,
-            self.tests_view,
-            self.segmentation_view,
-        ):
-            view.selectionModel().selectionChanged.connect(self._enable)
-
-        board.loaded.connect(self._fill)
-        board.building.connect(self.cluster.setText)
-        context.follow_changes(self, self.reload)
-        context.user_changed.connect(self._user_changed)
-        self._enable()
+        super().__init__(context, board, parent)
+        self.whose: None | str = None  # the user the filter was set for
+        self.own_cells = {BY_STEP: lambda row: HEADINGS[row["to do"].under]}
+        self.own_cells |= {
+            title: lambda row, name=name: getattr(row["to do"], name)
+            for title, name in SAID.items()
+        }
+        self.warning = QLabel()  # about the cluster, or a view built here
+        self.warning.setWordWrap(True)
+        self.warning.hide()
+        self.under.addWidget(self.warning)
+        self.table.folded.add(HEADINGS[FINISHED])
+        self.table.opened.connect(self._open)
+        board.building.connect(lambda text: self._warn(text, "computed"))
 
         # Looks for a newer view while on screen (one round trip each time)
         self.poll = QTimer(self)
         self.poll.setInterval(POLL_MS)
-        self.poll.timeout.connect(lambda: self.isVisible() and self.reload())
+        self.poll.timeout.connect(lambda: self.isVisible() and board.reload())
         self.poll.start()
+        board.reload()
+
+    def _warn(self, text: str, kind: str = "warning") -> None:
+        self.warning.setText(text)
+        self.warning.setStyleSheet(text_style(kind))
+        self.warning.setVisible(bool(text))
+
+    def show_view(self, progress: dict[str, Pipeline], summary: dict) -> None:
+        """Show the list again, and with another user, theirs first."""
+        text, kind = self.board.cluster
+        self._warn(text if kind == "warning" else "")
+        super().show_view(progress, summary)
+        user = self.context.user
+
+        if user != self.whose:
+            self.whose = user
+            name = summary.get("users", {}).get(user, user)
+            own = any(one["by"] == name for one in self.added.values())
+            self.filters.pick(ADDED_BY, [name] if own else [])
+
+    def refresh(self) -> None:
+        """With no view from the cluster, it is worked out here."""
         self.reload()
-
-    def _hide_box(self, tip: str) -> QCheckBox:
-        """A Hide done box, on, that shows the rows again as it is toggled."""
-        box = QCheckBox("Hide done")
-        box.setChecked(True)
-        box.setStatusTip(tip)
-        box.toggled.connect(lambda _: self._show_rows())
-
-        return box
-
-    def _table(
-        self,
-        name: str,
-        tip: str,
-        buttons: list[QPushButton] = (),
-        left: None | QWidget = None,
-    ) -> QTableView:
-        """
-        A tab named `name` with a table and `buttons` under it (and `left`,
-        at their left).
-        """
-        box = QWidget()
-        box_layout = QVBoxLayout(box)
-        box_layout.setContentsMargins(0, 0, 0, 0)
-        view = frame_table(framed=True)
-        keep_selection(view)
-        box_layout.addWidget(view)
-
-        if buttons:
-            row = QHBoxLayout()
-
-            if left is not None:
-                row.addWidget(left)
-
-            row.addStretch(1)
-
-            for button in buttons:
-                row.addWidget(button)
-
-            box_layout.addLayout(row)
-
-        index = self.tabs.addTab(box, name)
-        self.tabs.setTabToolTip(index, tip)
-        self.tab_names.append(name)
-
-        return view
-
-    def reload(self) -> None:
-        """Show the QC view again, as it is now."""
-        if not self.context.user:
-            self.who.setText("Pick a user to start")
-
         self.board.reload()
 
-    def _fill(self) -> None:
-        """Put the rows of the board in the tables."""
-        board, user = self.board, self.context.user
-        everyone = self.everyone.isChecked()
+    def _loaded(self, loaded) -> None:
+        if not self.rows:  # wide enough for more than what was known
+            self.table.widths.clear()
 
-        def whose(frame: pd.DataFrame) -> pd.DataFrame:
-            return frame if everyone else frame[frame["user"] == user]
+        super()._loaded(loaded)
 
-        def shown(frame, columns):
-            """`columns`, and whose each row is when showing all users."""
-            columns = list(columns)
-
-            if everyone:
-                columns.insert(1, "user")
-
-            return frame[columns]
-
-        if everyone:
-            self.who.setText("To-do list of all users")
-        elif user:
-            names = (board.summary or {}).get("users", {})
-            self.who.setText(f"To-do list for {names.get(user) or user}")
-
-        text, kind = board.cluster
-        self.cluster.setText(text)
-        self.cluster.setStyleSheet(text_style(kind))
-
-        added, missing = whose(board.recordings), whose(board.missing)
-        self.queue = whose(board.queue).reset_index(drop=True)
-        self.experiments = whose(board.experiments).reset_index(drop=True)
-        self.segmentation = whose(board.segmentation).reset_index(drop=True)
-        self.mine = added.reset_index(drop=True)
-        self.mine["group"] = group_column(self.mine, self.experiments)
-        self.mine_ids = [int(row_id) for _, row_id in added.index]
-        self._model(self.queue_view).set_frame(
-            shown(self.queue, QUEUE_COLUMNS), self.queue["path"]
-        )
-        self._model(self.recordings_view).set_frame(
-            shown(self.mine, ADDED_COLUMNS), added.index
-        )
-        self._model(self.missing_view).set_frame(
-            shown(missing, [c for c in missing.columns if c != "user"]),
-            zip(missing["target_type"], missing["target_id"], missing["key"]),
-        )
-        self.everyone_shown = everyone
-        self._show_rows()
-
-    def _show_rows(self) -> None:
+    def _list(self) -> None:
         """
-        The experiments and their segmentation in their tables, the done ones
-        left out if Hide done says so; then the tab counts.
+        Set the rows: for each thing on the list, that of its recording, or what
+        is known without the database. The row on the card may be at another
+        step by now.
         """
-        experiments, segmentation = self.experiments, self.segmentation
+        recorded = {row["path"]: row for row in self.rows.values()}
+        self.listed = {}
 
-        if self.hide_approved.isChecked():
-            experiments = experiments[experiments["status"] != OVER[MCOR]]
+        for one in self.board.to_do:
+            first, *others = one.path.split(", ")
+            row = recorded.get(first, one.known)
 
-        if self.hide_traced.isChecked():
-            segmentation = segmentation[segmentation["status"] != OVER[SEGMENTATION]]
+            if one.step == FILL_IN and first in recorded:  # some are by now
+                one = one._replace(what=", ".join(self._empty(row)))
 
-        self.experiments_shown = experiments.reset_index(drop=True)
-        self.segmentation_shown = segmentation.reset_index(drop=True)
+            if row and (one.what or one.step == FINISHED):
+                names = [row["name"], *(path.rsplit("/", 1)[-1] for path in others)]
+                own = {"path": one.path, "name": ", ".join(names), "to do": one}
+                self.listed[one.path, one.step] = row | own
 
-        for view, frame, columns in (
-            (self.tests_view, self.experiments_shown, EXPERIMENT_COLUMNS),
-            (self.segmentation_view, self.segmentation_shown, SEGMENTATION_COLUMNS),
-        ):
-            columns = list(columns)
+        if self.at is not None and self.at not in self.listed:
+            left = (key for key in self.listed if key[0] == self.at[0])
+            self.at = self.table.selected = next(left, None)
 
-            if self.everyone_shown:  # whose each is
-                columns.insert(columns.index("path") + 1, "user")
+            if self.at is None and not self.card.typing():
+                self.card.show_only("Pick a row in the table")
 
-            self._model(view).set_frame(frame[columns], frame["group_id"])
+    def _empty(self, row: dict) -> list[str]:
+        """The required fields with nothing in them."""
+        kind = row["kind"]
 
-        self._count_tabs()
-        self._enable()
+        return [
+            field.label
+            for field in self.fields[kind]
+            if field.required and blank(annotation(row, kind, field.key))
+        ]
 
-    def _count_tabs(self) -> None:
-        """Each tab's name with its row count; the first with rows shown."""
-        views = (
-            self.queue_view,
-            self.recordings_view,
-            self.missing_view,
-            self.tests_view,
-            self.segmentation_view,
-        )
-        counts = [self._model(view).rowCount() for view in views]
+    def _columns(self) -> dict:
+        """Blank for what only the database says of a row, until it is read."""
+        known = {*FIRST_COLUMNS, *self.own_cells, ADDED_BY, "QC", "Sync file"}
 
-        for index, (name, count) in enumerate(zip(self.tab_names, counts)):
-            self.tabs.setTabText(index, f"{name} ({count})" if count else name)
-
-        if not self.tab_picked:
-            self.tabs.setCurrentIndex(
-                next((i for i, count in enumerate(counts) if count), 0)
+        def read(cell):
+            return lambda row: (
+                cell(row) if (row["kind"], row["id"]) in self.rows else None
             )
 
-    def _tab_clicked(self, index: int) -> None:
-        if index >= 0:
-            self.tab_picked = True
+        return {
+            name: (title, cell if name in known else read(cell))
+            for name, (title, cell) in super()._columns().items()
+        }
 
-    def _user_changed(self, *_) -> None:
+    def _cells(self) -> Cells:
+        """Who added each only if it may not be the same for all."""
+        cells = super()._cells()
+
+        if len(self.filters.picked.get(ADDED_BY, ())) == 1:
+            cells.pop(ADDED_BY, None)
+
+        return cells
+
+    def _words(self, row: dict) -> str:
+        """With what the list says of it."""
+        one = row["to do"]
+
+        return f"{super()._words(row)} {HEADINGS[one.under]} {one.what}".lower()
+
+    def _searched(self) -> dict[Any, dict]:
+        """By step as they are on the list, else the newest first."""
+        found = super()._searched()
+
+        if self.grouping.currentText() == BY_STEP:
+            return found
+
+        days = sorted(found, key=lambda key: str(found[key]["day"]), reverse=True)
+
+        return {key: found[key] for key in days}
+
+    def _heading(self, row: dict) -> Any:
+        by_step = self.grouping.currentText() == BY_STEP
+
+        return row["to do"].under if by_step else super()._heading(row)
+
+    def _titled(self, name: Any, rows: list[Row]) -> None | Heading:
         """
-        Another user: the tables empty at once and fill with theirs, so
-        nothing of the user before can be acted on in between.
+        A step has its part, and a way to download all that is under it. What
+        the cluster is at has when it last ran.
         """
-        self.tab_picked = False
-        self._clear()
-        self.reload()
+        count = str(len(rows))
 
-    def _clear(self) -> None:
-        """Every table empty, until a reload fills them."""
-        self.queue = self.queue.iloc[0:0]
-        self.mine = self.mine.iloc[0:0]
-        self.mine_ids = []
-        self.experiments = self.experiments.iloc[0:0]
-        self.segmentation = self.segmentation.iloc[0:0]
-        self.experiments_shown = self.experiments
-        self.segmentation_shown = self.segmentation
+        if self.grouping.currentText() != BY_STEP:
+            heading = super()._titled(name, rows)
 
-        for view in (
-            self.queue_view,
-            self.recordings_view,
-            self.missing_view,
-            self.tests_view,
-            self.segmentation_view,
-        ):
-            self._model(view).set_frame(pd.DataFrame())
+            return heading and heading._replace(count=count)
 
-        if self.context.user:
-            self.who.setText(f"Loading the to-do list of {self.context.user}")
+        about = {step.name: step.part for step in STEPS}
+        text, kind = self.board.cluster
 
-        self._count_tabs()
-        self._enable()
+        if kind != "warning":  # else it is above the list
+            about[ON_CLUSTER] = text.removeprefix("The cluster ")
 
-    # ----------------------------------------------------------------------- #
-    # Actions
-    # ----------------------------------------------------------------------- #
+        paths = [row.key[0] for row in rows if name in DRAFT_STEPS]
+        offer = self.board.download_of(paths)
 
-    def _selected(self, view: QTableView, frame: pd.DataFrame) -> None | pd.Series:
-        rows = view.selectionModel().selectedRows()
+        return Heading(HEADINGS[name], about.get(name, ""), count, offer)
 
-        if not rows or rows[0].row() >= len(frame):
-            return None
+    def _summed(self, found: dict[Any, dict], some: bool) -> str:
+        """What is left to do, in words."""
+        under = Counter(row["to do"].under for row in found.values())
+        running, done = under[ON_CLUSTER], under[FINISHED]
 
-        # The view may be sorted: its row is not the frame's
-        return frame.iloc[self._model(view).source_row(rows[0].row())]
+        return f"{len(found) - running - done} to do, {running} on the cluster"
 
-    def _enable(self, *_) -> None:
-        queued_row = self._selected(self.queue_view, self.queue)
-        state = None if queued_row is None else queued_row["state"]
-        self.add_now.setEnabled(state is not None)
-        self.submit_again.setEnabled(state == "failed")
-        self.edit_draft.setEnabled(state is not None)
+    def _open(self, key: tuple[str, str]) -> None:
+        """Open the window that a step is done in, or else the last there is."""
+        path, step = key
+        offers = self.board.offers(path)
+        found = [one for some in offers.values() for one in some] + offers[step]
+        windows = [one for one in found if one.icon == "window"]
 
-        added = self._selected(self.recordings_view, self.mine)
-        self.rerun_sync.setEnabled(added is not None and added["kind"] == "experiment")
+        if windows:
+            windows[-1].do()
+        elif any(one.icon == "download" for one in found):
+            self.context.status.emit("Download it first")
+        else:
+            self.context.status.emit("Nothing to open yet")
 
-        picked = self._picked()
-        busy = self.board.downloads is not None
-        here = [row["local copy"] not in (cache.NOT_HERE, "") for _, row in picked]
-        self.download.setEnabled(
-            not busy and any(row["local copy"] in TO_DOWNLOAD for _, row in picked)
-        )
-        self.delete_local.setEnabled(not busy and any(here))
+    def _follow(self, target: str) -> None:
+        """Another recording is on the page with all of them."""
+        kind, _, row_id = target.partition(":")
 
-        waiting = self._not_here()
-        size = sum(int(row["bytes"]) for _, row in waiting)
-        plural = "experiment" if len(waiting) == 1 else "experiments"
-        self.download_all.setEnabled(not busy and bool(waiting))
-        self.download_all.setText(
-            f"Download all ({len(waiting)} {plural}, {cache.human_size(size)})"
-            if waiting
-            else "Download all"
-        )
-
-        # Opened from this computer only, so a slow share is never played from
-        one = len(picked) == 1 and here[0]
-        tip = "" if one else " (download it first)"
-        self.show_folder.setEnabled(one)
-        self.show_folder.setStatusTip("Open the experiment's test folder" + tip)
-        # Something to check: a finished test run, or the raw video of `full/`
-        ready = one and (
-            bool(len(picked[0][1]["finished"]))
-            or str(Path(picked[0][1]["folder"]) / FULL_FOLDER)
-            in picked[0][1]["folders"]
-        )
-        stopped = len(picked) == 1 and bool(picked[0][1]["stopped"])
-        self.run_again.setEnabled(stopped)
-        self.run_again.setStatusTip(
-            "Run the stopped jobs again at the cluster's next run"
-            if stopped
-            else "Run stopped jobs again (none stopped)"
-        )
-        self.check.setEnabled(ready)
-        self.check.setStatusTip(
-            "Open the raw check, tests and final check"
-            + (tip or ("" if ready else " (once Prepare finished)"))
-        )
-        row = self._selected(self.segmentation_view, self.segmentation_shown)
-        self.curate.setEnabled(row is not None and bool(row["curatable"]))
-
-    def _show_folder(self) -> None:
-        [(_, row)] = self._picked()
-        self.board.show_folder(int(row["group_id"]))
-
-    def _check(self, *_) -> None:
-        """Open the window of the selected experiment, from its local copy."""
-        if self.check.isEnabled():
-            [(_, row)] = self._picked()
-            self.board.open_checks(int(row["group_id"]))
-
-    def _curate(self, *_) -> None:
-        """Open the ROI curation window of the experiment selected."""
-        if self.curate.isEnabled():
-            row = self._selected(self.segmentation_view, self.segmentation_shown)
-            self.board.curate(int(row["group_id"]))
-
-    def _run_again(self) -> None:
-        [(_, row)] = self._picked()
-        self.board.run_again(int(row["group_id"]), row["stopped"])
-
-    def _picked(self) -> list[tuple[str, pd.Series]]:
-        """The experiments selected (what to call each, and its row), in order."""
-        model = self._model(self.tests_view)
-        rows = sorted(i.row() for i in self.tests_view.selectionModel().selectedRows())
-        shown = self.experiments_shown
-
-        return [
-            (str(row["path"]), row)
-            for row in (shown.iloc[model.source_row(r)] for r in rows if r < len(shown))
-        ]
-
-    def _not_here(self) -> list[tuple[str, pd.Series]]:
-        """
-        The experiments shown with files not downloaded (or changed since).
-        """
-        return [
-            (str(row["path"]), row)
-            for _, row in self.experiments_shown.iterrows()
-            if row["local copy"] in TO_DOWNLOAD
-        ]
-
-    def _download(self, picked: list[tuple[str, pd.Series]]) -> None:
-        self.board.download([int(row["group_id"]) for _, row in picked])
-
-    def _delete_local(self) -> None:
-        self.board.delete_local([int(row["group_id"]) for _, row in self._picked()])
-
-    def _add_now(self) -> None:
-        self.board.add_now(self._selected(self.queue_view, self.queue))
-
-    def _submit_again(self) -> None:
-        self.board.submit_again(self._selected(self.queue_view, self.queue))
-
-    def _edit_draft(self) -> None:
-        self.board.edit_draft(self._selected(self.queue_view, self.queue))
-
-    def _rerun_sync(self) -> None:
-        row = self._selected(self.recordings_view, self.mine)
-        self.board.rerun_sync(self.mine_ids[int(row.name)], row["path"])
-
-    @staticmethod
-    def _model(view: QTableView) -> FrameModel:
-        model = view.model()
-        assert isinstance(model, FrameModel)
-
-        return model
+        if row_id:
+            self.recording_wanted.emit((kind, int(row_id)), False)
+        elif target == "day":
+            self.recording_wanted.emit(self.card.key, True)
+        else:
+            super()._follow(target)

@@ -232,6 +232,19 @@ def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
     click(table, lines(table)[0], 300)
     assert named == ["m2"] and not lines(table)[0].isExpanded()
 
+    # That of the row selected stays folded too, until the row is asked for
+    table.searching = False
+    click(table, lines(table)[3], 300)
+
+    for columns in (["Day", "Depth"], ["Depth", "Day"], ["Day"]):
+        table.fill(columns, groups)
+        assert not any(lines(table)[n].isExpanded() for n in (0, 3))
+
+    table.select("d")
+    assert [lines(table)[n].isExpanded() for n in (0, 3)] == [False, True]
+    table.fill(["Day", "Depth"], groups)
+    assert lines(table)[3].isExpanded() and table.chosen() == ["d"]
+
     # Rows need no heading
     table.fill(["Day", "Depth"], [(None, groups[0][1])])
     assert [row["Depth"] for row in rows_of(table)] == ["10", "9"]
@@ -511,9 +524,16 @@ LINKED = {
 
 
 def test_what_goes_with_an_experiment_is_in_the_table(page):
-    page.show_view({}, {"links": LINKED})
+    added = {
+        "kind": "experiment",
+        "id": 1,
+        "user": "ana",
+        "sync": "FAILED, NO_SYNC_FILE",
+    }
+    page.show_view({}, {"links": LINKED, "recordings": [added]})
     page.columns.setCurrentText("All fields")
     *others, e1 = rows_of(page.table)
+    assert (e1["Added by"], e1["Sync file"]) == ("ana", "failed, no sync file")
     assert (e1["Conditions"], e1["Programs"]) == ("baseline, ket/xyl", "passive")
     assert (e1["Odor panel"], e1["Pupil videos"]) == ("16 Odors", "160")
     assert not any(row["Conditions"] for row in others)

@@ -1,14 +1,14 @@
 """
-What the QC page shows of each experiment, from the QC view (`odyn.qc`), the
-decisions not recorded yet, and what is on this computer: the copies of its test
-files (`cache`), and the drafts of its checks.
+The list of the QC page, and what is known of each experiment on it: from the QC
+view (`odyn.qc`), the decisions not recorded yet, and what is on this computer,
+the copies of its test files (`cache`) and the drafts of its checks.
 
-`qc_view` gives the rows of a user, or of all of them: the recordings the
-cluster added for them, with what processing their sync file found; the required
-annotations still empty on them; their experiments, a row for each, with the
-step of the motion correction it is at (`my_experiments`); and the segmentation
-of those approved (`segmentation_rows`). `my_queue` has the drafts that the
-cluster has not added yet (`submissions.queued`).
+- `my_experiments` has a row for each group, with its motion correction: what
+its window opens on, and its files;
+- `segmentation_rows` has one for those approved, with their ROIs and traces;
+- `my_queue` has the drafts that the cluster has not added yet
+(`submissions.queued`);
+- `to_do` says what is waiting, and under which heading of the list.
 
 Nothing in here reads the share but `my_queue`. The page calls all of it off the
 main thread.
@@ -16,36 +16,43 @@ main thread.
 
 from __future__ import annotations
 
+import re
+
+from collections import defaultdict
+from collections.abc import Mapping
+from datetime import date
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import pandas as pd
 
-from ..cluster import ENDED, FINAL_STEP, PREPARE_STEP, SWEEP_STEP
-from ..claims import claims_of
+from ..browse import EXPERIMENT, Pipeline, Waiting, waiting
+from ..cluster import ENDED, FINAL_STEP, SWEEP_STEP
 from ..drafts.draft import Draft
 from ..drafts.submissions import queued
 from ..qc import (
-    COLUMNS,
     EXPERIMENT_FOLDERS,
-    MISSING_COLUMNS,
     TEST_COLUMNS,
     TEST_HIDDEN,
     TEST_NUMBERS,
     Listing,
-    cluster_line,
     remote_size,
-    step_records,
 )
 from ..segmentation import group_files
 from ..steps import (
+    CLOSED,
     DONE,
+    FINISHED_STATES,
     MCOR,
     OPEN,
+    RECORDING,
+    RUNNING,
+    SAYS,
     SEGMENTATION,
+    STEPS,
+    STOPPED,
     STOPPED_STATES,
-    claim_status,
-    progress,
-    status,
+    TITLES,
     why_closed,
 )
 from ..utils import get_user
@@ -53,23 +60,29 @@ from . import cache
 from .curation_window import DRAFT_VERSION, draft_name
 from .mcor_window import RAW_STEP, Run
 
-QUEUE_COLUMNS = ["submitted_at", "session", "state", "progress"]
-
-EXPERIMENT_COLUMNS = [
-    "submitted_at",
+QUEUE_COLUMNS = [
     "path",
-    "group",
-    "status",
-    "runs",
-    "local copy",
-    "size",
+    "kind",
+    "id",
+    "user",
+    "session",
+    "day",
+    "mouse_id",
+    "name",
+    "state",
+    "progress",
+    "submitted_at",
 ]
-EXPERIMENT_HIDDEN = [
+EXPERIMENT_COLUMNS = [
+    "path",
     "group_id",
-    "folder",
-    "folders",
+    "status",
+    "local copy",
     "bytes",
     "missing",
+    "folder",
+    "folders",
+    "runs",
     "finished",
     "checked",
     "excluded",
@@ -78,21 +91,11 @@ EXPERIMENT_HIDDEN = [
     "closed",
     "at",
     "since",
-    "user",
 ]
-
 SEGMENTATION_COLUMNS = [
     "path",
-    "group",
-    "status",
-    "ROIs",
-    "curated by",
-    "curated at",
-    "draft here",
-]
-SEGMENTATION_HIDDEN = [
     "group_id",
-    "user",
+    "draft here",
     "curatable",
     "traced",
     "checkable",
@@ -107,15 +110,41 @@ DRAFT_STEPS = ("raw", "pick", "approve")
 PARTLY = "partly"
 TO_DOWNLOAD = (cache.NOT_HERE, PARTLY, cache.NEWER)
 
+# The headings of the list, in order. Besides the steps, there are the fields
+# to fill in, what the cluster is at, and what has nothing left to do
+FILL_IN, ON_CLUSTER, FINISHED = "fill in", "cluster", "finished"
+HEADINGS = {
+    FILL_IN: "Fill in",
+    **TITLES,
+    "added": "Not added",
+    ON_CLUSTER: "On the cluster",
+    FINISHED: "Done",
+}
 
-def my_queue(
-    main_folder: Path, project: None | str, user: str, everyone: bool = False
-) -> pd.DataFrame:
+# The folders of a recording: its day, its mouse, and its own for an experiment
+FOLDERS = re.compile(r"(\d{4})(\d\d)(\d\d)/m(\d+)/(e\d+)?")
+
+# What the list says of a step that waits for a person, and of one that stopped
+WAITS = {
+    "raw": "raw video, {tests}",
+    "pick": "{tests} to compare",
+    "approve": "with {run}",
+    "rois": "Cellpose candidates",
+    "checked": "{count} ROIs",
+}
+STOPS = {
+    "sync": "failed{said}",
+    "sweep": "every test stopped",
+    "final": "stopped, with {run}",
+}
+
+
+def my_queue(main_folder: Path, project: None | str) -> pd.DataFrame:
     """
-    The drafts `user` submitted (`everyone`: anyone, each with its `user`)
-    that the cluster has not added yet, oldest first: the session, `waiting`
-    or `failed`, how far the copy got (or why it failed), and when it was
-    submitted. `path` is the queued file.
+    The sessions submitted that the cluster has not added yet, oldest first: the
+    `state` ("waiting" or "failed"), the `progress` of the copy (or why it
+    failed), when each was submitted and by which `user`. `path` is the queued
+    file. The rest is as in `browse.recordings`, with its parts for a `name`.
     """
     rows = []
 
@@ -125,39 +154,38 @@ def my_queue(
         except (OSError, ValueError):
             continue
 
-        if not everyone and draft.data.get("submitted_by") != user:
-            continue
-
         rows.append(
             {
+                "path": str(path),
+                "kind": EXPERIMENT,
+                "id": str(path),
                 "user": draft.data.get("submitted_by", ""),
                 "session": draft.where,
+                "day": draft.date,
+                "mouse_id": draft.mouse_id,
+                "name": ", ".join(str(part["name"]) for part in draft.parts),
                 "state": state.state,
                 "progress": state.message or "not looked at yet",
                 "submitted_at": draft.data.get("submitted_at", ""),
-                "path": str(path),
             }
         )
 
-    return pd.DataFrame(rows, columns=[*QUEUE_COLUMNS, "path", "user"])
+    return pd.DataFrame(rows, columns=QUEUE_COLUMNS)
 
 
 def qc_view(
     summary: dict,
+    pipelines: Mapping[str, Pipeline],
     main_folder: Path,
     user: None | str,
-    everyone: bool = False,
     base: None | Path = None,
-    claimed: None | dict[tuple[int, str], dict] = None,
-):
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    One user's rows of the QC view `summary` (`odyn.qc.qc_summary`), or every
-    user's: the display name, the recordings (indexed by `(kind, id)`), the
-    missing annotations, the experiments (`my_experiments`, their downloads
-    checked against the file lists in the view and the copies in `base`,
-    with the decisions `claimed` and not recorded yet), their segmentation
-    (`segmentation_rows`), and the cluster line. Reads only this computer's
-    disk.
+    The rows of the QC view `summary` (`odyn.qc.qc_summary`), with its
+    `pipelines` (`browse.pipelines`): `my_experiments`, their files checked
+    against the lists in the view and the copies in `base`, and
+    `segmentation_rows`, with the drafts of `user`. Reads only the disk of this
+    computer.
     """
     main = Path(main_folder)
     listing = Listing(
@@ -167,10 +195,6 @@ def qc_view(
         },
         scan=False,
     )
-
-    mine = pd.DataFrame(summary["recordings"], columns=["id", *COLUMNS, "user"])
-    mine = mine.set_index(["kind", "id"], drop=False).drop(columns="id")
-    missing = pd.DataFrame(summary["missing"], columns=MISSING_COLUMNS)
     tests = pd.DataFrame(summary["tests"], columns=[*TEST_COLUMNS, *TEST_HIDDEN])
 
     for column in ("folder", "experiment_folder"):
@@ -179,39 +203,29 @@ def qc_view(
     for column in TEST_NUMBERS:
         tests[column] = pd.to_numeric(tests[column], errors="coerce")
 
-    if not everyone:
-        mine = mine[mine["user"] == user]
-        missing = missing[missing["user"] == user]
-        tests = tests[tests["user"] == user]
+    experiments = my_experiments(tests, pipelines, main, base, listing)
 
-    name = summary["users"].get(user) or user
-    experiments = my_experiments(tests, main, base, summary, claimed, listing)
-    segmentation = segmentation_rows(experiments, summary, main, user, base, claimed)
-
-    return name, mine, missing, experiments, segmentation, cluster_line(summary)
+    return experiments, segmentation_rows(experiments, pipelines, main, user, base)
 
 
 def my_experiments(
     tests: pd.DataFrame,
+    pipelines: Mapping[str, Pipeline],
     main_folder: Path,
     base: None | Path = None,
-    summary: None | dict = None,
-    claimed: None | dict[tuple[int, str], dict] = None,
     listing: None | Listing = None,
 ) -> pd.DataFrame:
     """
-    One row per experiment of `tests` (from `my_tests`, with the same
-    `listing` to look at each folder once), in its order: its status (the
-    step it is at, see `odyn.steps`, from its jobs and the decisions in the
-    QC view `summary`, or the last one `claimed`), how many of its test runs
-    and final corrections finished, whether its files are downloaded (`local
-    copy`: "no", "yes", "partly" or "newer on server") and how much
-    downloading them copies (`size`). Hidden:
+    One row per group of `tests` (from `my_tests`, with the same `listing` to
+    look at each folder once), in its order, with its `status` in the motion
+    correction (`pipelines`) and
     - `folder`, where its tests are; `folders`, those with files to download
     (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
-    `missing`, what a download would copy of it
-    - `finished`, its finished test runs (as `Run`s, with folders on the
-    share), the rigid run first; `stopped`, its jobs to run again
+    `local copy`, whether they are here ("no", "yes", "partly" or "newer on
+    server"); `missing`, what a download would copy
+    - `runs`, how many tests it has, and `finished`, those that did (as `Run`s,
+    with folders on the share), the rigid run first; `stopped`, its jobs to run
+    again
     - `checked`, whether its raw check is done, and `excluded`, the
     acquisitions it excluded
     - `closed`, why each step of its window is not open (`None` for one
@@ -223,39 +237,32 @@ def my_experiments(
     listing = listing or Listing()
     rows = []
 
-    for group_id, jobs in tests.groupby("group_id", sort=False):
-        decided = claims_of(group_id, claimed)
-        records = step_records(summary or {}, group_id, jobs, decided)
+    for group_id, rows_of in tests.groupby("group_id", sort=False):
+        jobs = rows_of.to_dict("records")
+        pipeline = pipelines[jobs[0]["path"]]
+        states, records = pipeline.states, pipeline.records
         check, pick, approval = (
             records[name][0] if records[name] else {} for name in DRAFT_STEPS
         )
         recorded = [one.get("call_id") for one in (check, pick, approval)]
-        states = progress(records)
         closed = [why_closed(name, states) for name in DRAFT_STEPS]
         opened = [step for step, why in enumerate(closed) if why is None]
         to_do = [step for step in opened if states[DRAFT_STEPS[step]] != DONE]
-        top = Path(jobs["experiment_folder"].iloc[0])
-        runs = jobs[jobs["step"] != PREPARE_STEP]  # the test runs and finals
-        finals = jobs[jobs["step"] == FINAL_STEP]
-        done = runs[runs["state"] == "finished"]
-        stopped = jobs[jobs["state"].isin(STOPPED_STATES)]
+        top = Path(jobs[0]["experiment_folder"])
+        runs = [job for job in jobs if job["step"] == SWEEP_STEP]
+        finals = [job["state"] for job in jobs if job["step"] == FINAL_STEP]
         finished = [
             Run(
                 name=str(run["run"]),
                 folder=Path(run["folder"]),
                 **{key: _value(run[key]) for key in TEST_NUMBERS},
             )
-            for _, run in done.iterrows()
-            # A final correction repeats a test (rigid (all) is rigid): the
-            # final check shows it
-            if run["step"] == SWEEP_STEP
+            for run in runs
+            if run["state"] == "finished"
         ]
-        counts = [f"{len(done)} of {len(runs)} finished"] if len(runs) else []
-        counts += [f"{len(stopped)} stopped"] if len(stopped) else []
         candidates = [top, *(top / name for name in EXPERIMENT_FOLDERS)]
         candidates += [run.folder for run in finished]
         folders = [folder for folder in candidates if listing.files(folder)]
-        size = sum(remote_size(folder, listing) for folder in folders)
         compared = [
             cache.compare(main_folder, folder, base, listing) for folder in folders
         ]
@@ -272,75 +279,65 @@ def my_experiments(
 
         rows.append(
             {
-                "submitted_at": jobs["submitted_at"].iloc[0],
-                "user": jobs["user"].iloc[0],
-                "path": jobs["path"].iloc[0],
-                "status": claim_status(MCOR, decided)
-                or status(MCOR, states, pick.get("run", "")),
-                "runs": ", ".join(counts),
-                "local copy": local,
-                "size": cache.human_size(size) if folders else "",
-                "group": int(group_id),
+                "path": jobs[0]["path"],
                 "group_id": int(group_id),
+                "status": pipeline.parts[MCOR],
+                "local copy": local,
+                "bytes": sum(remote_size(folder, listing) for folder in folders),
+                "missing": sum(missing for _, missing in compared),
                 "folder": str(top),
                 "folders": [str(folder) for folder in folders],
-                "bytes": size,
-                "missing": sum(missing for _, missing in compared),
+                "runs": len(runs),
                 "finished": finished,
                 "checked": bool(check),
                 "excluded": list(check.get("excluded") or []),
                 "stopped": [
-                    (str(run["job"]), str(run["run"])) for _, run in stopped.iterrows()
+                    (str(job["job"]), str(job["run"]))
+                    for job in jobs
+                    if job["state"] in STOPPED_STATES
                 ],
                 # A final correction not over: picking again waits for it
-                "correcting": bool((~finals["state"].isin(ENDED)).any()),
+                "correcting": any(state not in ENDED for state in finals),
                 "closed": closed,
                 "at": (to_do or opened[-1:] or [RAW_STEP])[0],
                 "since": [[recorded[step], recorded[2]] for step in (0, 1, 1)],
             }
         )
 
-    return pd.DataFrame(rows, columns=[*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN])
+    return pd.DataFrame(rows, columns=EXPERIMENT_COLUMNS)
 
 
 def segmentation_rows(
     experiments: pd.DataFrame,
-    summary: dict,
+    pipelines: Mapping[str, Pipeline],
     main_folder: Path,
     user: None | str,
     base: None | Path = None,
-    claimed: None | dict[tuple[int, str], dict] = None,
 ) -> pd.DataFrame:
     """
-    One row per experiment of `experiments` (from `my_experiments`) whose
-    motion correction was approved, for the segmentation tab: how far it is
-    (`odyn.steps`, or the last decision `claimed` and not recorded yet), how
-    many ROIs were recorded, by whom and when, and whether this computer has
-    a draft of `user` (beside where `base` keeps copies; one made before ROIs
-    recorded since is deleted, see `cache.read_draft`). Hidden: `group_id`,
-    `user` (whose the experiment is), `curatable` (whether Curate ROIs
-    opens on it), `traced` (whether on its traces), `checkable` (whether
-    they can be marked as checked, none claimed yet), and `since`, the
-    recorded ROIs a draft follows (`None` while not known: the latest are
-    being recorded, or failed). Reads only this computer's disk.
+    One row per group of `experiments` (from `my_experiments`) whose motion
+    correction was approved, with its segmentation:
+    - `draft here`, whether this computer has a draft of `user` (beside where
+    `base` keeps copies; one made before ROIs recorded since is deleted, see
+    `cache.read_draft`)
+    - `curatable`, whether its window opens; `traced`, whether on its traces;
+    `checkable`, whether they can be marked as checked, none claimed yet
+    - `since`, the recorded ROIs a draft follows (`None` while not known: the
+    latest are being recorded, or failed)
     """
     rows = []
 
-    for _, row in experiments.iterrows():
-        group_id = int(row["group_id"])
-        records = step_records(summary, group_id)
+    for path, group_id in zip(experiments["path"], experiments["group_id"]):
+        pipeline = pipelines[path]
+        states, records = pipeline.states, pipeline.records
 
         if not records["approve"]:
             continue
 
-        states = progress(records)
+        claimed = pipeline.claimed.items()
+        sent = {name for name, one in claimed if not one.get("failed")}
         curatable = states["candidates"] == DONE
-        rois = records["rois"][0] if curatable and states["rois"] == DONE else {}
-        decided = claims_of(group_id, claimed)
-        waiting = {name: one for name, one in decided.items() if not one.get("failed")}
-
-        first = str(row["path"]).split(", ")[0]
-        _, candidates = group_files(main_folder, first, group_id)
+        _, candidates = group_files(main_folder, path.split(", ")[0], group_id)
         here = cache.local_folder(main_folder, candidates.parent, base)
         who = user or get_user()
 
@@ -350,29 +347,195 @@ def segmentation_rows(
         # Read with the ROIs recorded, which delete a draft made before them
         draft = cache.draft_path(main_folder, group_id, "rois", who, base)
         kept = cache.read_draft(draft, DRAFT_VERSION, since) is not None
-        kept = kept or (here / draft_name(group_id, who)).is_file()
 
         rows.append(
             {
-                "path": row["path"],
-                "group": group_id,
-                "status": claim_status(SEGMENTATION, decided)
-                or status(SEGMENTATION, states),
-                "ROIs": waiting.get("rois", {}).get("rois", rois.get("count", "")),
-                "curated by": rois.get("user", ""),
-                "curated at": rois.get("called_at", "")[:16],
-                "draft here": "yes" if kept else "",
+                "path": path,
                 "group_id": group_id,
-                "user": row["user"],
+                "draft here": kept or (here / draft_name(group_id, who)).is_file(),
                 "curatable": curatable,
                 "traced": curatable and states["traces"] == DONE,
                 "checkable": states["checked"] == OPEN
-                and not waiting.keys() & {"rois", "traces"},
+                and not sent & {"rois", "traces"},
                 "since": since,
             }
         )
 
-    return pd.DataFrame(rows, columns=[*SEGMENTATION_COLUMNS, *SEGMENTATION_HIDDEN])
+    return pd.DataFrame(rows, columns=SEGMENTATION_COLUMNS)
+
+
+def submitted(row: Mapping[str, Any]) -> Pipeline:
+    """The pipeline of a session submitted (a row of `my_queue`)."""
+    states = dict.fromkeys(TITLES, CLOSED)
+    states["added"] = STOPPED if row["state"] == "failed" else RUNNING
+    records: dict[str, list[dict]] = {name: [] for name in TITLES}
+    said, since = row["progress"], row["submitted_at"]
+    records["added"] = [{"state": row["state"], "said": said, "called_at": since}]
+    parts = {RECORDING: row["state"], MCOR: "", SEGMENTATION: ""}
+
+    return Pipeline(None, None, row["state"], parts, states, records, {})
+
+
+class ToDo(NamedTuple):
+    """
+    A row of the list: the `step` that the recording, the group or the session
+    submitted in `path` is at, and which heading puts it `under` (`HEADINGS`).
+    Then `what` is waiting, `since` when, and whether its `files` are here.
+    `known` is what is known of it before the database is read, by the names of
+    `browse.recordings`.
+    """
+
+    path: str
+    step: str
+    under: str
+    what: str
+    since: None | date
+    files: str
+    known: Mapping[str, Any]
+
+
+def to_do(
+    summary: dict,
+    pipelines: Mapping[str, Pipeline],
+    experiments: pd.DataFrame,
+    segmentation: pd.DataFrame,
+    queue: pd.DataFrame,
+) -> list[ToDo]:
+    """
+    What is on the list, by its headings: what waits for a person, step by step,
+    then what the cluster is at, and what has nothing left to do. Under each,
+    the newest is first. An experiment can be there more than once, as it can be
+    at several steps.
+    """
+    found = _to_fill_in(summary)
+    queued, seen = {row["path"]: row for row in queue.to_dict("records")}, set()
+
+    for path, pipeline in pipelines.items():
+        group_id, records = pipeline.group_id, pipeline.records
+
+        if group_id in seen:  # an experiment that has a job only with others
+            continue
+
+        seen.add(path if group_id is None else group_id)
+        row = {} if group_id is None else experiments.loc[group_id]
+        kept = group_id in segmentation.index
+        kept = kept and segmentation.loc[group_id, "draft here"]
+        copy = row["local copy"] if len(row) else ""
+        files = copy if copy in ("", cache.HERE) else files_here(row)
+        here = files and copy != cache.NOT_HERE
+        exp_id, at = pipeline.exp_id, waiting(pipeline)
+        known = queued.get(path) or _known(path, EXPERIMENT, exp_id, group_id)
+
+        for one in at:
+            under = ON_CLUSTER if one.state == RUNNING else one.step
+            what = one.said or _what(one, pipeline, row, kept)
+            since = _day(_since(one.step, records) or _called(one.step, records))
+            has = files if here or one.step in DRAFT_STEPS else ""
+            found.append(ToDo(path, one.step, under, what, since, has, known))
+
+        if not at:
+            since, has = _day(_called(STEPS[-1].name, records)), files if here else ""
+            found.append(ToDo(path, FINISHED, FINISHED, "", since, has, known))
+
+    order = list(HEADINGS)
+    found.sort(key=lambda one: str(one.known.get("day")), reverse=True)
+
+    return sorted(found, key=lambda one: order.index(one.under))
+
+
+def _to_fill_in(summary: dict) -> list[ToDo]:
+    """The recordings with required fields still empty."""
+    found, empty = [], defaultdict(list)
+
+    for one in summary["missing"]:
+        empty[one["target_type"], one["target_id"]].append(one["label"])
+
+    for one in summary["recordings"]:
+        path, key = one["path"], (one["kind"], one["id"])
+
+        if key in empty:
+            what, since = ", ".join(empty[key]), _day(str(one["submitted_at"]))
+            known = _known(path, *key)
+            found.append(ToDo(path, FILL_IN, FILL_IN, what, since, "", known))
+
+    return found
+
+
+def _known(path: str, kind: str, row_id: Any, group_id: Any = None) -> dict[str, Any]:
+    """What the `path` of a recording says, named as in `browse.recordings`."""
+    found = FOLDERS.match(path)
+
+    if found is None:
+        return {}
+
+    year, month, day, mouse_id, name = found.groups()
+
+    return {
+        "path": path,
+        "kind": kind,
+        "id": row_id,
+        "group_id": group_id,
+        "mouse_id": int(mouse_id),
+        "day": f"{year}-{month}-{day}",
+        "name": name or "z-stack",
+    }
+
+
+def _what(one: Waiting, pipeline: Pipeline, row: Mapping, kept: bool) -> str:
+    """
+    What is waiting at a step, in words, from its row of `my_experiments`, and
+    whether a draft of its ROIs is `kept` here.
+    """
+    last = {name: found[0] if found else {} for name, found in pipeline.records.items()}
+    said, run = last[one.step].get("said"), last["pick"].get("run", "")
+    rois = last["rois"]
+
+    if one.step == "added":
+        return said
+
+    if one.state == STOPPED:
+        said = f": {said}" if said else ""
+
+        return STOPS.get(one.step, "stopped").format(run=run, said=said)
+
+    finished, runs = (len(row["finished"]), row["runs"]) if len(row) else (0, 0)
+
+    if one.state == RUNNING:
+        doing = SAYS[one.step, RUNNING].format(run=run)
+        some = one.step == "sweep" and runs
+
+        return f"{doing}, {finished} of {runs} finished" if some else doing
+
+    if one.step == "rois" and kept:
+        return "your draft"
+
+    if one.step == "rois" and rois.get("state") in FINISHED_STATES:
+        return f"{rois.get('count')} ROIs out of date"
+
+    tests = {0: "no test", 1: "1 test"}.get(finished, f"{finished} tests")
+    tests = f"{finished} of {runs} tests" if 0 < finished < runs else tests
+
+    return WAITS[one.step].format(tests=tests, run=run, count=rois.get("count"))
+
+
+def _called(name: str, records: Mapping[str, list[dict]]) -> str:
+    """When a step was last done, blank if nothing says."""
+    return str((records[name] or [{}])[0].get("called_at") or "")
+
+
+def _since(name: str, records: Mapping[str, list[dict]]) -> str:
+    """When the last step before one was done, or before it if not said."""
+    before = next(step.after for step in STEPS if step.name == name)
+    called = max((_called(one, records) for one in before), default="")
+
+    return called or max((_since(one, records) for one in before), default="")
+
+
+def _day(time: str) -> None | date:
+    try:
+        return date.fromisoformat(time[:10])
+    except ValueError:  # not said
+        return None
 
 
 def files_here(row: pd.Series) -> str:

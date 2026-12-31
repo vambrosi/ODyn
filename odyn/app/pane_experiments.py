@@ -161,27 +161,38 @@ class ExperimentsPane(QWidget):
     The table is read again each time the page is shown, and when something is
     written here. What was typed on the card and not saved stays through both,
     and is only let go of when asked (`let_go`).
+
+    The QC page is this one with rows and columns of its own (`pane_qc`).
     """
 
     mouse_wanted = Signal(int)
     panel_wanted = Signal(str)
     counted = Signal(str)  # how many recordings the table has, in words
 
+    # What the rows can be under, and the overviews: the first of each at first.
+    # And whether the card starts with the progress
+    groupings = (BY_MOUSE, BY_DAY, NOT_GROUPED)
+    overviews = OVERVIEWS
+    progress_first = False
+
     def __init__(self, context: Context, board: QcBoard, parent=None):
         super().__init__(parent)
         self.context, self.board = context, board
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
+        self.listed: dict[Any, dict] = {}  # those in the table, by their key
         self.fields: dict[str, list[Field]] = {}
         self.progress: dict[str, Pipeline] = {}  # by path
         self.links: dict[str, dict] = {}  # by experiment
-        self.added_by: dict[tuple[str, int], str] = {}  # by kind and id
+        self.added: dict[tuple[str, int], dict] = {}  # by kind and id
+        self.at: Any = None  # the key of the row on the card
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search mice, goals, words in notes")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda _: self._show())
-        self.grouping = Choice("Group by", (BY_MOUSE, BY_DAY, NOT_GROUPED))
-        self.columns = Choice("Columns", (*OVERVIEWS, ALL_FIELDS))
+        self.own_cells: Cells = {}  # the columns only this page has
+        self.grouping = Choice("Group by", self.groupings)
+        self.columns = Choice("Columns", (*self.overviews, ALL_FIELDS))
 
         for box in (self.grouping, self.columns):
             box.currentTextChanged.connect(lambda _: self._show())
@@ -205,9 +216,10 @@ class ExperimentsPane(QWidget):
         top.addWidget(self.grouping)
         top.addWidget(self.columns)
         top.addWidget(again)
-        under = QHBoxLayout()  # takes no room without filters
-        under.setContentsMargins(8, 0, 8, 8)
-        under.addWidget(self.filters)
+        self.under = QVBoxLayout()  # takes no room without filters
+        self.under.setContentsMargins(8, 0, 8, 8)
+        self.under.setSpacing(8)
+        self.under.addWidget(self.filters)
 
         self.table = GroupedTable()
         self.table.picked.connect(self._pick)
@@ -218,11 +230,11 @@ class ExperimentsPane(QWidget):
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(0)
         side.addLayout(top)
-        side.addLayout(under)
+        side.addLayout(self.under)
         side.addWidget(line())
         side.addWidget(self.table)
 
-        self.card = Card(context)
+        self.card = Card(context, self.progress_first)
         self.card.followed.connect(self._follow)
         self.count, self.offers = heading(name="path"), Offers()
         self.several = QWidget()  # in place of the card
@@ -267,6 +279,7 @@ class ExperimentsPane(QWidget):
     def _loaded(self, loaded) -> None:
         rows, self.fields = loaded
         self.rows = {(row["kind"], row["id"]): row for row in rows}
+        self._list()
         self._show()
 
         if self.card.typing():
@@ -274,46 +287,57 @@ class ExperimentsPane(QWidget):
 
         self.card.set_fields(self.fields, self._answers())
 
-        if self.table.selected in self.rows:
-            self._show_card(self.table.selected)
+        if self.at in self.listed:
+            self._show_card(self.at)
 
     def show_view(self, progress: dict[str, Pipeline], summary: dict) -> None:
         """
         Show how far each experiment is, by path (`browse.pipelines`), and from
-        the QC view (`qc.read_qc_summary`), what goes with it and who added it.
+        the QC view (`qc.read_qc_summary`), what goes with it, who added it and
+        what came out of its sync file.
         """
         self.progress, self.links = progress, summary.get("links", {})
-        names = summary.get("users", {})
-        self.added_by = {
-            (one["kind"], one["id"]): names.get(one["user"], one["user"])
-            for one in summary.get("recordings", ())
+        names, queue = summary.get("users", {}), self.board.queue.to_dict("records")
+        self.added = {
+            (one["kind"], one["id"]): {
+                "by": names.get(one["user"], one["user"]),
+                "sync": one.get("sync", "").replace("_", " ").lower(),
+            }
+            for one in (*summary.get("recordings", ()), *queue)
         }
 
-        if self.isVisible():
-            self._show()
+        self._list()
+        self._show()
 
-            if self.card.key in self.rows:
-                self._show_known(self.card.key)
+        if self.at in self.listed:
+            self._show_known(self.listed[self.at])
 
-            if not self.several.isHidden():
-                self._show_several()
+        if not self.several.isHidden():
+            self._show_several()
 
-    def _pipeline(self, key: None | tuple[str, int]) -> None | Pipeline:
-        """How far the experiment `key` is (`None` for a z-stack, or before any job)."""
-        if key not in self.rows or key[0] != EXPERIMENT:
-            return None
+    def _list(self) -> None:
+        """Set the rows that the table can have."""
+        self.listed = self.rows
 
-        return self.progress.get(self.rows[key]["path"])
-
-    def _show_card(self, key: tuple[str, int]) -> None:
+    def _show_card(self, key: Any) -> None:
+        row = self.listed[key]
+        one = row["kind"], row["id"]
+        self.at = key
         self.several.hide()
         self.card.show()
-        self.card.show_row(key, self.rows[key])
-        self._show_known(key)
+
+        if one in self.rows:
+            self.card.show_row(one, self.rows[one])
+        else:
+            day = show_day(row["day"], year=True)
+            self.card.show_only(f"m{int(row['mouse_id'])}, {day}, {row['name']}")
+
+        self._show_known(row)
 
     def _show_several(self) -> None:
         """What can be done with the rows selected, in place of the card."""
-        paths = {self.rows[key]["path"] for key in self.table.chosen()}
+        paths = {self.listed[key]["path"] for key in self.table.chosen()}
+        self.at = None
         self.count.setText(f"{len(paths)} selected")
         offers = self.board.download_of(paths), self.board.delete_of(paths)
         self.offers.show_offers([one for one in offers if one is not None])
@@ -321,24 +345,26 @@ class ExperimentsPane(QWidget):
         self.card.hide()
         self.several.show()
 
-    def _show_known(self, key: tuple[str, int]) -> None:
-        """What is known of the recording `key`, on the card, and its progress."""
-        row = self.rows[key]
-        said = linked(self._links(row), row["day"])
+    def _show_known(self, row: dict) -> None:
+        """What goes with a row of the table, on the card, and its progress."""
+        if (row["kind"], row["id"]) in self.rows:
+            said = linked(self._links(row), row["day"])
 
-        for name, target in (("Odor panel", "panel"), ("Pupil videos", "videos")):
-            said[name] = link(target, said[name]) if said[name] else ""
+            for name, target in (("Odor panel", "panel"), ("Pupil videos", "videos")):
+                said[name] = link(target, said[name]) if said[name] else ""
 
-        self.card.show_known(said | self._around(key))
-        offers, files = self.board.offers(row["path"]), self.board.files(row["path"])
-        self.card.show_progress(self._pipeline(key), offers, files)
+            self.card.show_known(said | self._around(row))
 
-    def _around(self, key: tuple[str, int]) -> dict[str, str]:
+        path, board = row["path"], self.board
+        done = self.progress.get(path)
+        self.card.show_progress(done, board.offers(path), board.files(path))
+
+    def _around(self, row: dict) -> dict[str, str]:
         """
-        Links to the other recordings of the mouse of `key`, and to the
+        Links to the other recordings of the mouse of `row`, and to the
         experiment a z-stack was taken for.
         """
-        row = self.rows[key]
+        key = row["kind"], row["id"]
         around = {"Experiment": [], "Same day": [], "Other days": []}
 
         for (kind, row_id), one in self.rows.items():
@@ -373,7 +399,7 @@ class ExperimentsPane(QWidget):
     def _cells(self) -> Cells:
         """The columns picked, but for the one the rows are grouped by."""
         columns = self._columns()
-        picked = OVERVIEWS.get(self.columns.currentText())
+        picked = self.overviews.get(self.columns.currentText())
 
         if picked is not None:
             wanted = (*FIRST_COLUMNS, *picked, "Notes")
@@ -389,11 +415,13 @@ class ExperimentsPane(QWidget):
             "Day": lambda row: date.fromisoformat(row["day"]),
             "Mouse": lambda row: f"m{int(row['mouse_id'])}",
             "Exp": _name,
-            "Group": lambda row: row["group_id"],
+            "Group": lambda row: row.get("group_id"),
+            **self.own_cells,
             "Goal": _goal,
             "Obj": objective,
             "QC": self._qc,
-            ADDED_BY: lambda row: self.added_by.get((row["kind"], row["id"])),
+            ADDED_BY: partial(self._added, what="by"),
+            "Sync file": partial(self._added, what="sync"),
         }
         columns = {name: (name, cell) for name, cell in cells.items()}
 
@@ -421,7 +449,7 @@ class ExperimentsPane(QWidget):
 
         return {
             key: row
-            for key, row in self.rows.items()
+            for key, row in self.listed.items()
             if all(word in self._words(row) for word in wanted)
         }
 
@@ -460,18 +488,25 @@ class ExperimentsPane(QWidget):
             list(cells),
             [(self._titled(name, rows), rows) for name, rows in groups.items()],
         )
+
+        if self.isVisible():  # else it would be said of another page
+            self.counted.emit(self._summed(found, some))
+
+    def _summed(self, found: dict[Any, dict], some: bool) -> str:
+        """How many rows were `found`, `some` of all or not, in words."""
         total, mice = _count(len(self.rows)), {r["mouse_id"] for r in found.values()}
         of = "1 mouse" if len(mice) == 1 else f"{len(mice)} mice"
 
-        if self.isVisible():  # else it would be said of another page
-            said = f"{len(found)} of {total}" if some else f"{total} of {of}"
-            self.counted.emit(said)
+        return f"{len(found)} of {total}" if some else f"{total} of {of}"
 
     def _qc(self, row: dict) -> str:
-        """Where the pipeline is on an experiment, in the words of the QC page."""
-        pipeline = self._pipeline((row["kind"], row["id"]))
+        """Where the pipeline is on an experiment, blank for a z-stack."""
+        path = row["path"]
 
-        return "" if pipeline is None else pipeline.status
+        return self.progress[path].status if path in self.progress else ""
+
+    def _added(self, row: dict, what: str) -> str:
+        return self.added.get((row["kind"], row["id"]), {}).get(what, "")
 
     def _links(self, row: dict) -> dict:
         """What goes with an experiment (`qc.recording_links`)."""
@@ -485,11 +520,11 @@ class ExperimentsPane(QWidget):
 
     def _words(self, row: dict) -> str:
         """The texts of a row, for the search, its mouse as people write it."""
-        words = [f"m{int(row['mouse_id'])}", f"{int(row['objective'])}x"]
-        words.append(show_day(row["day"], year=True))
+        words = [f"m{int(row['mouse_id'])}", show_day(row["day"], year=True)]
+        words += [objective(row)] if (row["kind"], row["id"]) in self.rows else []
         words += [value for value in row.values() if isinstance(value, str)]
         words += [show(self._linked(row, "conditions")), self._qc(row)]
-        words += [self.added_by.get((row["kind"], row["id"]), "")]
+        words += [self._added(row, "by")]
         words += ["flagged"] * flagged(row)
 
         return " ".join(words).lower()
@@ -507,8 +542,8 @@ class ExperimentsPane(QWidget):
         if self.grouping.currentText() == BY_DAY:
             return Heading(show_day(name, year=True), count=_count(len(rows)))
 
-        first = self.rows[rows[0].key]
-        about = [first[key] for key in ("lines", "viruses", "mouse_sex")]
+        first = self.listed[rows[0].key]
+        about = [first.get(key) for key in ("lines", "viruses", "mouse_sex")]
         known = ", ".join(str(value) for value in about if _said(value))
 
         return Heading(f"m{name}", known, _count(len(rows)))
@@ -526,22 +561,32 @@ class ExperimentsPane(QWidget):
             self.panel_wanted.emit(self._links(self.card.row)["panel"])
         elif target == "videos":
             self.card.open_folder("camera")
-        elif self.let_go():
-            self._show_all()  # else the row may be hidden
-            self.table.select((kind, int(row_id)))
-            self._show_card((kind, int(row_id)))
+        else:
+            self.show_recording((kind, int(row_id)))
 
-    def _pick(self, key: tuple[str, int]) -> None:
+    def show_recording(self, key: tuple[str, int]) -> None:
+        """Select the recording `key`, whatever was looked for."""
+        if not self.let_go():
+            return
+
+        self._show_all()
+        self.table.select(key)
+        self.at = key
+
+        if key in self.rows:  # else once they are read
+            self._show_card(key)
+
+    def _pick(self, key: Any) -> None:
         if self.let_go():
             self._show_card(key)
         else:
-            self.table.select(self.card.key)
+            self.table.select(self.at)
 
     def _pick_several(self) -> None:
         if self.let_go():
             self._show_several()
         else:
-            self.table.select(self.card.key)
+            self.table.select(self.at)
 
     def let_go(self) -> bool:
         """Whether the card can show something else: asks if it was typed on."""
@@ -560,7 +605,7 @@ def _count(rows: int) -> str:
 
 
 def _name(row: dict) -> str:
-    return row["name"] + (" grab" if row["exp_type"] == "grab" else "")
+    return row["name"] + (" grab" if row.get("exp_type") == "grab" else "")
 
 
 def _said(value: Any) -> bool:

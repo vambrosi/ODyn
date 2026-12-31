@@ -109,6 +109,10 @@ class Filters(QToolBar):
         (wanted.remove if text in wanted else wanted.append)(text)
         self._show(self.picked | {name: wanted})
 
+    def pick(self, name: str, values: list) -> None:
+        """Pick these values of a column, and no others."""
+        self._show(self.picked | {name: [_text(value) for value in values]})
+
     def take_off(self, *names: str) -> None:
         """Take off the filters of the columns `names`, or all of them."""
         if self.picked:  # else nothing changes

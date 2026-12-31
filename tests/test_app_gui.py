@@ -155,6 +155,51 @@ def open_window(tmp_path, camera=None):
     window.close()
 
 
+# --------------------------------------------------------------------------- #
+# The QC page
+# --------------------------------------------------------------------------- #
+
+EXPERIMENT_PATH = "20260304/m1/e1"  # of `a_tested_experiment`
+
+
+def open_qc(window, user: str = "tester") -> tuple:
+    """The QC page with the first row on its card, and its board."""
+    window.context.set_user(user)
+    window.show_page(window.qc)
+    window.board.reload()
+    settle(window.context)
+    table = window.qc.table
+    table.setCurrentItem(table.topLevelItem(0).child(0))
+    settle(window.context)
+
+    return window.qc, window.board
+
+
+def waiting(page) -> dict[str, list[str]]:
+    """What is waiting in each row of the QC page, by heading."""
+    return {
+        heading.name: [row.cells["What is waiting"] for row in rows]
+        for heading, rows in page.table.groups
+    }
+
+
+def press(page, step: str, does: str) -> None:
+    """Click on a button of the card, by its word or what it `does`."""
+    [button] = [
+        one
+        for one in page.card.progress.offers[step].buttons
+        if (one.text() or one.statusTip()).startswith(does)
+    ]
+    button.click()
+
+
+def download(window, step: str) -> None:
+    """Download what the row on the card has to, from its button at `step`."""
+    press(window.qc, step, "Download")
+    wait_until(lambda: window.board.downloads is None)
+    settle(window.context)
+
+
 def test_window_opens_on_users_with_every_page_in_the_left_bar(window):
     tips = [a.toolTip() for a in window.left.actions() if a.toolTip()]
 
@@ -258,12 +303,12 @@ def test_saving_shows_it_is_busy_then_says_so(window, monkeypatch):
 
 
 def test_after_a_change_only_the_page_on_screen_reloads(window, monkeypatch):
-    from odyn.app.pane_qc import QcPane
+    from odyn.app.pane_registry import OdorsPane
 
     reloads = []
-    monkeypatch.setattr(QcPane, "reload", lambda self: reloads.append("qc"))
+    monkeypatch.setattr(OdorsPane, "reload", lambda self: reloads.append("odors"))
     # (the instance's own connection holds the method it was given; rebind)
-    window.context.follow_changes(window.qc, lambda: window.qc.reload())
+    window.context.follow_changes(window.odors, lambda: window.odors.reload())
     window.show_page(window.mice)
     settle(window.context)
     reloads.clear()
@@ -271,11 +316,11 @@ def test_after_a_change_only_the_page_on_screen_reloads(window, monkeypatch):
     window.mice.form.set_values({"mouse_id": "m8"})
     window.mice._save()
     settle(window.context)
-    assert reloads == []  # QC is hidden: it waits
+    assert reloads == []  # the odors are hidden: they wait
 
-    window.show_page(window.qc)
+    window.show_page(window.odors)
     settle(window.context)
-    assert reloads == ["qc"]  # and catches up once, when shown
+    assert reloads == ["odors"]  # and catch up once, when shown
 
 
 def test_a_short_job_takes_the_lock_once(window, monkeypatch):
@@ -1243,121 +1288,117 @@ def test_recording_path_layout(tmp_path):
     assert local.name.startswith("m12_e2_")
 
 
-def test_qc_pane_lists_nothing_for_a_new_user(window):
+def test_the_qc_page_starts_with_what_the_user_added(window, tmp_path, monkeypatch):
+    import gc
+    import json
+
+    from odyn.cluster import cluster_folder
+
+    monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main, user="tester")
+    del db
+    gc.collect()
     qc = window.qc
+
+    def shown() -> dict[str, list[str]]:
+        """Who the filter lets in, and what is under each heading."""
+        return qc.filters.picked, waiting(qc)
+
+    # One who added nothing starts with what everyone did, and whose it is
+    window.context.set_user("carol")
+    window.show_page(qc)
+    window.board.reload()
     settle(window.context)
+    assert shown() == ({}, {"Raw check": ["raw video, 2 of 3 tests"]})
+    assert window.resting.text() == "1 to do, 0 on the cluster"
+    [row] = [row for _, rows in qc.table.groups for row in rows]
+    assert row.cells["Added by"] == "tester" and row.cells["Group"] == group_id
 
-    assert qc.recordings_view.model().rowCount() == 0
-    assert "tester" in qc.who.text() or "alice" in qc.who.text()
+    # A job run for the owner (a sweep sent by someone else) leaves it theirs
+    sent = cluster_folder(main) / "mcor" / str(group_id) / "sweep-1.json"
+    sent.write_text(json.dumps({**json.loads(sent.read_text()), "user": "carol"}))
+    window.context.set_user("tester")
+    settle(window.context)
+    assert shown() == (
+        {"Added by": ["tester"]},
+        {"Raw check": ["raw video, 2 of 3 tests"]},
+    )
+    assert "Added by" not in qc.table.columns  # all of them by the one picked
 
-    # One tab per list, no counts when empty, the first one shown
-    names = [qc.tabs.tabText(i) for i in range(qc.tabs.count())]
-    assert names == [
-        "Waiting",
-        "Added",
-        "Annotations",
-        "Motion correction",
-        "Segmentation",
-    ]
-    assert qc.tabs.currentIndex() == 0
+    # Taken off, it stays so until there is another user
+    qc.filters.take_off()
+    window.board.reload()
+    settle(window.context)
+    assert qc.filters.picked == {}
+    window.context.set_user("carol")
+    settle(window.context)
+    window.context.set_user("tester")
+    settle(window.context)
+    assert qc.filters.picked == {"Added by": ["tester"]}
 
 
-def test_qc_lists_the_drafts_waiting_for_the_cluster(window, tmp_path, monkeypatch):
+def test_qc_lists_the_sessions_waiting_for_the_cluster(window, tmp_path, monkeypatch):
+    import json
+
     from odyn.drafts.submissions import enqueue
 
     main = tmp_path / "data"
     draft = Draft.start(tmp_path / "elsewhere", mouse_id=3, date="2026-10-07")
     draft.set_part("e1", objective=20)
     path = enqueue(draft, main, user="tester")
-    enqueue(Draft.start(tmp_path / "x", mouse_id=4), main, user="someone")
+    other = Draft.start(tmp_path / "x", mouse_id=4, date="2026-10-08")
+    other = enqueue(other, main, user="someone")
 
+    qc, board = window.qc, window.board
+    window.context.set_user("someone")
+    window.show_page(qc)
+    settle(window.context)
     window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
     settle(window.context)
 
-    # Only this user's, and nothing to do before one is picked
-    assert qc.queue[["session", "state", "progress"]].values.tolist() == [
-        ["20261007/m3", "waiting", "not looked at yet"]
-    ]
-    assert not qc.add_now.isEnabled() and not qc.edit_draft.isEnabled()
-    assert qc.tabs.tabText(0) == "Waiting (1)" and qc.tabs.currentIndex() == 0
+    # Only this user's at first, with what the draft says of it
+    assert waiting(qc) == {"On the cluster": ["not looked at yet"]}
+    assert window.resting.text() == "0 to do, 1 on the cluster"
+    qc.filters.take_off()
+    [(_, rows)] = qc.table.groups
+    cells = [[row.cells[name] for name in ("Mouse", "Exp", "Added by")] for row in rows]
+    assert cells == [["m4", "", "someone"], ["m3", "e1", "tester"]]
+    assert qc.table.columns[-1] == "Notes"
+    qc.columns.setCurrentText("All fields")  # nothing else is known of it
+    assert {row.cells["Goal"] for row in qc.table.groups[0][1]} == {None}
 
-    # Every user's with Show all users, each with whose it is
-    qc.everyone.setChecked(True)
-    settle(window.context)
-    assert sorted(qc.queue["user"]) == ["someone", "tester"]
-    assert list(qc._model(qc.queue_view)._frame.columns)[:2] == ["submitted_at", "user"]
-    assert qc.who.text() == "To-do list of all users"
-    qc.everyone.setChecked(False)
-    settle(window.context)
-    assert len(qc.queue) == 1
-
-    # A tab the user picked stays picked through reloads
-    qc.tabs.tabBarClicked.emit(3)
-    qc.tabs.setCurrentIndex(3)
-    qc.reload()
-    settle(window.context)
-    assert qc.tabs.currentIndex() == 3
-    qc.tabs.setCurrentIndex(0)
-
-    qc.queue_view.selectRow(0)
-    assert qc.add_now.isEnabled() and qc.edit_draft.isEnabled()
-    assert not qc.submit_again.isEnabled()  # only a failed one
-
-    qc.add_now.click()
+    # Its card has how far it is, and what can be done
+    qc.table.select((str(path), "added"))
+    qc._show_card((str(path), "added"))
+    assert qc.card.title.text() == "m3, Oct 7, 2026, e1"
+    steps = qc.card.progress
+    assert steps.rows["added"][1].text() == "not looked at yet"
+    assert [one.text() for one in steps.offers["added"].buttons] == ["Add now", ""]
+    press(qc, "added", "Add now")
     settle(window.context)
     assert path.with_name(f"{path.stem}.now").exists()
 
-    # Edit draft (the row stays selected as the page reloads) takes it out of
-    # the queue and opens it among the drafts
-    monkeypatch.setattr(window.context, "confirm", lambda *_: True)
-    qc.edit_draft.click()
+    # One that could not be added waits for a person
+    failed = {"state": "failed", "message": "No TIFF files"}
+    other.with_name(f"{other.stem}.state.json").write_text(json.dumps(failed))
+    board.reload()
     settle(window.context)
+    assert waiting(qc)["Not added"] == ["No TIFF files"]
+    qc._show_card((str(other), "added"))
+    buttons = steps.offers["added"].buttons
+    assert [one.text() for one in buttons] == ["Submit again", "", ""]
 
-    assert qc.queue.empty and not path.exists()
+    # Taken back, it leaves the list and opens among the drafts
+    qc._show_card((str(path), "added"))
+    monkeypatch.setattr(window.context, "confirm", lambda *_: True)
+    press(qc, "added", "Take it back")
+    settle(window.context)
+    assert list(waiting(qc)) == ["Not added"] and not path.exists()
+    assert qc.card.title.text() == "Pick a row in the table"
+    assert steps.isHidden()
     assert window.context.draft.where == "20261007/m3"
     assert window.pages.currentWidget() is window.sessions.session_page
-
-
-def test_qc_asks_the_cluster_to_process_a_sync_file_again(window, tmp_path):
-    import json
-    from datetime import datetime
-
-    from generate_data import generate
-
-    from odyn.cluster import pending_requests
-
-    main = tmp_path / "data"
-    generate(
-        main,
-        acquisitions=2,
-        frames=56,
-        height=32,
-        width=40,
-        start=datetime(2026, 3, 4, 9),
-    )
-    db = Database(main, user="tester")
-    db.set_mouse(mouse_id=1)
-    session_id = db.add_session(mouse_id=1, session_date="2026-03-04")
-    exp_id = db.add_experiment(
-        session_id=session_id, exp_path="20260304/m1/e1", objective=20
-    )
-
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-    assert not qc.rerun_sync.isEnabled()
-
-    qc.recordings_view.selectRow(0)
-    qc.rerun_sync.click()
-    settle(window.context)
-
-    [request] = pending_requests(main)
-    sent = json.loads(request.read_text())
-    assert sent["method"] == "process_sync" and sent["kwargs"] == {"exp_id": exp_id}
-    assert sent["user"] == "tester"
 
 
 def test_qc_lists_every_kind_of_recording_this_user_submitted(tmp_path):
@@ -1487,31 +1528,34 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
     # One row per experiment, its files counted once, the rigid run first
     # among the runs to compare
     from odyn.app.qc_rows import my_experiments
+    from odyn.browse import pipelines
 
-    experiments = my_experiments(tests, db.main_folder, tmp_path / "base")
-    assert len(experiments) == 1
-
-    # Approved after the latest pick: approved; a pick after it: not
     group = str(group_id)
     summary = {
+        "recordings": [],
         "raw_checks": {group: {"call_id": 4, "excluded": []}},
         "picks": {group: {"call_id": 5, "run": "s128"}},
     }
 
     def shown(tests, **found):
+        """The row of the experiment, with some records of it."""
         found = {**summary, **{name: {group: one} for name, one in found.items()}}
+        steps = pipelines({**found, "tests": tests.to_dict("records")})
+        experiments = my_experiments(tests, steps, db.main_folder, tmp_path / "base")
+        assert len(experiments) == 1
 
-        return my_experiments(tests, db.main_folder, tmp_path / "base", found).iloc[0]
+        return experiments.iloc[0]
 
+    # Approved after the latest pick: approved; a pick after it: not
     row = shown(tests, approvals={"call_id": 7})
     assert row["status"] == "approved"
     assert shown(tests, approvals={"call_id": 3})["status"] == "correcting with s128"
     assert shown(tests)["status"] == "correcting with s128"
 
     # The recorded claims the drafts of its window follow, by step
-    assert experiments.iloc[0]["since"] == [[None, None]] * 3
     assert row["since"] == [[4, 7], [5, 7], [5, 7]]
-    row = experiments.iloc[0]
+    row = shown(tests, raw_checks=None, picks=None)
+    assert row["since"] == [[None, None]] * 3
     top = db.groups[group_id].mcor_test_folder()
     runs = [top / "rigid", top / "s96_o48_d6"]
     assert row["folder"] == str(top)
@@ -1562,7 +1606,7 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
 
     # A final correction is no run to compare: the final check shows it
     assert "s128 (all)" not in [run.name for run in row["finished"]]
-    assert row["runs"] == "3 of 4 finished"
+    assert row["runs"] == 3
 
 
 def pd_isna(value) -> bool:
@@ -1603,43 +1647,42 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
         a_video(folder / "Group_1_e1_test.avi")
 
     a_video(top / "raw" / "Group_1_e1_raw.avi")
-    opened = []
+    opened, said = [], []
     monkeypatch.setattr(
         QDesktopServices, "openUrl", lambda url: opened.append(url) or True
     )
-
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
+    window.context.status.connect(said.append)
+    qc, board = open_qc(window)
 
     # One row for the experiment, whatever its tests
-    rows = qc.experiments[["path", "status", "runs", "local copy"]].values.tolist()
-    assert rows == [["20260304/m1/e1", "ready for raw check", "2 of 3 finished", "no"]]
-    assert qc.experiments["size"].iloc[0].endswith("B")
-    assert qc.download_all.text().startswith("Download all (1 experiment, ")
+    [(heading, [row])] = qc.table.groups
+    assert heading[:3] == ("Raw check", "motion correction", "1")
+    assert heading.offer.text.startswith("Download 1 (")
+    assert row.key == (EXPERIMENT_PATH, "raw")
+    assert row.cells["Files here"].startswith("no, ")
+    assert board.experiments["runs"].tolist() == [3]
 
     # Nothing opens from the share: an experiment is downloaded first
-    qc.tests_view.selectRow(0)
-    assert not qc.check.isEnabled() and not qc.show_folder.isEnabled()
-    assert qc.download.isEnabled() and not qc.delete_local.isEnabled()
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
-    settle(window.context)
-    assert qc.experiments["local copy"].tolist() == ["yes"]
+    assert [one.text() for one in qc.card.progress.offers["raw"].buttons] == [
+        "Download"
+    ]
+    qc.table.opened.emit(row.key)
+    assert said[-1] == "Download it first" and board.windows == {}
+    download(window, "raw")
+    assert board.experiments["local copy"].tolist() == ["yes"]
     assert window.download.isHidden()  # only while downloading
     assert window.cache_label.text() != "Local cache: 0 B"
     local = window.context.cache_base / "cache"
     assert len(list(local.rglob("*.avi"))) == 3
+    [(heading, [row])] = qc.table.groups
+    assert heading.offer is None and row.cells["Files here"] == "yes"
 
-    qc.tests_view.selectRow(0)
-    qc.show_folder.click()
+    press(qc, "files", "Open the folder")
     assert Path(opened[-1].toLocalFile()).name == top.name
 
     # The window: raw first, then the rigid run, then the other runs
-    qc.check.click()
-    assert len(window.board.windows) == 1
-    mcor = next(iter(window.board.windows.values()))
+    qc.table.opened.emit(row.key)
+    [mcor] = board.windows.values()
     grid = mcor.grid
     assert [tile.video.name for tile in grid.tiles] == ["raw", "rigid", "s96_o48_d6"]
     assert grid.tiles[1].video.numbers.startswith("corr 0.900  flow 0.60 / 2.50 px")
@@ -1669,14 +1712,14 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert not mcor.report_action.isEnabled()
 
     # Opened again, the same window comes up
-    qc.check.click()
-    assert list(window.board.windows.values()) == [mcor]
+    press(qc, "raw", "Open")
+    assert list(board.windows.values()) == [mcor]
 
     # The local copy goes (its window with it), the share's stays
-    qc.delete_local.click()
+    press(qc, "files", "Delete")
     settle(window.context)
-    assert window.board.windows == {}
-    assert qc.experiments["local copy"].tolist() == ["no"]
+    assert board.windows == {}
+    assert board.experiments["local copy"].tolist() == ["no"]
     assert window.cache_label.text() == "Local cache: 0 B"
     assert (top / "rigid" / "metrics.json").is_file()
 
@@ -1701,41 +1744,28 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     monkeypatch.setattr(
         "odyn.qc.segmentation_states", lambda db: {group_id: {"candidates": made}}
     )
-
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-    assert qc.experiments["status"].tolist() == ["approved"]
-
-    # Out of the motion correction tab (Hide done), in the segmentation one
-    assert qc._model(qc.tests_view).rowCount() == 0
-    qc.hide_approved.setChecked(False)
-    assert qc._model(qc.tests_view).rowCount() == 1
-    assert qc.segmentation["status"].tolist() == ["ready to curate"]
-    assert qc._model(qc.segmentation_view)._frame["group"].tolist() == [group_id]
-    assert qc.tabs.tabText(4) == "Segmentation (1)"
-    assert not qc.curate.isEnabled()  # nothing selected
-    qc.segmentation_view.selectRow(0)
-    assert qc.curate.isEnabled()
+    qc, board = open_qc(window)
+    assert waiting(qc) == {"Curate ROIs": ["Cellpose candidates"]}
+    parts = board.pipelines[EXPERIMENT_PATH].parts
+    assert parts["motion correction"] == "approved"
+    assert parts["segmentation"] == "ready to curate"
 
     # A draft beside the copy of the candidates, as older versions kept it
-    main, base = window.board.main_folder, window.context.cache_base
-    mean, candidates = group_files(main, "20260304/m1/e1", group_id)
+    main, base = board.main_folder, window.context.cache_base
+    mean, candidates = group_files(main, EXPERIMENT_PATH, group_id)
     old = cache.local_folder(main, candidates.parent, base) / (
         f"rois_group_{group_id}_tester.draft.json"
     )
     old.parent.mkdir(parents=True)
     old.write_text(json.dumps({"version": 3, "candidates": "x", "edits": {}}))
-    qc.reload()
+    board.reload()
     settle(window.context)
-    assert qc.segmentation["draft here"].tolist() == ["yes"]
-    qc.segmentation_view.selectRow(0)
+    assert waiting(qc) == {"Curate ROIs": ["your draft"]}
 
     # On the files of the group on the share, with the draft kept here:
     # moved to the drafts folder, as following no ROIs recorded yet
-    qc.curate.click()
-    [rois] = window.board.curations.values()
+    press(qc, "rois", "Open")
+    [rois] = board.curations.values()
     rois.loader.wait()
     QApplication.processEvents()
     assert (rois.mean, rois.candidates) == (mean, candidates)
@@ -1797,16 +1827,16 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert kept["candidates"] == "y" and kept["since"] == [None]
 
     # Opened again, the same window comes up; closed, it goes
-    qc.curate.click()
-    assert list(window.board.curations.values()) == [rois]
+    press(qc, "rois", "Open")
+    assert list(board.curations.values()) == [rois]
     rois.close()
-    assert window.board.curations == {}
+    assert board.curations == {}
     settle(window.context)
     assert stored() == ["blurry", typed]
 
     # Refused once the window is closed, it is said, to copy from there
-    qc.curate.click()
-    [rois] = window.board.curations.values()
+    press(qc, "rois", "Open")
+    [rois] = board.curations.values()
     settle(window.context)
     assert rois.notes.typed() == typed
 
@@ -1824,27 +1854,11 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
         "odyn.qc.segmentation_states",
         lambda db: {group_id: {"candidates": made, "rois": recorded}},
     )
-    qc.reload()
+    board.reload()
     settle(window.context)
     assert not draft.is_file()
-    assert qc.segmentation["draft here"].tolist() == [""]
-
-
-def test_the_added_recordings_show_their_groups():
-    import pandas as pd
-
-    from odyn.app.pane_qc import group_column
-
-    experiments = pd.DataFrame(
-        {"path": ["a/e1", "a/e1, a/e2", "b/e1"], "group_id": [3, 12, 5]}
-    )
-    added = pd.DataFrame(
-        {
-            "kind": ["experiment", "experiment", "experiment", "zstack"],
-            "path": ["a/e1", "a/e2", "c/e1", "a/zstacks/z1.tif"],
-        }
-    )
-    assert group_column(added, experiments) == ["3, 12", 12, "", ""]
+    assert board.segmentation["draft here"].tolist() == [False]
+    assert waiting(qc) == {"On the cluster": ["extracting traces"]}
 
 
 def test_rois_submitted_from_the_window_are_written_and_claimed(
@@ -1875,7 +1889,7 @@ def test_rois_submitted_from_the_window_are_written_and_claimed(
 
     # Candidates and a mean image where the group has them
     main = (tmp_path / "data").resolve()
-    mean, candidates = group_files(main, "20260304/m1/e1", group_id)
+    mean, candidates = group_files(main, EXPERIMENT_PATH, group_id)
     found = drawn_candidates()
     for folder in (candidates.parent, mean.parent):
         folder.mkdir(parents=True, exist_ok=True)
@@ -1883,26 +1897,22 @@ def test_rois_submitted_from_the_window_are_written_and_claimed(
     found.write(candidates)
     tifffile.imwrite(mean, drawn_image(found))
 
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-    qc.segmentation_view.selectRow(0)
-    qc.curate.click()
-    [rois] = window.board.curations.values()
+    qc, board = open_qc(window)
+    press(qc, "rois", "Open")
+    [rois] = board.curations.values()
     rois.loader.wait()
     QApplication.processEvents()
     QApplication.processEvents()
 
     rois.submit_action.trigger()
-    wait_until(lambda: not window.board.jobs)
+    wait_until(lambda: not board.jobs)
     settle(window.context)
 
     # Asked first, with the counts listed; then written beside the candidates
     # and claimed for the cluster, and the window closed
     assert asked[-1][0] == "Submit ROIs"
     assert "<li>2&nbsp;cells&nbsp;kept</li>" in asked[-1][1]
-    assert window.board.curations == {}
+    assert board.curations == {}
     claimed = pending_claims(main)[(group_id, "rois")]
     assert claimed["user"] == "tester" and claimed["rois"] == 2
     assert claimed["candidates"] == fingerprint(found)
@@ -1911,10 +1921,10 @@ def test_rois_submitted_from_the_window_are_written_and_claimed(
     assert list(written.table["basin"]) == [1, 2] and about["user"] == "tester"
     assert about["candidates_path"] == candidates.relative_to(main).as_posix()
 
-    # The tab says so until the cluster records them
-    assert qc.segmentation["status"].tolist() == [
-        "submitted by tester (waiting for cluster)"
-    ]
+    # The list says so until the cluster records them
+    assert waiting(qc) == {"On the cluster": ["submitted by tester"]}
+    said = "submitted by tester (waiting for cluster)"
+    assert qc.card.progress.rows["rois"][1].text() == said
 
 
 def test_traces_waiting_for_a_check_are_checked_in_their_window(
@@ -1950,39 +1960,42 @@ def test_traces_waiting_for_a_check_are_checked_in_their_window(
     # Traces of the group, and its mean image where the group has it
     main = (tmp_path / "data").resolve()
     newest = write_traces(main)
-    mean, _ = group_files(main, "20260304/m1/e1", group_id)
+    mean, _ = group_files(main, EXPERIMENT_PATH, group_id)
     mean.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(main / "mean.tif", mean)
 
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-
-    # Not done yet, so shown with Hide done on
-    assert qc.segmentation["status"].tolist() == ["ready to check traces"]
-    assert qc._model(qc.segmentation_view).rowCount() == 1
-    qc.segmentation_view.selectRow(0)
-    qc.curate.click()
-    [rois] = window.board.curations.values()
+    qc, board = open_qc(window)
+    assert waiting(qc) == {"Check traces": ["10 ROIs"]}
+    press(qc, "checked", "Open")
+    [rois] = board.curations.values()
 
     # The window opens on them, with a way to mark them checked
     wait_until(lambda: rois.traces.traces is not None)
     assert rois.pages.currentIndex() == TRACES_STEP
     assert rois.check_action.isVisible() and rois.check_action.isEnabled()
     rois.check_action.trigger()
-    wait_until(lambda: not window.board.jobs)
+    wait_until(lambda: not board.jobs)
     settle(window.context)
 
     # Asked first; then the file shown claimed, and the window closed
     assert asked[-1][0] == "Check traces"
-    assert window.board.curations == {}
+    assert board.curations == {}
     claimed = pending_claims(main)[(group_id, "traces")]
     assert claimed["user"] == "tester"
     assert claimed["path"] == newest.relative_to(main).as_posix()
-    assert qc.segmentation["status"].tolist() == [
-        "traces checked by tester (waiting for cluster)"
-    ]
+    assert waiting(qc) == {"On the cluster": ["traces checked by tester"]}
+
+    # Recorded, there is nothing left to do: under a heading that starts folded
+    steps["checked"] = {**done, "call_id": 10**6 + 4}
+    shutil.rmtree(next(main.glob(".odyn/**/claims")))
+    board.reload()
+    settle(window.context)
+    assert waiting(qc) == {"Done": [""]}
+    assert not qc.table.topLevelItem(0).isExpanded()
+    assert window.resting.text() == "0 to do, 0 on the cluster"
+    qc.table.opened.emit((EXPERIMENT_PATH, "finished"))  # still to look at
+    [rois] = board.curations.values()
+    rois.close()
 
 
 def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
@@ -2008,18 +2021,11 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
         or True,
     )
 
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)  # a change reloads the page on screen
-    qc.reload()
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.check.click()
-    mcor = next(iter(window.board.windows.values()))
+    qc, board = open_qc(window)
+    assert waiting(qc) == {"Pick": ["2 of 3 tests to compare"]}
+    download(window, "pick")
+    press(qc, "pick", "Open")
+    [mcor] = board.windows.values()
     assert mcor.state.text() == "Status: ready to pick"
 
     # One run picked, never raw; another set aside first
@@ -2040,10 +2046,10 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     )
     assert action == "Pick" and parent is mcor
 
-    # Claimed: shown at once, recorded by the cluster later
-    assert qc.experiments["status"].tolist() == [
-        "rigid picked by tester (waiting for cluster)"
-    ]
+    # Claimed: shown at once, recorded by the cluster later. The row selected is
+    # still that of the experiment, now with those on the cluster
+    assert waiting(qc) == {"On the cluster": ["rigid picked by tester"]}
+    assert qc.table.chosen() == [qc.at] == [(EXPERIMENT_PATH, "pick")]
     claimed = cluster_folder(tmp_path / "data") / "claims" / f"g{group_id}-pick.json"
     assert json.loads(claimed.read_text())["set_aside"] == ["s96_o48_d6"]
 
@@ -2061,10 +2067,14 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     calls = Database(tmp_path / "data").latest_calls("pick_mcor_candidate")
     assert calls["input_set_aside"].iloc[0] == ["s96_o48_d6"]
     assert calls["user"].iloc[0] == "tester"
-    qc.reload()
+    board.reload()
     settle(window.context)
-    assert qc.experiments["status"].tolist() == ["correcting with rigid"]
+    assert waiting(qc) == {"On the cluster": ["correcting with rigid"]}
     assert mcor.state.text() == "Status: correcting with rigid"
+
+    # At another step by now, it is still the row selected, with its card
+    assert qc.table.chosen() == [qc.at] == [(EXPERIMENT_PATH, "final")]
+    assert qc.card.progress.rows["pick"][1].text().startswith("rigid, tester, ")
 
     # Refused while a final correction has not ended
     final = cluster_folder(tmp_path / "data") / "mcor" / str(group_id) / "final-1.json"
@@ -2084,7 +2094,7 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
             }
         )
     )
-    qc.reload()
+    board.reload()
     settle(window.context)
     mcor.pick_action.trigger()
     settle(window.context)
@@ -2105,18 +2115,10 @@ def test_the_tests_leave_out_what_the_recorded_raw_check_excluded(
     first, second = (int(i) for i in db.groups[group_id].acquisitions.index)
     del db
     gc.collect()
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.check.click()
-    mcor = next(iter(window.board.windows.values()))
+    qc, board = open_qc(window)
+    download(window, "raw")
+    press(qc, "raw", "Open")
+    [mcor] = board.windows.values()
 
     # No raw check: every acquisition, the numbers of the view
     assert mcor.left_out == []
@@ -2125,7 +2127,7 @@ def test_the_tests_leave_out_what_the_recorded_raw_check_excluded(
     # Recorded, excluding the second: the tests leave it out
     Database(main).groups[group_id].check_raw(exclude_acq_ids=[second])
     gc.collect()
-    qc.reload()
+    board.reload()
     settle(window.context)
     wait_until(lambda: mcor.left_out == [second])
     assert mcor.runs["rigid"].flow_worst_px == 1.5
@@ -2152,114 +2154,17 @@ def test_an_experiment_with_no_finished_test_is_not_compared(window, tmp_path):
         (jobs / f"odyn-sweep-main-g{group_id}-20_{task}.out").unlink()
 
     shutil.rmtree(top)
-
-    window.context.set_user("tester")
-    qc = window.qc
-    qc.reload()
-    settle(window.context)
-    row = qc.experiments.iloc[0]
-    assert [row["status"], row["runs"], row["local copy"]] == [
-        "ready for raw check",
-        "0 of 3 finished",
-        "",
-    ]
-    qc.tests_view.selectRow(0)
-    assert not qc.download.isEnabled() and not qc.check.isEnabled()
-    assert qc.download_all.text() == "Download all"
-
-
-def test_another_user_never_sees_the_rows_of_the_one_before(
-    window, tmp_path, monkeypatch
-):
-    import gc
-
-    monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
-    db, _ = a_tested_experiment(tmp_path / "data", user="tester")
-    del db
-    gc.collect()
-
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-    assert len(qc.experiments) == 1
-
-    # Emptied at once, before the next user's rows are loaded
-    window.context.set_user("carol")
-    assert qc.experiments.empty
-    assert qc._model(qc.tests_view).rowCount() == 0
-    assert not qc.check.isEnabled()
-    assert qc.who.text() == "Loading the to-do list of carol"
-    settle(window.context)
-    assert qc.experiments.empty
-
-    # A reload overtaken by a change of user drops its rows: none shown
-    model = qc._model(qc.tests_view)
-    shown = []
-    set_frame = model.set_frame
-    monkeypatch.setattr(
-        model, "set_frame", lambda frame: shown.append(len(frame)) or set_frame(frame)
-    )
-    window.context.set_user("tester")
-    window.context.set_user("carol")
-    settle(window.context)
-    assert qc.experiments.empty and not any(shown)
-
-
-def test_everyones_experiments_are_shown_to_check(window, tmp_path, monkeypatch):
-    import gc
-
-    monkeypatch.setenv("PATH", "")  # no squeue: off the cluster
-    db, group_id = a_tested_experiment(tmp_path / "data", user="tester")
-    del db
-    gc.collect()
-
-    # None of theirs, until they ask for all users experiments
-    window.context.set_user("carol")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-    assert qc.experiments.empty
-
-    qc.everyone.setChecked(True)
-    settle(window.context)
-    assert qc.experiments["path"].tolist() == ["20260304/m1/e1"]
-    assert qc.experiments["user"].tolist() == ["tester"]
-    model = qc._model(qc.tests_view)
-    assert list(model._frame.columns)[:4] == ["submitted_at", "path", "user", "group"]
-    group_id = int(qc.experiments["group_id"].iloc[0])
-    assert model._frame["group"].tolist() == [group_id]
-
-    # The other tabs too: what was added (with its group), and its
-    # annotations to fill
-    assert qc.mine[["path", "user"]].values.tolist() == [["20260304/m1/e1", "tester"]]
-    added = qc._model(qc.recordings_view)._frame
-    assert list(added.columns)[:2] == ["submitted_at", "user"]
-    assert added["group"].tolist() == [group_id]
-    annotations = qc._model(qc.missing_view)._frame
-    assert set(annotations["user"]) <= {"tester"}
-
-    qc.everyone.setChecked(False)
-    settle(window.context)
-    assert qc.experiments.empty
-
-    # A job run for the owner (a sweep sent by someone else) leaves it theirs
-    import json
-
-    from odyn.cluster import cluster_folder
-
-    sent = cluster_folder(tmp_path / "data") / "mcor" / str(group_id) / "sweep-1.json"
-    sent.write_text(json.dumps({**json.loads(sent.read_text()), "user": "carol"}))
-    qc.reload()
-    settle(window.context)
-    assert qc.experiments.empty  # carol's own list: still none
-
-    window.context.set_user("tester")
-    settle(window.context)
-    assert qc.experiments["user"].tolist() == ["tester"]
-    assert "rigid" in [run.name for run in qc.experiments.iloc[0]["finished"]]
+    said = []
+    window.context.status.connect(said.append)
+    qc, board = open_qc(window)
+    row = board.experiments.iloc[0]
+    assert row["status"] == "ready for raw check" and row["local copy"] == ""
+    assert (row["finished"], row["runs"]) == ([], 3)
+    assert waiting(qc)["Raw check"] == ["raw video, no test"]
+    assert "raw" not in board.offers(EXPERIMENT_PATH)
+    assert all(heading.offer is None for heading, _ in qc.table.groups)
+    qc.table.opened.emit((EXPERIMENT_PATH, "raw"))
+    assert said[-1] == "Nothing to open yet"
 
 
 def test_the_experiments_page_leads_to_the_mice_and_the_panels(window, tmp_path):
@@ -2270,7 +2175,7 @@ def test_the_experiments_page_leads_to_the_mice_and_the_panels(window, tmp_path)
     settle(window.context)
     assert window.resting.text() == "0 recordings of 0 mice"
 
-    window.experiments.mouse_wanted.emit(9)
+    window.qc.mouse_wanted.emit(9)  # the QC page too
     settle(window.context)
     assert window.pages.currentWidget() is window.mice
     assert window.mice.form.values() == {"mouse_id": 9, "sex": "M"}
@@ -2280,6 +2185,15 @@ def test_the_experiments_page_leads_to_the_mice_and_the_panels(window, tmp_path)
     settle(window.context)
     assert window.pages.currentWidget() is window.panels
     assert window.panels.form.values()["panel_name"] == "16 Odors"
+
+    # And the QC page leads to the Experiments page
+    page = window.experiments
+    window.qc.recording_wanted.emit(("experiment", 1), False)
+    assert window.pages.currentWidget() is page and page.at == ("experiment", 1)
+    assert page.grouping.currentText() == "Mouse"
+    window.qc.recording_wanted.emit(("experiment", 2), True)
+    assert page.grouping.currentText() == "Day" and page.at == ("experiment", 2)
+    settle(window.context)
 
 
 def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monkeypatch):
@@ -2301,10 +2215,8 @@ def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monke
     gc.collect()
     page.refresh()
     settle(window.context)
-    window.qc.everyone.setChecked(True)
-    settle(window.context)
     [one] = page.progress.values()
-    assert one.status == window.qc.experiments["status"].iloc[0]
+    assert one.status == window.board.experiments["status"].iloc[0]
 
 
 def test_the_card_offers_what_can_be_done_at_each_step(window, tmp_path, monkeypatch):
@@ -2463,9 +2375,10 @@ def test_several_experiments_are_downloaded_and_deleted_at_once(
 
 
 def test_closing_stops_for_what_was_typed(window, monkeypatch):
-    monkeypatch.setattr(window.experiments, "let_go", lambda: False)
-    assert not window.close() and window.isVisible()
-    monkeypatch.undo()
+    for page in (window.experiments, window.qc):
+        with monkeypatch.context() as patch:
+            patch.setattr(page, "let_go", lambda: False)
+            assert not window.close() and window.isVisible()
 
 
 def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monkeypatch):
@@ -2486,23 +2399,13 @@ def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monke
         (jobs / f"odyn-sweep-main-g{group_id}-20_{task}.out").unlink()
 
     a_video(top / "full" / "G_e1_raw.avi")
-
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-    assert qc.experiments.iloc[0]["finished"] == []
-    qc.tests_view.selectRow(0)
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    assert qc.check.isEnabled()
+    qc, board = open_qc(window)
+    assert board.experiments.iloc[0]["finished"] == []
+    download(window, "raw")
 
     # Opened on the raw check; the tests say none finished
-    qc.check.click()
-    mcor = next(iter(window.board.windows.values()))
+    press(qc, "raw", "Open")
+    [mcor] = board.windows.values()
     assert mcor.raw_action.isChecked()
     assert "No test run finished yet" in mcor.missing.text()
     mcor.close()
@@ -2546,29 +2449,20 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
     a_prepare_job(main, group_id, "finished")
     a_video(top / "full" / "G_e1_raw.avi")
     monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
-
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
+    qc, board = open_qc(window)
 
     def status() -> str:
-        return qc.experiments["status"].iloc[0]
+        return board.experiments["status"].iloc[0]
 
-    def download_and_open():
-        qc.tests_view.selectRow(0)
-        qc.download.click()
-        wait_until(lambda: window.board.downloads is None)
-        settle(window.context)
-        qc.tests_view.selectRow(0)
-        qc.check.click()
+    def download_and_open(step: str):
+        download(window, step)
+        press(qc, step, "Open")
 
-        return next(iter(window.board.windows.values()))
+        return next(iter(board.windows.values()))
 
     # The sweep done, the raw check not: on the raw check, the tests shut
     assert status() == "ready for raw check"
-    mcor = download_and_open()
+    mcor = download_and_open("raw")
     assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
     assert mcor.tests_action.toolTip().endswith("\nFinish the raw check first")
     assert mcor.final_action.toolTip().endswith("\nPick a candidate first")
@@ -2599,7 +2493,7 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
     }
     record = cluster_folder(main) / "mcor" / str(group_id) / "final-1.json"
     record.write_text(json.dumps(final))
-    qc.reload()
+    board.reload()
     wait_until(lambda: status() == "correcting with rigid")
     assert not mcor.final_action.isEnabled()
     assert mcor.final_action.toolTip().endswith(
@@ -2609,11 +2503,11 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
     # Done: open once its corrected video is here, and opened on it
     record.write_text(json.dumps({**final, "state": "finished"}))
     a_video(top / "full" / "G_e1_mcor.avi")
-    qc.reload()
+    board.reload()
     wait_until(lambda: status() == "ready for final check")
     assert mcor.final_action.toolTip().endswith("\nNot downloaded yet")
     mcor.close()
-    mcor = download_and_open()
+    mcor = download_and_open("approve")
     assert mcor.final_action.isEnabled() and mcor.final_action.isChecked()
     assert mcor.raw_action.isEnabled() and mcor.tests_action.isEnabled()
     mcor.close()
@@ -2641,34 +2535,25 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     a_video(video)
     write_frame_map(frame_map_path(video), [first, first, second, second], [0, 1] * 2)
     monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
-
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
-    settle(window.context)
+    qc, board = open_qc(window)
+    download(window, "raw")
 
     def status() -> str:
-        return qc.experiments["status"].iloc[0]
+        return board.experiments["status"].iloc[0]
 
     def draft(step: str, user: str = "tester"):
         base = window.context.cache_base
 
-        return cache.draft_path(window.board.main_folder, group_id, step, user, base)
+        return cache.draft_path(board.main_folder, group_id, step, user, base)
 
     def opened():
-        qc.tests_view.selectRow(0)
-        qc.check.click()
+        qc.table.opened.emit(qc.at)
 
-        return next(iter(window.board.windows.values()))
+        return next(iter(board.windows.values()))
 
     def recorded():
         apply_claims(main, None, TickReport())
-        qc.reload()
+        board.reload()
         settle(window.context)
 
     # The raw check: a draft once changed, for this user alone, read when
@@ -2688,8 +2573,9 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     wait_until(lambda: status() == "ready to pick")
     claimed = cluster_folder(main) / "claims" / f"g{group_id}-raw.json"
     claimed.write_text(json.dumps({**json.loads(claimed.read_text()), "failed": "no"}))
-    qc.reload()
+    board.reload()
     wait_until(lambda: status() == "refused raw check: no")
+    assert waiting(qc)["Raw check"] == ["refused raw check: no"]
     assert draft("raw").is_file() and mcor.raw_action.isChecked()
 
     # Claimed again and recorded: gone, the draft of bob kept
@@ -2747,22 +2633,12 @@ def test_an_experiment_with_only_prepare_is_checked_and_run_again(
 
     a_prepare_job(main, group_id, "timeout")
     monkeypatch.setattr(window.context, "confirm", lambda *_, **__: True)
-
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
-    settle(window.context)
-
-    def row():
-        return qc.experiments.iloc[0]
+    qc, board = open_qc(window)
 
     # A row before any sweep; Prepare stopped, run again by name
-    assert (row()["status"], row()["runs"]) == ("prepare stopped", "1 stopped")
-    qc.tests_view.selectRow(0)
-    assert qc.run_again.isEnabled()
-    qc.run_again.click()
-    wait_until(lambda: row()["status"].startswith("run again by tester"))
+    assert waiting(qc) == {"Prepare": ["stopped"]}
+    press(qc, "prepare", "Run again")
+    wait_until(lambda: waiting(qc) == {"On the cluster": ["run again by tester"]})
     claimed = cluster_folder(main) / "claims" / f"g{group_id}-again.json"
     assert json.loads(claimed.read_text())["runs"] == ["prepare"]
     apply_claims(main, None, TickReport())
@@ -2772,22 +2648,22 @@ def test_an_experiment_with_only_prepare_is_checked_and_run_again(
     # Finished: the raw check opens at once
     a_prepare_job(main, group_id, "finished")
     a_video(top / "full" / "G_e1_raw.avi")
-    qc.reload()
-    wait_until(lambda: row()["status"] == "ready for raw check")
-    assert row()["runs"] == ""
-    qc.tests_view.selectRow(0)
-    assert not qc.run_again.isEnabled()
-    qc.download.click()
-    wait_until(lambda: window.board.downloads is None)
+    board.reload()
+    wait_until(lambda: "Raw check" in waiting(qc))
+    assert waiting(qc) == {
+        "Raw check": ["raw video, no test"],
+        "On the cluster": ["testing"],
+    }
     settle(window.context)
-    qc.tests_view.selectRow(0)
-    qc.check.click()
-    mcor = next(iter(window.board.windows.values()))
+    assert "prepare" not in board.offers(EXPERIMENT_PATH)
+    download(window, "raw")
+    press(qc, "raw", "Open")
+    [mcor] = board.windows.values()
     assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
 
     # Claimed, the tests wait for the sweep, and the window stays
     mcor.check_action.trigger()
-    wait_until(lambda: row()["status"] == "testing")
+    wait_until(lambda: board.experiments["status"].iloc[0] == "testing")
     assert mcor.raw_action.isChecked()
     assert mcor.tests_action.toolTip().endswith("\nThe sweep is still running")
     mcor.close()
@@ -3929,38 +3805,6 @@ def test_a_selection_stays_with_its_rows(app):
     assert selected() == []
 
 
-def test_a_qc_list_picks_the_row_selected_sorted_or_reloaded(window):
-    import pandas as pd
-
-    from odyn.app.qc_rows import EXPERIMENT_COLUMNS, EXPERIMENT_HIDDEN
-
-    qc = window.qc
-
-    def fill(paths: str) -> None:
-        """An experiment for each letter, into the table as a reload does."""
-        rows = [
-            dict.fromkeys([*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN], "")
-            | {"path": path, "local copy": "no", "folders": [], "bytes": 0}
-            | {"group_id": ord(path)}
-            for path in paths
-        ]
-        qc.experiments = pd.DataFrame(rows)
-        qc._show_rows()
-
-    fill("bca")
-    view = qc.tests_view
-    view.sortByColumn(EXPERIMENT_COLUMNS.index("path"), Qt.SortOrder.AscendingOrder)
-    assert [view.model().row_values(r)["path"] for r in range(3)] == ["a", "b", "c"]
-    view.selectRow(1)
-    assert [label for label, _ in qc._picked()] == ["b"]
-
-    # Another experiment above it, and it moved: still the one picked
-    fill("dcabA")
-    assert [label for label, _ in qc._picked()] == ["b"]
-    fill("dc")
-    assert qc._picked() == []
-
-
 def test_a_date_shows_without_its_midnight_time():
     import pandas as pd
 
@@ -4034,13 +3878,14 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
     import gc
     import json
 
-    from odyn.cluster import cluster_folder
+    from odyn.cluster import TickReport, apply_claims, cluster_folder
 
     monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
-    db, group_id = a_tested_experiment(tmp_path / "data")
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
     del db
     gc.collect()
-    folder = cluster_folder(tmp_path / "data")
+    folder = cluster_folder(main)
 
     # The tick recorded the rigid run, a piecewise run and the final
     # correction stopped
@@ -4077,29 +3922,26 @@ def test_stopped_jobs_are_run_again_from_the_qc_page(window, tmp_path, monkeypat
         lambda title, message, action, parent=None: asked.append(message) or True,
     )
 
-    window.context.set_user("tester")
-    qc = window.qc
-    window.show_page(qc)
-    qc.reload()
+    # Those of each step, at their step
+    qc, board = open_qc(window)
+    assert waiting(qc)["Raw check"] == ["raw video, 1 of 3 tests"]
+    press(qc, "sweep", "Run rigid, s128_o64_d6 again")
     settle(window.context)
-    row = qc.experiments.iloc[0]
-    assert row["runs"] == "1 of 4 finished, 3 stopped"
-    qc.tests_view.selectRow(0)
-    assert qc.run_again.isEnabled()
-
-    qc.run_again.click()
-    settle(window.context)
-    assert asked == [
-        "Run again the stopped jobs of 20260304/m1/e1: rigid, s128_o64_d6, s128 (all)?"
-    ]
-    assert qc.experiments["status"].iloc[0] == (
+    about = "Run again the stopped jobs of 20260304/m1/e1"
+    assert asked == [f"{about}: rigid, s128_o64_d6?"]
+    assert board.experiments["status"].iloc[0] == (
         "run again by tester (waiting for cluster)"
     )
+    offered = set(board.offers(EXPERIMENT_PATH))
+    assert not {"sweep", "final"} & offered  # one at a time
 
     # Recorded by the cluster as the person who asked
-    from odyn.cluster import TickReport, apply_claims
-
-    apply_claims(tmp_path / "data", None, TickReport())
-    calls = Database(tmp_path / "data").latest_calls("run_again")
+    apply_claims(main, None, TickReport())
+    calls = Database(main).latest_calls("run_again")
     assert calls["user"].iloc[0] == "tester"
-    assert calls["output_runs"].iloc[0] == ["final", "rigid", "s128_o64_d6"]
+    assert calls["output_runs"].iloc[0] == ["rigid", "s128_o64_d6"]
+    board.reload()
+    settle(window.context)
+    press(qc, "final", "Run s128 (all) again")
+    settle(window.context)
+    assert asked[-1] == f"{about}: s128 (all)?"

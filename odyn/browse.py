@@ -42,6 +42,7 @@ from .steps import (
     Step,
     at_steps,
     claim_status,
+    claim_text,
     progress,
     status,
 )
@@ -370,26 +371,32 @@ def pipelines(
     """
     The `Pipeline` of each experiment, by its path, from the QC view `summary`
     (`qc.read_qc_summary`) and the decisions `claimed`
-    (`claims.pending_claims`).
+    (`claims.pending_claims`). And that of each group with several, by their
+    paths ("a/e1, a/e2").
     """
     added = {
         one["path"]: one for one in summary["recordings"] if one.get("kind") != ZSTACK
     }
     tests = pd.DataFrame(summary["tests"])
     found: dict[str, Pipeline] = {}
+    others: dict[str, Pipeline] = {}
 
     for group_id, jobs in tests.groupby("group_id") if len(tests) else ():
         decided = claims_of(int(group_id), claimed)
         known = step_records(summary, int(group_id), jobs, decided)
+        paths = str(jobs["path"].iloc[0])
 
-        for path in jobs["path"].iloc[0].split(", "):
-            one = added.get(path, {})
-            found.setdefault(path, _pipeline(one, int(group_id), known, decided))
+        for path in paths.split(", "):
+            one = _pipeline(added.get(path, {}), int(group_id), known, decided)
+            found.setdefault(paths, one)
+            others.setdefault(path, one)
 
-    # Those with no job yet
-    left = {path: one for path, one in added.items() if path not in found}
+    # What an experiment has no job of its own for, its group with others may
+    # have. Else the first job is still to come
+    for path, one in added.items():
+        others.setdefault(path, _pipeline(one, None, {}, {}))
 
-    return found | {path: _pipeline(one, None, {}, {}) for path, one in left.items()}
+    return found | {path: one for path, one in others.items() if path not in found}
 
 
 def _pipeline(
@@ -475,12 +482,10 @@ def step_note(step: Step, pipeline: Pipeline) -> tuple[str, bool]:
     """
     name, state, records = step.name, pipeline.states[step.name], pipeline.records
     claim = _claim(step)
-    waiting = pipeline.claimed.get(claim)
+    claimed = pipeline.claimed.get(claim)
 
-    if waiting is not None and claim in CLAIMED:
-        words = REFUSED if waiting.get("failed") else CLAIMED
-
-        return words[claim].format(**waiting), False
+    if claimed is not None and (said := claim_text(claim, claimed)):
+        return said, False
 
     last = records[name][0] if records[name] else {}
     before = step.after if step.newer_than is None else step.newer_than

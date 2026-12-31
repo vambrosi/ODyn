@@ -42,7 +42,7 @@ from ..claims import STEPS, ClaimTaken, claim, pending_claims
 from ..cluster import FINAL_STEP, PREPARE_STEP, SWEEP_STEP, send_request
 from ..drafts.submissions import add_now, submit_again, take_back
 from ..groups import FULL_FOLDER
-from ..qc import COLUMNS, MISSING_COLUMNS, qc_path, qc_summary, read_qc_summary
+from ..qc import cluster_line, qc_path, qc_summary, read_qc_summary
 from ..segmentation import Curated, curated_name, group_files
 from ..shared import atomic_write
 from ..steps import RUNNING
@@ -64,16 +64,17 @@ from .offers import FILES, Offer
 from .qc_rows import (
     DRAFT_STEPS,
     EXPERIMENT_COLUMNS,
-    EXPERIMENT_HIDDEN,
     QUEUE_COLUMNS,
     SEGMENTATION_COLUMNS,
-    SEGMENTATION_HIDDEN,
     TO_DOWNLOAD,
+    ToDo,
     files_here,
     left_out,
     my_queue,
     qc_view,
     saved_folder,
+    submitted,
+    to_do,
     window_status,
 )
 from .qc_window import QcWindow
@@ -98,6 +99,27 @@ class _Job(QThread):
             self.failed.emit(f"{type(error).__name__}: {error}")
         else:
             self.result.emit(outcome)
+
+
+def _worked_out(
+    summary: dict,
+    queue: pd.DataFrame,
+    main_folder: Path,
+    project: None | str,
+    user: None | str,
+    base: Path,
+) -> tuple:
+    """
+    What the QC view `summary` says with the decisions not recorded yet, the
+    sessions submitted and what this computer has: the pipelines, the rows of
+    both parts by group, and the list. Off the main thread.
+    """
+    steps = pipelines(summary, pending_claims(main_folder, project))
+    steps |= {row["path"]: submitted(row) for row in queue.to_dict("records")}
+    view = qc_view(summary, steps, main_folder, user, base)
+    rows = [some.set_axis(list(some["group_id"])) for some in view]
+
+    return steps, *rows, to_do(summary, steps, *rows, queue)
 
 
 class QcBoard(QObject):
@@ -126,17 +148,11 @@ class QcBoard(QObject):
         self.context = context
         # As the database has it
         self.main_folder = Path(context.main_folder).resolve()
-        self.queue = pd.DataFrame(columns=[*QUEUE_COLUMNS, "path", "user"])
-        # By kind and id
-        self.recordings = pd.DataFrame(columns=[*COLUMNS, "user"])
-        self.missing = pd.DataFrame(columns=MISSING_COLUMNS)
-        # By group, both
-        self.experiments = pd.DataFrame(
-            columns=[*EXPERIMENT_COLUMNS, *EXPERIMENT_HIDDEN]
-        )
-        self.segmentation = pd.DataFrame(
-            columns=[*SEGMENTATION_COLUMNS, *SEGMENTATION_HIDDEN]
-        )
+        # What `qc_rows` has: by group, both, and by path
+        self.experiments = pd.DataFrame(columns=EXPERIMENT_COLUMNS)
+        self.segmentation = pd.DataFrame(columns=SEGMENTATION_COLUMNS)
+        self.queue = pd.DataFrame(columns=QUEUE_COLUMNS)
+        self.to_do: list[ToDo] = []
         self.pipelines: dict[str, Pipeline] = {}  # how far each is, by path
         self.cluster = ("", "computed")  # when it last ran (`qc.cluster_line`)
         self.summary: None | dict = None  # the QC view last read
@@ -146,6 +162,8 @@ class QcBoard(QObject):
         self.downloads: None | Downloads = None
         self.windows: dict[int, McorWindow] = {}  # open, by group
         self.curations: dict[int, CurationWindow] = {}  # the same
+        # Each user has drafts of their own
+        context.user_changed.connect(lambda _: self.reload())
 
     # ----------------------------------------------------------------------- #
     # Reading the view
@@ -156,7 +174,7 @@ class QcBoard(QObject):
         Read the view file when it changed since the last look (one round trip
         when not), and the queue, and check the downloads here. Off the database
         thread, which is needed only to build the view itself (see
-        `_build_here`), and not without `build`.
+        `_build_here`), and not without `build`: the last one stays.
         """
         self.loading += 1
         loading = self.loading
@@ -171,21 +189,21 @@ class QcBoard(QObject):
                 changed = True
 
             read = read_qc_summary(main, project) if changed else summary
-            queue = my_queue(main, project, user, everyone=True)
-            claimed = pending_claims(main, project)
+            queue = my_queue(main, project)
+
+            if not build:
+                read = read or summary
 
             if read is None:  # no view yet, or of another version
-                return None, queue, None, None
+                return None, queue, ()
 
-            view = qc_view(read, main, user, True, base, claimed)
-
-            return read, queue, view, pipelines(read, claimed)
+            return read, queue, _worked_out(read, queue, main, project, user, base)
 
         def loaded(result):
             if loading != self.loading:  # a later reload is on its way
                 return
 
-            read, queue, view, steps = result
+            read, queue, rows = result
 
             if read is None:
                 if build:
@@ -197,7 +215,7 @@ class QcBoard(QObject):
                 self.summary = read
                 self.stamp = self._stamp()
 
-            self._fill(view, queue, steps)
+            self._fill(queue, *rows)
 
         self._background(load, loaded)
 
@@ -214,18 +232,16 @@ class QcBoard(QObject):
 
         def build(db):
             summary = qc_summary(db)
-            claimed = pending_claims(main, db.project)
-            view = qc_view(summary, main, user, True, base, claimed)
 
-            return summary, view, pipelines(summary, claimed)
+            return summary, _worked_out(summary, queue, main, db.project, user, base)
 
         def built(result):
             if loading != self.loading:
                 return
 
-            self.summary, view, steps = result
+            self.summary, rows = result
             self.stamp = None  # the cluster view is read again when it changes
-            self._fill(view, queue, steps)
+            self._fill(queue, *rows)
 
         self.context.run(build, built, "build the QC view")
 
@@ -259,12 +275,11 @@ class QcBoard(QObject):
         job.failed.connect(failed)
         job.start()
 
-    def _fill(self, view, queue: pd.DataFrame, steps: dict[str, Pipeline]) -> None:
-        """Take the rows of a view (`qc_view`), and show them in the windows."""
-        _, self.recordings, self.missing, experiments, segmentation, self.cluster = view
-        self.queue, self.pipelines = queue, steps
-        self.experiments = experiments.set_axis(list(experiments["group_id"]))
-        self.segmentation = segmentation.set_axis(list(segmentation["group_id"]))
+    def _fill(self, queue, steps, experiments, segmentation, listed) -> None:
+        """Take the rows of a view, and show them in the windows open."""
+        self.queue, self.pipelines, self.to_do = queue, steps, listed
+        self.experiments, self.segmentation = experiments, segmentation
+        self.cluster = cluster_line(self.summary)
 
         for group_id, window in self.windows.items():
             if group_id in self.experiments.index:
@@ -316,6 +331,9 @@ class QcBoard(QObject):
         word on its first button.
         """
         found: dict[str, list[Offer]] = defaultdict(list)
+
+        for _, row in self.queue[self.queue["path"] == path].iterrows():
+            found["added"] = self._offers_on(row)
 
         if path not in self.pipelines:
             return found
@@ -380,10 +398,25 @@ class QcBoard(QObject):
         if here and self.downloads is None:
             tip = "Open the folder of its files on this computer"
             offer(FILES, "folder", tip, lambda: self.show_folder(group_id))
-            tip = f"Delete its files from this computer, not the server ({row['size']})"
+            size = cache.human_size(row["bytes"])
+            tip = f"Delete its files from this computer, not the server ({size})"
             offer(FILES, "remove", tip, lambda: self.delete_local([group_id]))
 
         return found
+
+    def _offers_on(self, row: pd.Series) -> list[Offer]:
+        """What can be done with a session submitted, a row of the `queue`."""
+        tip = "Look at it again, once what stopped it is fixed"
+        again = Offer("again", tip, partial(self.submit_again, row), "Submit again")
+        tip = f"Add it{NEXT_RUN}, without waiting for its TIFFs"
+        now = Offer("now", tip, partial(self.add_now, row), "Add now")
+        tip = "Take it back from the cluster to edit it here"
+        edit = Offer("edit", tip, partial(self.edit_draft, row))
+
+        if row["state"] == "failed":
+            return [again, now._replace(text=""), edit]
+
+        return [now, edit]
 
     def download_of(self, paths: Iterable[str]) -> None | Offer:
         """Downloading what these experiments do not have here, if any."""

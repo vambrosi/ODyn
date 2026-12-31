@@ -117,6 +117,8 @@ GLYPHS = {
     "download": ("download", "", "v"),
     "again": ("replay", "", "<"),
     "folder": ("folder_open", "", "o"),
+    "now": ("fast_forward", "", ">"),
+    "edit": ("edit", "", "e"),
     "qc": ("fact_check", "", "q"),
     "add-session": ("calendar_today", "add_circle", "+s"),
     "add-experiment": ("science", "add_circle", "+e"),

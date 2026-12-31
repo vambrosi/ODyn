@@ -8,6 +8,7 @@ import os
 
 from generate_data import a_tested_experiment, some_recordings
 
+from odyn.browse import pipelines
 from odyn.cluster.slurm import _job_state
 from odyn.qc import (
     QC_VERSION,
@@ -144,8 +145,8 @@ def test_the_page_reads_the_view_not_the_share(tmp_path, monkeypatch):
     from odyn.app.qc_rows import qc_view
 
     summary = read_qc_summary(db.main_folder)
-    name, mine, missing, experiments, segmentation, cluster = qc_view(
-        summary, db.main_folder, "tester", base=tmp_path / "base"
+    experiments, segmentation = qc_view(
+        summary, pipelines(summary), db.main_folder, "tester", tmp_path / "base"
     )
     assert segmentation.empty  # not approved
 
@@ -158,9 +159,7 @@ def test_the_page_reads_the_view_not_the_share(tmp_path, monkeypatch):
     assert not os.path.exists(top)
 
 
-def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
-    tmp_path,
-):
+def test_the_approved_experiments_have_their_segmentation_and_its_claims(tmp_path):
     import pandas as pd
     import pytest
 
@@ -170,17 +169,15 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     from odyn.app.qc_rows import segmentation_rows
     from odyn.segmentation import group_files
 
-    experiments = pd.DataFrame(
-        {
-            "group_id": [1, 2, 3],
-            "path": ["a/e1", "b/e1", "c/e1"],
-            "user": ["ana", "ana", "bob"],
-        }
-    )
     done = {"state": "done", "user": "ana", "called_at": "2026-11-17 11:00:00"}
+    tests = [
+        {"group_id": n, "path": path, "step": "sweep", "state": "finished"}
+        for n, path in enumerate(("a/e1", "b/e1", "c/e1"), start=1)
+    ]
     summary = {
+        "recordings": [],
+        "tests": tests,
         "approvals": {"1": {"call_id": 10}, "2": {"call_id": 20}},
-        "picks": {},
         "segmentation": {
             "1": {
                 "candidates": {**done, "call_id": 11},
@@ -191,64 +188,62 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
             "2": {"candidates": {**done, "call_id": 21}},
         },
     }
-    claimed = {(2, "rois"): {"user": "bob", "rois": 7}}
+
+    def shown(claimed=None, base=None):
+        """The rows, with the status of each segmentation."""
+        found = pipelines(summary, claimed)
+        rows = segmentation_rows(pd.DataFrame(tests), found, tmp_path, "ana", base)
+
+        return rows.assign(
+            status=[found[path].parts["segmentation"] for path in rows["path"]]
+        )
 
     # A draft of ana here, for the second
     _, candidates = group_files(tmp_path, "b/e1", 2)
     here = cache.local_folder(tmp_path, candidates.parent, tmp_path / "base")
     here.mkdir(parents=True)
     (here / draft_name(2, "ana")).write_text("{}")
-
-    rows = segmentation_rows(
-        experiments, summary, tmp_path, "ana", tmp_path / "base", claimed
-    )
+    rows = shown({(2, "rois"): {"user": "bob", "rois": 7}}, tmp_path / "base")
 
     assert rows["path"].tolist() == ["a/e1", "b/e1"]  # the approved ones
     assert rows["status"].tolist() == [
         "done",
         "submitted by bob (waiting for cluster)",
     ]
-    assert rows["ROIs"].tolist() == [540, 7]
-    assert rows["curated by"].tolist() == ["ana", ""]
-    assert rows["curated at"].tolist() == ["2026-11-17 11:00", ""]
-    assert rows["draft here"].tolist() == ["", "yes"]
+    assert rows["draft here"].tolist() == [False, True]
     assert rows["curatable"].tolist() == [True, True]
     assert rows["traced"].tolist() == [True, False]  # opened on the traces
     assert rows["checkable"].tolist() == [False, False]  # checked already
+    assert rows["since"].tolist() == [[12], [None]]  # the ROIs a draft follows
 
     refused = {(1, "rois"): {"user": "bob", "failed": "new Cellpose candidates"}}
-    assert segmentation_rows(experiments, summary, tmp_path, "ana", None, refused)[
-        "status"
-    ].tolist() == ["refused submission: new Cellpose candidates", "ready to curate"]
+    assert shown(refused)["status"].tolist() == [
+        "refused submission: new Cellpose candidates",
+        "ready to curate",
+    ]
 
     # Traces not checked yet; then a check of them claimed, or refused, and
     # new ROIs, which say more
     del summary["segmentation"]["1"]["checked"]
 
     def first(claimed):
-        rows = segmentation_rows(experiments, summary, tmp_path, "ana", None, claimed)
-        columns = ["status", "ROIs", "traced", "checkable"]
+        return tuple(shown(claimed)[["status", "traced", "checkable"]].iloc[0])
 
-        return tuple(rows[column].tolist()[0] for column in columns)
-
-    assert first({}) == ("ready to check traces", 540, True, True)
+    assert first({}) == ("ready to check traces", True, True)
     checked = {(1, "traces"): {"user": "bob", "path": "outputs/t.h5"}}
     assert first(checked) == (
         "traces checked by bob (waiting for cluster)",
-        540,
         True,
         False,
     )
     late = {(1, "traces"): {"user": "bob", "failed": "newer traces saved since"}}
     assert first(late) == (
         "refused traces check: newer traces saved since",
-        540,
         True,
         True,  # checked again, on the newer ones
     )
     assert first({**checked, (1, "rois"): {"user": "ana", "rois": 3}}) == (
         "submitted by ana (waiting for cluster)",
-        3,
         True,
         False,
     )
@@ -280,6 +275,127 @@ def test_the_view_says_how_far_each_segmentation_is(tmp_path, monkeypatch):
     assert qc_summary(db)["segmentation"][str(group_id)] == states  # JSON keys
 
 
+def test_the_list_has_what_waits_at_each_step(tmp_path):
+    import pandas as pd
+    import pytest
+
+    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    from odyn.app.qc_rows import QUEUE_COLUMNS, qc_view, submitted, to_do
+    from odyn.qc import TEST_COLUMNS, TEST_HIDDEN
+
+    first, second = "20260304/m1/e1", "20260304/m1/e2"
+    both, last = f"{first}, {second}", "20260412/m208/e1"
+    stack, alone = "20260412/m208/zstacks/z_00001.tif", "20260412/m208/e2"
+
+    def recording(kind, row_id, path, day, sync=""):
+        about = {"kind": kind, "id": row_id, "path": path, "sync": sync}
+
+        return {**about, "submitted_at": f"{day} 09:00:00", "user": "ana"}
+
+    def job(group_id, path, step, state, day=""):
+        about = {"group_id": group_id, "path": path, "step": step, "state": state}
+        top = str(group_id)
+        about |= {"folder": f"{top}/rigid", "experiment_folder": top, "run": "rigid"}
+
+        return (
+            dict.fromkeys((*TEST_COLUMNS, *TEST_HIDDEN)) | about | {"finished_at": day}
+        )
+
+    called = {"user": "ana", "state": "done"}
+    summary = {
+        "recordings": [
+            recording("experiment", 3, last, "2026-04-12", "FAILED, NO_SYNC_FILE"),
+            recording("experiment", 4, alone, "2026-04-12", "not processed"),
+            recording("zstack", 1, stack, "2026-04-12"),
+            recording("experiment", 1, first, "2026-03-04", "succeeded"),
+            recording("experiment", 2, second, "2026-03-04", "succeeded"),
+        ],
+        "missing": [
+            {"target_type": "zstack", "target_id": 1, "key": key, "label": label}
+            for key, label in (("goal", "Goal"), ("depth", "Depth"))
+        ],
+        "tests": [
+            job(7, both, "sweep", "finished", "2026-03-05 10:00:00"),
+            job(8, first, "sweep", "finished", "2026-03-05 11:00:00"),
+            {**job(8, first, "final", "timeout"), "pick_call_id": 7},
+            job(9, last, "sweep", "finished", "2026-04-13 10:00:00"),
+            job(9, last, "sweep", "running"),
+        ],
+        "raw_checks": {
+            "7": {**called, "call_id": 5, "called_at": "2026-03-06 09:00:00"}
+        }
+        | {"8": {**called, "call_id": 6}},
+        "picks": {"8": {**called, "call_id": 7, "run": "rigid"}},
+        "files": {"9": {}, "9/full": {"raw.avi": [96, 5.0]}},
+    }
+    queue = {"path": "queue/1.json", "kind": "experiment", "id": "queue/1.json"}
+    queue |= {"user": "ana", "session": "20260501/m9", "day": "2026-05-01"}
+    queue |= {"mouse_id": 9, "name": "e1", "submitted_at": "2026-05-01 18:00:00"}
+    queue |= {"state": "failed", "progress": "No TIFF files"}
+
+    def listed(claimed=None, **changed) -> list[tuple]:
+        sent = pd.DataFrame([{**queue, **changed}], columns=QUEUE_COLUMNS)
+        steps = pipelines(summary, claimed)
+        steps |= {row["path"]: submitted(row) for row in sent.to_dict("records")}
+        view = qc_view(summary, steps, tmp_path, "ana", tmp_path / "base")
+        rows = [some.set_axis(list(some["group_id"])) for some in view]
+
+        return to_do(summary, steps, *rows, sent)
+
+    # In the order of the steps, the newest first at each, and since when the
+    # last of those before was done. An experiment is there for each step it is
+    # at, and a group of several once
+    def said(rows) -> list[tuple]:
+        return [(one.under, one.path, one.what, str(one.since)) for one in rows]
+
+    rows = listed()
+    assert said(rows) == [
+        ("fill in", stack, "Goal, Depth", "2026-04-12"),
+        ("added", "queue/1.json", "No TIFF files", "2026-05-01"),
+        ("sync", last, "failed: no sync file", "2026-04-12"),
+        ("raw", last, "raw video, 1 of 2 tests", "2026-04-12"),
+        ("pick", both, "1 test to compare", "2026-03-06"),
+        ("final", first, "stopped, with rigid", "2026-03-05"),
+        ("cluster", alone, "preparing", "2026-04-12"),
+    ]
+
+    # Whether its files are here, where that matters. And what is known of each
+    # before the database is read
+    assert [one.files for one in rows if one.files] == ["no, 96 B"]
+    known = {one.path: one.known for one in rows}
+    assert known["queue/1.json"] == queue
+    assert known[stack]["name"] == "z-stack" and known[stack]["id"] == 1
+    assert known[last] == {
+        "path": last,
+        "kind": "experiment",
+        "id": 3,
+        "group_id": 9,
+        "mouse_id": 208,
+        "day": "2026-04-12",
+        "name": "e1",
+    }
+
+    # A decision waits for the cluster to record it, unless it was refused
+    picked = {"user": "ana", "run": "rigid"}
+    assert said(listed({(7, "pick"): picked}, state="waiting", progress="12 of 40"))[
+        4:
+    ] == [
+        ("cluster", "queue/1.json", "12 of 40", "2026-05-01"),
+        ("cluster", alone, "preparing", "2026-04-12"),
+        ("cluster", both, "rigid picked by ana", "2026-03-06"),
+    ]
+    refused = said(listed({(7, "pick"): {**picked, "failed": "no such run"}}))
+    assert refused[4] == ("pick", both, "refused pick: no such run", "2026-03-06")
+
+    # Nothing left to do, once approved and with its traces checked
+    summary["approvals"] = {"8": {**called, "call_id": 8}}
+    done = {name: {**called, "call_id": 9} for name in ("candidates", "rois", "traces")}
+    summary["segmentation"] = {
+        "8": {**done, "checked": {**called, "call_id": 10, "called_at": "2026-03-07"}}
+    }
+    assert said(listed())[-1] == ("finished", first, "", "2026-03-07")
+
+
 def test_the_window_of_an_experiment_opens_on_the_step_to_do(tmp_path):
     import pandas as pd
     import pytest
@@ -292,13 +408,19 @@ def test_the_window_of_an_experiment_opens_on_the_step_to_do(tmp_path):
         rows = [("prepare", prepare, None), *(("sweep", state, None) for state in runs)]
         rows += [] if final is None else [("final", final, 5)]
         jobs = pd.DataFrame(rows, columns=["step", "state", "pick_call_id"]).assign(
-            group_id=1, run="rigid", folder="t", experiment_folder=str(tmp_path)
+            group_id=1,
+            path="a/e1",
+            run="rigid",
+            folder="t",
+            experiment_folder=str(tmp_path),
         )
         jobs = jobs.reindex(columns=[*TEST_COLUMNS, *TEST_HIDDEN])
         summary = {name: {"1": one} for name, one in found.items()}
+        summary |= {"recordings": [], "tests": jobs.to_dict("records")}
         claimed = {(1, name): one for name, one in (claimed or {}).items()}
+        steps = pipelines(summary, claimed)
 
-        return my_experiments(jobs, tmp_path, tmp_path, summary, claimed).iloc[0]
+        return my_experiments(jobs, steps, tmp_path, tmp_path).iloc[0]
 
     def pages(*args, **found):
         found = row(*args, **found)
@@ -366,15 +488,16 @@ def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):
         }
         (records / "prepare-1.json").write_text(json.dumps(record))
         tests = my_tests(db, "tester", my_recordings(db, "tester"))
+        steps = pipelines({"recordings": [], "tests": tests.to_dict("records")})
 
-        return tests, my_experiments(tests, db.main_folder, tmp_path / "base")
+        return tests, my_experiments(tests, steps, db.main_folder, tmp_path / "base")
 
     tests, experiments = prepared("running")
     assert tests[["run", "state", "job", "step"]].values.tolist() == [
         ["prepare", "running", "prepare", "prepare"]
     ]
     row = experiments.iloc[0]
-    assert (row["status"], row["runs"], row["stopped"]) == ("preparing", "", [])
+    assert (row["status"], row["stopped"]) == ("preparing", [])
     assert row["finished"] == [] and row["at"] == 0
 
     # Finished: the raw check opens at once, before any sweep
@@ -384,4 +507,4 @@ def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):
     # Stopped: run again by name
     row = prepared("timeout")[1].iloc[0]
     assert row["status"] == "prepare stopped"
-    assert (row["runs"], row["stopped"]) == ("1 stopped", [("prepare", "prepare")])
+    assert row["stopped"] == [("prepare", "prepare")]

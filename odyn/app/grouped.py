@@ -296,8 +296,13 @@ class GroupedTable(QTreeWidget):
             super().keyPressEvent(event)
 
     def select(self, key: Any) -> None:
-        """Select the row of `key`, if it is shown, without saying so."""
+        """Select the row of `key`, if it is there, without saying so."""
         self.selected = key
+
+        for heading, rows in self.groups:
+            if heading is not None and any(row.key == key for row in rows):
+                self.folded.discard(heading.name)
+
         self.blockSignals(True)
         self.clearSelection()
         self.blockSignals(False)
@@ -470,7 +475,12 @@ class GroupedTable(QTreeWidget):
             self._freeze()
 
     def scrollTo(self, index, hint=QTreeWidget.ScrollHint.EnsureVisible):  # noqa: N802
-        """Up or down to a row, and never sideways."""
+        """Up or down to a row in view, and never sideways."""
+        above = index.parent()
+
+        if above.isValid() and not self.isExpanded(above):
+            return  # or that would unfold it
+
         bar = self.horizontalScrollBar()
         scrolled = bar.value()
         super().scrollTo(index, hint)
