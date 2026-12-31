@@ -20,6 +20,7 @@ from odyn.browse import (
     notes,
     pipelines,
     recordings,
+    tiffs,
     step_note,
     where,
     written,
@@ -81,6 +82,23 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     )
     assert notes("zstack", stack) == "left bulb (mouse)"
     assert flagged(row) and not flagged(stack)
+
+
+def test_an_acquisition_is_called_by_its_tiff(tmp_path):
+    db = some_recordings(tmp_path)
+
+    with db._writing() as cur:
+        cur.executemany(
+            "INSERT INTO acquisitions VALUES (?, 2, ?, ?, 400);",
+            [(40 + n, f"2026-01-01 12:0{n}:00", f"m1_e2_0000{n}.tif") for n in (1, 3)],
+        )
+
+    assert tiffs(db, 2) == {41: "TIFF 1", 43: "TIFF 3"}
+    assert tiffs(db, 1) == {}  # those have no number
+
+    # With its experiment, among others
+    both = db.add_group([1, 2])
+    assert tiffs(db, both.group_id) == {41: "e2 TIFF 1", 43: "e2 TIFF 3"}
 
 
 def test_every_column_of_the_files_and_the_mouse_has_a_name(tmp_path):

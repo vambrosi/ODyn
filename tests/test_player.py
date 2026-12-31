@@ -886,6 +886,12 @@ def test_the_final_check_leaves_out_what_the_raw_check_excluded(app, tmp_path):
     assert grid.frame_count == 6
     grid.seek(3)
     assert window.full_info.text().startswith("Acquisition 12 (2 of 2)")
+
+    # A note says which by its TIFF, once that was read, and never by its id
+    assert window.notes.named == ""
+    window.show_tiffs({9: "TIFF 3", 12: "TIFF 4"})
+    assert window.full_info.text().startswith("Acquisition 12 (TIFF 4, 2 of 2)")
+    assert window.notes.named == "TIFF 4"
     shown = [int(tile.video.frames[3].mean()) for tile in grid.tiles]
     assert abs(shown[0] - 140) < 5 and abs(shown[1] - 80) < 5  # frames 6 and 3
     assert window.full_plots.marker == 10

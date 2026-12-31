@@ -46,7 +46,7 @@ from .steps import (
     progress,
     status,
 )
-from .utils import show_day
+from .utils import acquisition_number, show_day
 
 # What an annotation of a row is about: the row itself, its session, its mouse
 # or its group
@@ -254,6 +254,34 @@ def acquisition_count(db, kind: str, row_id: int) -> None | int:
     query = "SELECT COUNT(*) AS count FROM acquisitions WHERE exp_id = ?;"
 
     return int(db.from_query(query, [int(row_id)])["count"].iloc[0])
+
+
+TIFFS_QUERY = """
+SELECT acq_id, raw_path, exp_number
+FROM group_experiments
+JOIN experiments USING (exp_id)
+JOIN acquisitions USING (exp_id)
+WHERE group_id = ?;
+"""
+
+
+def tiffs(db, group_id: int) -> dict[int, str]:
+    """
+    What people call each acquisition of a group, by its id: the number of its
+    TIFF ("TIFF 3"), after the experiment if there are several ("e2 TIFF 3").
+    """
+    rows = db.from_query(TIFFS_QUERY, [int(group_id)])
+    several = rows["exp_number"].nunique() > 1
+    found = {}
+
+    for row in rows.itertuples():
+        number = acquisition_number(row.raw_path)
+
+        if number is not None:
+            name = f"e{row.exp_number} TIFF" if several else "TIFF"
+            found[int(row.acq_id)] = f"{name} {number}"
+
+    return found
 
 
 def where(kind: str, row: Mapping[str, Any]) -> str:

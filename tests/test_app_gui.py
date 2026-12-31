@@ -2559,7 +2559,8 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     # The raw check: a draft once changed, for this user alone, read when
     # the window opens again
     mcor = opened()
-    assert mcor.raw_action.isChecked()
+    settle(window.context)
+    assert mcor.raw_action.isChecked() and mcor.notes.named == "TIFF 1"
     mcor.exclude_action.trigger()  # the first acquisition
     mcor.close()
     found = json.loads(draft("raw").read_text())

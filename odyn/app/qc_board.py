@@ -37,7 +37,7 @@ from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from ..browse import Pipeline, pipelines, waiting
+from ..browse import Pipeline, pipelines, tiffs, waiting
 from ..claims import STEPS, ClaimTaken, claim, pending_claims
 from ..cluster import FINAL_STEP, PREPARE_STEP, SWEEP_STEP, send_request
 from ..drafts.submissions import add_now, submit_again, take_back
@@ -611,6 +611,13 @@ class QcBoard(QObject):
         )
         window.set_status(window_status(row))
         self._open(window, group_id, self.windows)
+        self.context.run(
+            lambda db: tiffs(db, group_id),
+            window.show_tiffs,
+            "read the TIFF numbers",
+            owner=window,
+            one_lock=True,
+        )
 
     def curate(self, group_id: int) -> None:
         """

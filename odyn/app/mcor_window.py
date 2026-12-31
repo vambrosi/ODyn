@@ -405,6 +405,7 @@ class McorWindow(QcWindow):
         self.runs: dict[str, Run] = {}  # each tile's run, by the tile's name
         self.all_runs: list[Run] = []  # as given, before `left_out`
         self.left_out = sorted({int(acq_id) for acq_id in left_out})
+        self.tiffs: dict[int, str] = {}  # what people call each acquisition
         # What Cmd+Z undoes, last last: ("hide", grid, tiles), or
         # ("exclude" or "keep", acquisition id) on the raw or final check
         self.history: list[tuple] = []
@@ -680,13 +681,19 @@ class McorWindow(QcWindow):
         return int(frames["acq_id"].iloc[index])
 
     def _named(self) -> str:
-        """What a note would be about: the videos selected, or what is shown."""
+        """
+        What a note would be about: the videos selected, or the acquisition
+        shown, by its TIFF once known. Its id says nothing to people.
+        """
         if self.step == TESTS_STEP:
             return ", ".join(video.name for video in self.grid.focused)
 
-        acq_id = self._shown_acquisition()
+        return self.tiffs.get(self._shown_acquisition(), "")
 
-        return "" if acq_id is None else f"acq {acq_id}"
+    def show_tiffs(self, tiffs: Mapping[int, str]) -> None:
+        """Say what people call each acquisition (`browse.tiffs`)."""
+        self.tiffs = dict(tiffs)
+        self._full_frame(self.full_grid.index)
 
     def _full_frame(self, index: int) -> None:
         """Where the full run is: its acquisition, and the marker."""
@@ -696,7 +703,9 @@ class McorWindow(QcWindow):
 
         if acq_id is not None:
             order = list(dict.fromkeys(frames["acq_id"].tolist()))
-            where = f"Acquisition {acq_id} ({order.index(acq_id) + 1} of {len(order)})"
+            tiff = f"{self.tiffs[acq_id]}, " if acq_id in self.tiffs else ""
+            place = f"{order.index(acq_id) + 1} of {len(order)}"
+            where = f"Acquisition {acq_id} ({tiff}{place})"
 
             if acq_id in self.excluded:
                 where += ", excluded"
