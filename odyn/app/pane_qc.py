@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import re
 
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from html import escape
@@ -1210,16 +1211,27 @@ class QcPane(QWidget):
             if found is not None:
                 drafts[step] = found
 
+        def on_it(decide):
+            """`decide` on the experiment as the page shows it by then."""
+
+            def run(*args):
+                now = self.experiments[self.experiments["folder"] == key]
+
+                if len(now):  # not another user since
+                    decide(window, now.iloc[0], *args)
+
+            return run
+
         window = McorWindow(
             label,
             group_id,
             self._local(row),
             runs,
             self.context.status.emit,
-            pick=lambda run, aside: self._pick(key, run, aside),
-            check_raw=lambda excluded: self._check_raw(key, excluded),
+            pick=on_it(self._pick),
+            check_raw=on_it(self._check_raw),
             excluded=row["excluded"],
-            approve=lambda excluded: self._approve(key, excluded),
+            approve=on_it(self._approve),
             why_closed=row["closed"],
             at=int(row["at"]),
             saved_folder=saved_folder(self.main_folder, row["path"]),
@@ -1344,12 +1356,12 @@ class QcPane(QWidget):
             mean,
             candidates,
             submit=lambda curated, counts: self._submit_rois(
-                group_id, label, curated, counts
+                window, row, curated, counts
             ),
             main_folder=self.main_folder,
             project=self.context.worker.project,
             check_traces=(
-                (lambda path: self._check_traces(row, path))
+                (lambda path: self._check_traces(window, row, path))
                 if row["checkable"]
                 else None
             ),
@@ -1361,39 +1373,217 @@ class QcPane(QWidget):
         )
         self._open(window, group_id, self.curations, group_id)
 
-    def _submit_rois(
-        self, group_id: int, label: str, curated: Curated, counts: list[str]
+    def _decide(
+        self,
+        name: str,
+        row: pd.Series,
+        window: None | QWidget,
+        title: str,
+        question: str,
+        button: str,
+        then: Callable[[], str],
+        before: None | Callable[[], None | str] = None,
+        undo: Callable[[], None] = lambda: None,
+        **details,
     ) -> None:
         """
-        Once confirmed, with the `counts` listed, submit the ROIs `curated` in
-        the window of group `group_id`: a new file beside its candidates, then
-        a claim of it for the user (the cluster records it with
-        `Group.import_mask`, then extracts the traces of the ROIs). The window
-        closes once claimed.
-        """
-        window = self.curations.get(group_id)
+        Once the user confirms `question`, claim the decision `name`
+        (`claims.STEPS`) on the experiment in `row`, with the `details` the
+        cluster records it from. `then()` does what follows, and says it.
 
-        if window is None:
+        `before()` comes first, off this thread, and says why not to go on, if
+        so. `undo()` takes it back when someone else decided already. The
+        boxes go over `window`.
+        """
+        if not self.context.confirm(title, question, button, parent=window):
             return
 
+        main, project = self.main_folder, self.context.worker.project
+        user = self.context.user or get_user()
+
+        def make():
+            problem = None if before is None else before()
+
+            if problem is not None:
+                return problem
+
+            try:
+                claim(main, project, int(row["group_id"]), name, user, **details)
+            except ClaimTaken as taken:
+                undo()
+
+                return (
+                    f"The {STEPS[name]} of {row['path']}: {taken}, and "
+                    "the cluster has not recorded it yet."
+                )
+
+            return None
+
+        def made(problem):
+            if problem is not None:
+                self._tell(window or self, title, problem)
+                return
+
+            self.context.status.emit(then())
+            self.reload()
+
+        self._background(make, made)
+
+    def _tell(
+        self, over: QWidget, title: str, text: str, icon=QMessageBox.Icon.Warning
+    ) -> None:
+        """Say `text` in a box `over` a window, which can still be used."""
+        box = QMessageBox(icon, title, text, parent=over)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
+
+    def _check_raw(
+        self, window: McorWindow, row: pd.Series, excluded: list[int]
+    ) -> None:
+        """
+        The raw check, leaving out the acquisitions `excluded`
+        (`Group.check_raw`). The reload after it moves the window on to the
+        tests, once open.
+        """
+        listed = ", ".join(str(acq_id) for acq_id in excluded)
+        leaving = (
+            f"excluding acquisitions {listed}"
+            if listed
+            else "keeping every acquisition"
+        )
+        count = f" ({len(excluded)} excluded)" if excluded else ""
+        self._decide(
+            "raw",
+            row,
+            window,
+            "Finished raw check",
+            f"Finish the raw check of {row['path']}, {leaving}?",
+            "Finish",
+            lambda: f"Raw check of {row['path']} done{count}",
+            excluded=sorted(set(excluded)),
+        )
+
+    def _pick(
+        self, window: McorWindow, row: pd.Series, run: str, aside: list[str] = ()
+    ) -> None:
+        """
+        The pick of test `run` to correct every acquisition with, and of the
+        runs set `aside`, first to last (`cluster.pick_candidate`).
+        """
+        title, path = "Pick candidate", row["path"]
+        folder = next((r.folder for r in row["finished"] if r.name == run), None)
+
+        if folder is None:
+            return
+
+        if row["correcting"]:
+            text = f"The last motion correction of every acquisition of {path} has "
+            text += "not finished yet; pick again once it has."
+            self._tell(window, title, text)
+            return
+
+        def picked():
+            text = f"Sent to the cluster: {path}, corrected with {run}'s settings."
+            text += "\n\nCheck back later for the final check."
+            self._tell(window, title, text, QMessageBox.Icon.Information)
+
+            return f"{path} will be corrected with {run} at the next cluster run"
+
+        self._decide(
+            "pick",
+            row,
+            window,
+            title,
+            f"Are you sure you want to pick {run}?\n\nEvery acquisition the raw "
+            "check kept is corrected with it, replacing any corrected files.",
+            "Pick",
+            picked,
+            run=run,
+            folder=Path(folder).relative_to(self.main_folder).as_posix(),
+            set_aside=list(aside),
+        )
+
+    def _approve(self, window: McorWindow, row: pd.Series, excluded: list[int]) -> None:
+        """
+        The approval of the motion corrected files, leaving out the
+        acquisitions `excluded` (`Group.approve_mcor_files`). Its local copy is
+        then deleted, as its checking is done.
+        """
+        listed = ", ".join(str(acq_id) for acq_id in excluded)
+        leaving = (
+            f"leaving out acquisitions {listed}" if listed else "every acquisition"
+        )
+
+        if not row["checked"]:
+            leaving += " (the raw check is not finished)"
+
+        def approved():
+            window.close()  # its videos are about to go
+            freed = sum(
+                cache.delete(self.main_folder, folder, self.context.cache_base)
+                for folder in row["folders"]
+            )
+            self.context.cache_changed.emit()
+
+            return (
+                f"{row['path']} approved; local copy deleted "
+                f"({cache.human_size(freed)} freed)"
+            )
+
+        self._decide(
+            "approve",
+            row,
+            window,
+            "Approve",
+            f"Approve the motion correction of {row['path']}, {leaving}?\n\n"
+            "Its local copy is deleted from this computer.",
+            "Approve",
+            approved,
+            excluded=list(excluded),
+        )
+
+    def _run_again(self) -> None:
+        """
+        Running the stopped jobs of the selected experiment again
+        (`Group.run_again`).
+        """
+        picked = self._picked()
+
+        if len(picked) != 1 or not picked[0][1]["stopped"]:
+            return
+
+        label, row = picked[0]
+        listed = ", ".join(name for _, name in row["stopped"])
+        self._decide(
+            "again",
+            row,
+            None,
+            "Run again",
+            f"Run again the stopped jobs of {label}: {listed}?",
+            "Run again",
+            lambda: f"{label}: {listed} will run again at the cluster's next run",
+            runs=[job for job, _ in row["stopped"]],
+        )
+
+    def _submit_rois(
+        self,
+        window: CurationWindow,
+        row: pd.Series,
+        curated: Curated,
+        counts: list[str],
+    ) -> None:
+        """
+        The ROIs `curated` in `window`, with the `counts` listed: a new file
+        beside its candidates, and the claim of it (`Group.import_mask`, and
+        then their traces).
+        """
         # A list, so a count too long for the box wraps under its own text,
         # and only after a comma (the spaces of each part do not break)
         listed = "".join(
             f"<li>{re.sub(r'(?<!,) ', '&nbsp;', escape(line))}</li>" for line in counts
         )
-
-        if not self.context.confirm(
-            "Submit ROIs",
-            f"<p>Submit ROIs of {escape(label)}?</p><ul>{listed}</ul>"
-            "<p>Cluster will record them and extract traces.</p>",
-            "Submit",
-            parent=window,
-        ):
-            return
-
-        main, project = self.main_folder, self.context.worker.project
-        user = self.context.user or get_user()
-        now = datetime.now()
+        main, group_id = self.main_folder, int(row["group_id"])
+        user, now = self.context.user or get_user(), datetime.now()
         path = window.candidates.parent / curated_name(group_id, user, now)
         about = {
             "group_id": group_id,
@@ -1405,299 +1595,64 @@ class QcPane(QWidget):
             "edits_version": DRAFT_VERSION,
         }
 
-        def make():
+        def write():
             try:
                 with atomic_write(path) as hidden:
                     curated.write(hidden, **about)
             except OSError as error:
                 return f"Could not create {path.name}: {error}"
 
-            try:
-                claim(
-                    main,
-                    project,
-                    group_id,
-                    "rois",
-                    user,
-                    path=path.relative_to(main).as_posix(),
-                    candidates=curated.candidates,
-                    rois=len(curated.table),
-                )
-            except ClaimTaken as taken:
-                # It will never be recorded, so no window should start from it
-                path.unlink(missing_ok=True)
-
-                return (
-                    f"The ROI submission of {label}: {taken}, and the cluster "
-                    "has not recorded it yet."
-                )
-
             return None
 
-        def made(problem):
-            if problem is not None:
-                box = QMessageBox(
-                    QMessageBox.Icon.Warning, "Submit ROIs", problem, parent=window
-                )
-                box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-                box.open()
-                return
-
+        def submitted():
             window.close()
-            self.context.status.emit(
-                f"ROIs of {label} submitted ({len(curated.table)} kept); the "
+
+            return (
+                f"ROIs of {row['path']} submitted ({len(curated.table)} kept); the "
                 "cluster records them at its next run"
             )
-            self.reload()
 
-        self._background(make, made)
+        self._decide(
+            "rois",
+            row,
+            window,
+            "Submit ROIs",
+            f"<p>Submit ROIs of {escape(str(row['path']))}?</p><ul>{listed}</ul>"
+            "<p>Cluster will record them and extract traces.</p>",
+            "Submit",
+            submitted,
+            before=write,
+            # Never recorded then, so no window should start from it
+            undo=lambda: path.unlink(missing_ok=True),
+            path=path.relative_to(main).as_posix(),
+            candidates=curated.candidates,
+            rois=len(curated.table),
+        )
 
-    def _check_traces(self, row: pd.Series, path: Path) -> None:
+    def _check_traces(self, window: CurationWindow, row: pd.Series, path: Path) -> None:
         """
-        Once confirmed, claim the check of the traces in the file `path`, of
-        the experiment in the segmentation `row` (the cluster records it as
-        `Group.check_traces`, unless newer traces were saved since). The
-        window closes once claimed.
+        The check of the traces in the file `path` (`Group.check_traces`,
+        unless newer ones were saved since).
         """
-        group_id = int(row["group_id"])
-        window = self.curations.get(group_id)
 
-        if window is None:
-            return
+        def checked():
+            window.close()
 
-        if not self.context.confirm(
+            return (
+                f"Traces of {row['path']} checked; the cluster records it at its "
+                "next run"
+            )
+
+        self._decide(
+            "traces",
+            row,
+            window,
             "Check traces",
             f"Mark the traces of {row['path']} as checked?",
             "Mark checked",
-            parent=window,
-        ):
-            return
-
-        def checked():
-            window.close()
-            self.context.status.emit(
-                f"Traces of {row['path']} checked; the cluster records it at "
-                "its next run"
-            )
-
-        relative = Path(path).relative_to(self.main_folder).as_posix()
-        self._claim(row, "traces", checked, window, path=relative)
-
-    def _approve(self, key: str, excluded: list[int]) -> None:
-        """
-        Once confirmed, claim the approval of the motion corrected files of
-        the experiment with tests in `key`, leaving out `excluded` (the
-        cluster records it as `approve_mcor_files`), then delete its local
-        copy: its checking is done.
-        """
-        window = self.windows.get(key)
-        rows = self.experiments[self.experiments["folder"] == key]
-
-        if window is None or rows.empty:
-            return
-
-        row = rows.iloc[0]
-        listed = ", ".join(str(acq_id) for acq_id in excluded)
-        leaving = (
-            f"leaving out acquisitions {listed}" if listed else "every acquisition"
+            checked,
+            path=Path(path).relative_to(self.main_folder).as_posix(),
         )
-
-        if not row["checked"]:
-            leaving += " (the raw check is not finished)"
-
-        if not self.context.confirm(
-            "Approve",
-            f"Approve the motion correction of {row['path']}, {leaving}?\n\n"
-            "Its local copy is deleted from this computer.",
-            "Approve",
-            parent=window,
-        ):
-            return
-
-        folders = list(row["folders"])
-
-        def approved():
-            window.close()  # its videos are about to go
-            freed = sum(
-                cache.delete(self.main_folder, folder, self.context.cache_base)
-                for folder in folders
-            )
-            self.context.status.emit(
-                f"{row['path']} approved; local copy deleted "
-                f"({cache.human_size(freed)} freed)"
-            )
-            self.context.cache_changed.emit()
-
-        self._claim(row, "approve", approved, window, excluded=list(excluded))
-
-    def _run_again(self) -> None:
-        """
-        Once confirmed, claim running the selected experiment's stopped jobs
-        again (the cluster records it as `Group.run_again`).
-        """
-        picked = self._picked()
-
-        if len(picked) != 1 or not picked[0][1]["stopped"]:
-            return
-
-        label, row = picked[0]
-        stopped = row["stopped"]
-        listed = ", ".join(name for _, name in stopped)
-
-        if not self.context.confirm(
-            "Run again",
-            f"Run again the stopped jobs of {label}: {listed}?",
-            "Run again",
-        ):
-            return
-
-        def asked():
-            self.context.status.emit(
-                f"{label}: {listed} will run again at the cluster's next run"
-            )
-
-        self._claim(row, "again", asked, runs=[job for job, _ in stopped])
-
-    def _check_raw(self, key: str, excluded: list[int]) -> None:
-        """
-        Once confirmed, claim the raw check of the experiment with tests in
-        `key`, leaving out the acquisitions `excluded` (the cluster records it
-        as `Group.check_raw`).
-        """
-        window = self.windows.get(key)
-        rows = self.experiments[self.experiments["folder"] == key]
-
-        if window is None or rows.empty:
-            return
-
-        row = rows.iloc[0]
-        listed = ", ".join(str(acq_id) for acq_id in excluded)
-        leaving = (
-            f"excluding acquisitions {listed}"
-            if listed
-            else "keeping every acquisition"
-        )
-
-        if not self.context.confirm(
-            "Finished raw check",
-            f"Finish the raw check of {row['path']}, {leaving}?",
-            "Finish",
-            parent=window,
-        ):
-            return
-
-        # The reload after it moves the window on to the tests, once open
-        def checked():
-            self.context.status.emit(
-                f"Raw check of {row['path']} done"
-                + (f" ({len(excluded)} excluded)" if excluded else "")
-            )
-
-        self._claim(row, "raw", checked, window, excluded=sorted(set(excluded)))
-
-    def _pick(self, key: str, run: str, aside: list[str] = ()) -> None:
-        """
-        Once confirmed, claim the pick of test `run` to correct every
-        acquisition of the experiment with tests in `key`, with the runs set
-        `aside`, first to last (the cluster records it with
-        `cluster.pick_candidate`).
-        """
-        window = self.windows.get(key)
-        rows = self.experiments[self.experiments["folder"] == key]
-
-        if window is None or rows.empty:
-            return
-
-        row = rows.iloc[0]
-        found = [r for r in row["finished"] if r.name == run]
-
-        if not found:
-            return
-
-        folder = found[0].folder
-
-        def warn(text: str) -> None:
-            box = QMessageBox(
-                QMessageBox.Icon.Warning, "Pick candidate", text, parent=window
-            )
-            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            box.open()
-
-        if row["correcting"]:
-            warn(
-                f"The last motion correction of every acquisition of {row['path']} "
-                "has not finished yet; pick again once it has."
-            )
-            return
-
-        if not self.context.confirm(
-            "Pick candidate",
-            f"Are you sure you want to pick {run}?\n\nEvery acquisition the raw "
-            "check kept is corrected with it, replacing any corrected files.",
-            "Pick",
-            parent=window,
-        ):
-            return
-
-        def picked():
-            self.context.status.emit(
-                f"{row['path']} will be corrected with {run} at the next cluster run"
-            )
-            box = QMessageBox(
-                QMessageBox.Icon.Information,
-                "Pick candidate",
-                f"Sent to the cluster: {row['path']}, corrected with "
-                f"{run}'s settings.\n\nCheck back later for the final check.",
-                parent=window,
-            )
-            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            box.open()
-
-        self._claim(
-            row,
-            "pick",
-            picked,
-            window,
-            run=run,
-            folder=Path(folder).relative_to(self.main_folder).as_posix(),
-            set_aside=list(aside),
-        )
-
-    def _claim(self, row, step: str, done, window=None, **details) -> None:
-        """
-        Claim `step` of the experiment in `row` (`odyn.claims`) for the user,
-        with `details` for the cluster to record it, then `done()`. Someone
-        else claiming it first is said over `window`.
-        """
-        main, project = self.main_folder, self.context.worker.project
-        user = self.context.user or get_user()
-        group_id = int(row["group_id"])
-
-        def make():
-            try:
-                claim(main, project, group_id, step, user, **details)
-            except ClaimTaken as taken:
-                return str(taken)
-
-            return None
-
-        def made(taken):
-            if taken is not None:
-                box = QMessageBox(
-                    QMessageBox.Icon.Warning,
-                    STEPS[step].capitalize(),
-                    f"The {STEPS[step]} of {row['path']}: {taken}, and the "
-                    "cluster has not recorded it yet.",
-                    parent=window or self,
-                )
-                box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-                box.open()
-                return
-
-            done()
-            self.reload()
-
-        self._background(make, made)
 
     def _picked(self) -> list[tuple[str, pd.Series]]:
         """The selected experiments, as `(what to call it, row)`, in view order."""
