@@ -69,6 +69,7 @@ EXPERIMENT_HIDDEN = [
     "folder",
     "folders",
     "bytes",
+    "missing",
     "finished",
     "checked",
     "excluded",
@@ -102,7 +103,7 @@ SEGMENTATION_HIDDEN = [
 # `TESTS_STEP`, `FINAL_STEP`), which names its draft
 DRAFT_STEPS = ("raw", "pick", "approve")
 
-# An experiment some of whose files are downloaded (see `cache.state`)
+# An experiment some of whose files are downloaded (see `cache.compare`)
 PARTLY = "partly"
 TO_DOWNLOAD = (cache.NOT_HERE, PARTLY, cache.NEWER)
 
@@ -207,7 +208,8 @@ def my_experiments(
     copy`: "no", "yes", "partly" or "newer on server") and how much
     downloading them copies (`size`). Hidden:
     - `folder`, where its tests are; `folders`, those with files to download
-    (its own, `raw/`, `full/` and each finished run's); `bytes`, their size
+    (its own, `raw/`, `full/` and each finished run's); `bytes`, their size;
+    `missing`, what a download would copy of it
     - `finished`, its finished test runs (as `Run`s, with folders on the
     share), the rigid run first; `stopped`, its jobs to run again
     - `checked`, whether its raw check is done, and `excluded`, the
@@ -254,7 +256,10 @@ def my_experiments(
         candidates += [run.folder for run in finished]
         folders = [folder for folder in candidates if listing.files(folder)]
         size = sum(remote_size(folder, listing) for folder in folders)
-        here = {cache.state(main_folder, folder, base, listing) for folder in folders}
+        compared = [
+            cache.compare(main_folder, folder, base, listing) for folder in folders
+        ]
+        here = {state for state, _ in compared}
 
         if not here:
             local = ""
@@ -280,6 +285,7 @@ def my_experiments(
                 "folder": str(top),
                 "folders": [str(folder) for folder in folders],
                 "bytes": size,
+                "missing": sum(missing for _, missing in compared),
                 "finished": finished,
                 "checked": bool(check),
                 "excluded": list(check.get("excluded") or []),
@@ -367,6 +373,19 @@ def segmentation_rows(
         )
 
     return pd.DataFrame(rows, columns=[*SEGMENTATION_COLUMNS, *SEGMENTATION_HIDDEN])
+
+
+def files_here(row: pd.Series) -> str:
+    """Whether the files of an experiment are on this computer, in words."""
+    total, missing = (cache.human_size(row[name]) for name in ("bytes", "missing"))
+
+    return {
+        "": "",
+        cache.NOT_HERE: f"no, {total}",
+        cache.HERE: f"yes, {total}",
+        PARTLY: f"partly, {missing} missing",
+        cache.NEWER: f"newer on server, {missing}",
+    }[row["local copy"]]
 
 
 def _value(value):

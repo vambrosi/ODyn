@@ -214,6 +214,9 @@ QLabel#heading {{
 QPushButton#small {{
     padding: 5px 10px;
 }}
+QPushButton#icon {{
+    padding: 4px;
+}}
 QPushButton::menu-indicator {{
     image: none;
     width: 0px;

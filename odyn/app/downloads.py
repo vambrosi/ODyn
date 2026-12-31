@@ -1,15 +1,18 @@
 """
 Downloading the files of experiments to this computer (`cache`), off the main
-thread.
+thread, and the line that says how far it is.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QElapsedTimer, QThread, Signal
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QWidget
 
 from . import cache
+from .offers import Offer, Offers
 
 # How often a download says how far it is (ms), and what it says when stopped
 REPORT_MS = 250
@@ -114,3 +117,40 @@ def _duration(seconds: float) -> str:
     hours, minutes = divmod(round(seconds / 60), 60)
 
     return f"{hours} h {minutes} min"
+
+
+class DownloadLine(QWidget):
+    """
+    How far a download is, with a button to `stop` it. It shows while there is
+    one, from `show_progress` until it is hidden.
+    """
+
+    def __init__(self, stop: Callable[[], None], parent=None):
+        super().__init__(parent)
+        self.stop = stop
+        self.text = QLabel()
+        self.text.setMinimumWidth(1)  # cut in a narrow window, not widening it
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedWidth(120)
+        self.cancel = Offers()
+        tip = "Stop the download (what was copied stays)"
+        self.cancel.show_offers([Offer("closed", tip, self._stop, "Cancel")])
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 0, 0, 0)
+
+        for widget in (self.text, self.bar, self.cancel):
+            row.addWidget(widget)
+
+        self.hide()
+
+    def show_progress(self, done: int, text: str) -> None:
+        """How far it is, of 1000 and in words."""
+        self.bar.setValue(done)
+        self.text.setText(text)
+        self.show()
+
+    def _stop(self) -> None:
+        self.stop()
+        self.text.setText("Stopping the download...")

@@ -15,6 +15,7 @@ from odyn.steps import (
     SEGMENTATION,
     STEPS,
     Job,
+    at_steps,
     claim_status,
     in_order,
     progress,
@@ -145,6 +146,26 @@ def test_the_segmentation_goes_step_by_step():
     assert now() == "ready to curate"
     summary["picks"] = {"1": {"call_id": 19}}
     assert now() == "motion correction checked again"
+
+
+def test_an_experiment_can_be_at_several_steps():
+    def at(**states):
+        """Where it is with these `states`, and every other step done."""
+        done = {step.name: "done" for step in STEPS}
+
+        return at_steps(done | states)
+
+    after = {"final": "closed", "approve": "closed"}
+    assert at() == []
+    assert at(raw="open", sweep="running", pick="closed", **after) == ["raw", "sweep"]
+    assert at(sync="stopped", final="stopped", approve="closed") == ["sync", "final"]
+
+    # A sync file never processed keeps no other step waiting
+    assert at(sync="running", checked="open") == ["checked"]
+
+    # Approved, it needs no raw check anymore
+    assert at(raw="open") == []
+    assert at(raw="open", approve="open") == ["raw", "approve"]
 
 
 def test_a_decision_shows_until_the_cluster_records_it():

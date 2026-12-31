@@ -1627,7 +1627,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     assert qc.experiments["local copy"].tolist() == ["yes"]
-    assert not qc.download_bar.isVisibleTo(qc)  # only while downloading
+    assert window.download.isHidden()  # only while downloading
     assert window.cache_label.text() != "Local cache: 0 B"
     local = window.context.cache_base / "cache"
     assert len(list(local.rglob("*.avi"))) == 3
@@ -2305,6 +2305,94 @@ def test_the_experiments_page_says_what_the_qc_view_does(window, tmp_path, monke
     settle(window.context)
     [one] = page.progress.values()
     assert one.status == window.qc.experiments["status"].iloc[0]
+
+
+def test_the_card_offers_what_can_be_done_at_each_step(window, tmp_path, monkeypatch):
+    import gc
+    import json
+
+    from odyn.cluster import cluster_folder, pending_requests
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    main = tmp_path / "data"
+    db, group_id = a_tested_experiment(main)
+    top = db.groups[group_id].mcor_test_folder()
+    del db
+    gc.collect()
+    a_video(top / "full" / "G_e1_raw.avi")
+    stopped = cluster_folder(main) / "mcor" / str(group_id) / "sweep-2.json"
+    content = json.loads(stopped.read_text())
+    content["runs"][0]["state"] = "timeout"
+    stopped.write_text(json.dumps(content))
+    asked = []
+    monkeypatch.setattr(
+        window.context, "confirm", lambda _, text, *more, **by: asked.append(text) or 1
+    )
+
+    page, board = window.experiments, window.board
+    window.show_page(page)
+    board.reload()
+    settle(window.context)
+    page.table.setCurrentItem(page.table.topLevelItem(0).child(0))
+    settle(window.context)
+    steps = page.card.progress
+
+    def offered() -> dict[str, list[str]]:
+        """The words of the buttons shown, or what the ones with an icon do."""
+        return {
+            name: [button.text() or button.statusTip() for button in one.buttons]
+            for name, one in steps.offers.items()
+            if not one.isHidden()
+        }
+
+    def do(step: str, n: int = 0) -> None:
+        steps.offers[step].buttons[n].click()
+
+    # Nothing here yet: to download. A run of the tests stopped, others did not
+    sync = "Process its sync file again, at the next run of the cluster"
+    again = "Run s128_o64_d6 again, at the next run of the cluster"
+    assert offered() == {"sync": [sync], "raw": ["Download"], "sweep": [again]}
+    assert steps.files.isHidden()
+    size = steps.offers["raw"].buttons[0].statusTip()
+    assert size.startswith("Download ") and size.endswith("B to this computer")
+
+    # One download at a time, in the bottom bar
+    do("raw")
+    assert offered() == {"sync": [sync], "sweep": [again]}
+    assert window.download.isVisible()
+    wait_until(lambda: board.downloads is None)
+    settle(window.context)
+    assert not window.download.isVisible()
+    assert offered()["raw"] == ["Open"] and len(offered()["files"]) == 2
+    assert steps.rows["files"][1].text().startswith("yes, ")
+
+    do("raw")
+    [mcor] = board.windows.values()
+    assert mcor.raw_action.isChecked()
+
+    # What changed on the server can be downloaded beside it
+    a_video(top / "full" / "G_e1_raw.avi", frames=6)
+    board.reload()
+    settle(window.context)
+    [first, second] = offered()["raw"]
+    assert first == "Open" and second.startswith("Download ")
+    assert steps.rows["files"][1].text().startswith("newer on server, ")
+
+    # Deleted here: its window goes too
+    do("files", 1)
+    settle(window.context)
+    assert board.windows == {} and offered()["raw"] == ["Download"]
+    assert steps.files.isHidden() and (top / "full" / "G_e1_raw.avi").is_file()
+
+    # The run that stopped, once, and the sync file
+    do("sweep")
+    wait_until(lambda: not board.jobs)
+    settle(window.context)
+    assert asked == ["Run again the stopped jobs of 20260304/m1/e1: s128_o64_d6?"]
+    assert "sweep" not in offered()
+    do("sync")
+    settle(window.context)
+    assert len(pending_requests(main)) == 1
 
 
 def test_closing_stops_for_what_was_typed(window, monkeypatch):

@@ -224,6 +224,28 @@ def progress(records: Mapping[str, Sequence[Mapping]]) -> dict[str, str]:
     return states
 
 
+def at_steps(states: Mapping[str, str]) -> list[str]:
+    """
+    The steps an experiment is at, from the `states` of all: those open for a
+    person, and the jobs that stopped or are running. A part has none once its
+    last step is done. Nor is it at a running job that no step waits for (a sync
+    file may never be processed).
+    """
+    awaited = {name for step in STEPS for name in step.after}
+    last = {step.part: step.name for step in STEPS}
+
+    return [
+        step.name
+        for step in STEPS
+        if states[last[step.part]] != DONE
+        and (
+            states[step.name] in (OPEN, STOPPED)
+            or states[step.name] == RUNNING
+            and step.name in awaited
+        )
+    ]
+
+
 def _newer(record: Mapping, than: Mapping) -> bool:
     """Whether `record` came after `than`, or is about the same call."""
     if "since" in record:

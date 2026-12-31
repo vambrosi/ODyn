@@ -23,9 +23,11 @@ from __future__ import annotations
 import os
 import re
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from html import escape
 from pathlib import Path
 
@@ -35,13 +37,15 @@ from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from ..browse import Pipeline, pipelines
+from ..browse import Pipeline, pipelines, waiting
 from ..claims import STEPS, ClaimTaken, claim, pending_claims
-from ..cluster import send_request
+from ..cluster import FINAL_STEP, PREPARE_STEP, SWEEP_STEP, send_request
 from ..drafts.submissions import add_now, submit_again, take_back
+from ..groups import FULL_FOLDER
 from ..qc import COLUMNS, MISSING_COLUMNS, qc_path, qc_summary, read_qc_summary
 from ..segmentation import Curated, curated_name, group_files
 from ..shared import atomic_write
+from ..steps import RUNNING
 from ..utils import get_user
 from . import cache
 from .context import Context
@@ -56,6 +60,7 @@ from .downloads import CANCELLED, Downloads
 from .mcor_window import DRAFT_VERSION as CHECK_DRAFT_VERSION
 from .mcor_window import McorWindow
 from .notes import keep_note, read_notes
+from .offers import FILES, Offer
 from .qc_rows import (
     DRAFT_STEPS,
     EXPERIMENT_COLUMNS,
@@ -64,6 +69,7 @@ from .qc_rows import (
     SEGMENTATION_COLUMNS,
     SEGMENTATION_HIDDEN,
     TO_DOWNLOAD,
+    files_here,
     left_out,
     my_queue,
     qc_view,
@@ -71,6 +77,8 @@ from .qc_rows import (
     window_status,
 )
 from .qc_window import QcWindow
+
+NEXT_RUN = ", at the next run of the cluster"
 
 
 class _Job(QThread):
@@ -98,8 +106,9 @@ class QcBoard(QObject):
     of its group. It is recorded as done by the current user, whoever added the
     experiment.
 
-    - `loaded` fires once the rows were read again, and `building` with what to
-    say while they are worked out here, which is slow;
+    - `loaded` fires once the rows were read again, or what can be done with
+    them changed, and `building` with what to say while they are worked out
+    here, which is slow;
     - `downloading` says how far a download is, of 1000 and in words, and
     `downloaded` fires as it ends;
     - `restored` gives the path of a draft taken back from the cluster, now
@@ -297,8 +306,99 @@ class QcBoard(QObject):
             self.downloads.wait()
 
     # ----------------------------------------------------------------------- #
+    # What can be done
+    # ----------------------------------------------------------------------- #
+
+    def offers(self, path: str) -> dict[str, list[Offer]]:
+        """
+        What can be done now with the experiment in `path`, by the step it is
+        for, and with its files on this computer (`FILES`). A step to do has a
+        word on its first button.
+        """
+        found: dict[str, list[Offer]] = defaultdict(list)
+
+        if path not in self.pipelines:
+            return found
+
+        pipeline = self.pipelines[path]
+        group_id, exp_id = pipeline.group_id, pipeline.exp_id
+        to_do = [one.step for one in waiting(pipeline) if one.state != RUNNING]
+
+        def offer(step: str, icon: str, tip: str, do: Callable, word: str = "") -> None:
+            text = word if step in to_do and not found[step] else ""
+            found[step].append(Offer(icon, tip, do, text))
+
+        if exp_id is not None:
+            tip = f"Process its sync file again{NEXT_RUN}"
+            again = partial(self.rerun_sync, exp_id, path)
+            offer("sync", "again", tip, again, "Run again")
+
+        if group_id is None:
+            return found
+
+        row = self.experiments.loc[group_id]
+        here = row["local copy"] not in (cache.NOT_HERE, "")
+
+        # Its windows. The first opens from this computer only, so a slow share
+        # is never played from, and once there is something to see
+        step = DRAFT_STEPS[int(row["at"])]
+        ready = (
+            row["finished"] or str(Path(row["folder"]) / FULL_FOLDER) in row["folders"]
+        )
+
+        if here and ready:
+            tip = "Open its raw check, tests and final check"
+            offer(step, "window", tip, lambda: self.open_checks(group_id), "Open")
+
+        if row["local copy"] in TO_DOWNLOAD and self.downloads is None:
+            tip = f"Download {cache.human_size(row['missing'])} to this computer"
+            offer(step, "download", tip, lambda: self.download([group_id]), "Download")
+
+        if group_id in self.segmentation.index:
+            rois = self.segmentation.loc[group_id]
+
+            if rois["curatable"]:
+                step = "checked" if rois["traced"] else "rois"
+                tip = "Open its ROIs and their traces"
+                offer(step, "window", tip, lambda: self.curate(group_id), "Open")
+
+        # Its jobs, unless they are about to run again
+        jobs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+
+        for job, run in row["stopped"]:
+            step = job if job in (PREPARE_STEP, FINAL_STEP) else SWEEP_STEP
+            jobs[step].append((job, run))
+
+        if pipeline.claimed.get("again", {"failed": "none"}).get("failed"):
+            for step, stopped in jobs.items():
+                names = ", ".join(run for _, run in stopped)
+                tip = f"Run {names} again{NEXT_RUN}"
+                again = partial(self.run_again, group_id, stopped)
+                offer(step, "again", tip, again, "Run again")
+
+        # Its files
+        if here and self.downloads is None:
+            tip = "Open the folder of its files on this computer"
+            offer(FILES, "folder", tip, lambda: self.show_folder(group_id))
+            tip = f"Delete its files from this computer, not the server ({row['size']})"
+            offer(FILES, "remove", tip, lambda: self.delete_local([group_id]))
+
+        return found
+
+    # ----------------------------------------------------------------------- #
     # The copies on this computer
     # ----------------------------------------------------------------------- #
+
+    def files(self, path: str) -> str:
+        """What the experiment in `path` has here, blank for nothing."""
+        group_id = self.pipelines[path].group_id if path in self.pipelines else None
+
+        if group_id is None:
+            return ""
+
+        row = self.experiments.loc[group_id]
+
+        return "" if row["local copy"] == cache.NOT_HERE else files_here(row)
 
     def _local(self, row: pd.Series) -> Path:
         return cache.local_folder(
@@ -337,6 +437,7 @@ class QcBoard(QObject):
         self.downloads.done.connect(self._downloaded)
         self.downloading.emit(0, "Looking at what to download...")
         self.downloads.start()
+        self.loaded.emit()  # no other can start
 
     def _download_progress(self, done: int, total: int, text: str) -> None:
         self.downloading.emit(int(1000 * done / total) if total else 1000, text)
@@ -733,10 +834,13 @@ class QcBoard(QObject):
             excluded=list(excluded),
         )
 
-    def run_again(self, group_id: int) -> None:
-        """Run the stopped jobs of an experiment again (`Group.run_again`)."""
+    def run_again(self, group_id: int, stopped: list[tuple[str, str]]) -> None:
+        """
+        Run some of the `stopped` jobs of an experiment again
+        (`Group.run_again`).
+        """
         row = self.experiments.loc[group_id]
-        listed = ", ".join(name for _, name in row["stopped"])
+        listed = ", ".join(name for _, name in stopped)
         self._decide(
             "again",
             row,
@@ -745,7 +849,7 @@ class QcBoard(QObject):
             f"Run again the stopped jobs of {row['path']}: {listed}?",
             "Run again",
             lambda: f"{row['path']}: {listed} will run again at the cluster's next run",
-            runs=[job for job, _ in row["stopped"]],
+            runs=[job for job, _ in stopped],
         )
 
     def _submit_rois(

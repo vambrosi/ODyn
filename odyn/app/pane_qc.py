@@ -34,7 +34,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
     QTableView,
     QTabWidget,
@@ -214,22 +213,6 @@ class QcPane(QWidget):
         )
         self.segmentation_view.doubleClicked.connect(self._curate)
 
-        # How far a download is, under the table, while there is one
-        self.download_bar = QProgressBar()
-        self.download_bar.setRange(0, 1000)
-        self.download_bar.setTextVisible(False)
-        self.download_text = QLabel("")
-        self.cancel_download = QPushButton("Cancel")
-        self.cancel_download.setStatusTip("Stop the download (what was copied stays)")
-        self.cancel_download.clicked.connect(self._cancel_download)
-        board.downloading.connect(self._downloading)
-        board.downloaded.connect(lambda: self._show_download(False))
-        progress = QHBoxLayout()
-        progress.addWidget(self.download_text, stretch=1)
-        progress.addWidget(self.download_bar, stretch=1)
-        progress.addWidget(self.cancel_download)
-        self.tests_view.parentWidget().layout().insertLayout(1, progress)
-        self._show_download(False)
         self.tests_view.doubleClicked.connect(self._check)
 
         for view in (
@@ -525,7 +508,7 @@ class QcPane(QWidget):
 
     def _run_again(self) -> None:
         [(_, row)] = self._picked()
-        self.board.run_again(int(row["group_id"]))
+        self.board.run_again(int(row["group_id"]), row["stopped"])
 
     def _picked(self) -> list[tuple[str, pd.Series]]:
         """The experiments selected (what to call each, and its row), in order."""
@@ -550,22 +533,6 @@ class QcPane(QWidget):
 
     def _download(self, picked: list[tuple[str, pd.Series]]) -> None:
         self.board.download([int(row["group_id"]) for _, row in picked])
-
-    def _downloading(self, done: int, text: str) -> None:
-        """How far a download is, of 1000 and in words."""
-        self.download_bar.setValue(done)
-        self.download_text.setText(text)
-        self._show_download(True)
-
-    def _show_download(self, shown: bool) -> None:
-        for widget in (self.download_bar, self.download_text, self.cancel_download):
-            widget.setVisible(shown)
-
-        self._enable()
-
-    def _cancel_download(self) -> None:
-        self.board.cancel_download()
-        self.download_text.setText("Stopping the download...")
 
     def _delete_local(self) -> None:
         self.board.delete_local([int(row["group_id"]) for _, row in self._picked()])

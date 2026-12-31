@@ -55,6 +55,7 @@ from .filters import Filters
 from .grouped import GroupedTable, Heading, Mark, Row
 from .models import blank, show
 from .pane_registry import TableAndForm
+from .qc_board import QcBoard
 from .style import COMBO_EXTRA_PX, text_color
 from .symbols import colored_icon
 
@@ -160,14 +161,13 @@ class ExperimentsPane(QWidget):
     and is only let go of when asked (`let_go`).
     """
 
-    progress_wanted = Signal()  # answered with `show_view`
     mouse_wanted = Signal(int)
     panel_wanted = Signal(str)
     counted = Signal(str)  # how many recordings the table has, in words
 
-    def __init__(self, context: Context, parent=None):
+    def __init__(self, context: Context, board: QcBoard, parent=None):
         super().__init__(parent)
-        self.context = context
+        self.context, self.board = context, board
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
         self.fields: dict[str, list[Field]] = {}
         self.progress: dict[str, Pipeline] = {}  # by path
@@ -225,6 +225,7 @@ class ExperimentsPane(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(ListAndCard(left, self.card, self.card.buttons))
         context.changed.connect(lambda: self.isVisible() and self.reload())
+        board.loaded.connect(lambda: self.show_view(board.pipelines, board.summary))
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self.refresh()
@@ -236,7 +237,7 @@ class ExperimentsPane(QWidget):
         this is one look at the database file, and one at the QC view.
         """
         self.reload()
-        self.progress_wanted.emit()
+        self.board.reload(build=False)
 
     def reload(self) -> None:
         def load(db):
@@ -297,7 +298,8 @@ class ExperimentsPane(QWidget):
             said[name] = link(target, said[name]) if said[name] else ""
 
         self.card.show_known(said | self._around(key))
-        self.card.show_progress(self._pipeline(key))
+        offers, files = self.board.offers(row["path"]), self.board.files(row["path"])
+        self.card.show_progress(self._pipeline(key), offers, files)
 
     def _around(self, key: tuple[str, int]) -> dict[str, str]:
         """

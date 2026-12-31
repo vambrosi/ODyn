@@ -36,9 +36,11 @@ from .steps import (
     REFUSED,
     RUNNING,
     SEGMENTATION,
+    STEPS,
     STOPPED,
     Decision,
     Step,
+    at_steps,
     claim_status,
     progress,
     status,
@@ -153,7 +155,7 @@ def objective(row: Mapping[str, Any]) -> str:
 
 
 def _rounded(column: str, digits: int) -> Said:
-    return lambda row: round(row[column], digits)
+    return lambda row: None if pd.isna(row[column]) else round(row[column], digits)
 
 
 # What a row of `recordings` has besides its annotations and its group: every
@@ -347,12 +349,14 @@ NOT_YET = {OPEN: "to do", RUNNING: "running", STOPPED: "stopped"}
 
 class Pipeline(NamedTuple):
     """
-    How far the pipeline is on an experiment: the `status` in the part it is at,
-    and in all `parts` (none before the part is reached), the `states` of its
-    steps (`steps.progress`), their last `records`, and the decisions `claimed`
-    and not recorded yet, by name.
+    How far the pipeline is on an experiment, `exp_id` in the group `group_id`:
+    the `status` in the part it is at, and in all `parts` (none before the part
+    is reached), the `states` of its steps (`steps.progress`), their last
+    `records`, and the decisions `claimed` and not recorded yet, by name.
     """
 
+    exp_id: None | int
+    group_id: None | int  # none before its first job
     status: str
     parts: dict[str, str]
     states: dict[str, str]
@@ -364,33 +368,91 @@ def pipelines(
     summary: dict, claimed: None | dict[tuple[int, str], dict] = None
 ) -> dict[str, Pipeline]:
     """
-    The `Pipeline` of each experiment with a job, by its path, from the QC view
-    `summary` (`qc.read_qc_summary`) and the decisions `claimed`
+    The `Pipeline` of each experiment, by its path, from the QC view `summary`
+    (`qc.read_qc_summary`) and the decisions `claimed`
     (`claims.pending_claims`).
     """
-    added = {one["path"]: one for one in summary["recordings"]}
+    added = {
+        one["path"]: one for one in summary["recordings"] if one.get("kind") != ZSTACK
+    }
     tests = pd.DataFrame(summary["tests"])
     found: dict[str, Pipeline] = {}
 
     for group_id, jobs in tests.groupby("group_id") if len(tests) else ():
         decided = claims_of(int(group_id), claimed)
         known = step_records(summary, int(group_id), jobs, decided)
-        run = known["pick"][0].get("run", "") if known["pick"] else ""
 
         for path in jobs["path"].iloc[0].split(", "):
-            records = known | _recorded(added.get(path, {}))
-            states = progress(records)
-            reached = [RECORDING, MCOR]
-            reached += [SEGMENTATION] if states["approve"] == DONE else []
-            parts = {
-                part: claim_status(part, decided) or status(part, states, run)
-                for part in reached
-            }
-            said = parts[reached[-1]]
-            parts = {SEGMENTATION: ""} | parts
-            found.setdefault(path, Pipeline(said, parts, states, records, decided))
+            one = added.get(path, {})
+            found.setdefault(path, _pipeline(one, int(group_id), known, decided))
+
+    # Those with no job yet
+    left = {path: one for path, one in added.items() if path not in found}
+
+    return found | {path: _pipeline(one, None, {}, {}) for path, one in left.items()}
+
+
+def _pipeline(
+    added: Mapping[str, Any],
+    group_id: None | int,
+    known: Mapping[str, list[dict]],
+    decided: dict[str, dict],
+) -> Pipeline:
+    """
+    The pipeline of an experiment, from its row of `qc.my_recordings`, and what
+    is `known` of the steps of its group (`qc.step_records`).
+    """
+    records = {step.name: known.get(step.name, []) for step in STEPS}
+    records |= _recorded(added)
+    states = progress(records)
+    run = records["pick"][0].get("run", "") if records["pick"] else ""
+    reached = [RECORDING, MCOR]
+    reached += [SEGMENTATION] if states["approve"] == DONE else []
+    parts = {
+        part: claim_status(part, decided) or status(part, states, run)
+        for part in reached
+    }
+    said = parts[reached[-1]]
+    parts = {SEGMENTATION: ""} | parts
+
+    return Pipeline(added.get("id"), group_id, said, parts, states, records, decided)
+
+
+class Waiting(NamedTuple):
+    """
+    A `step` that an experiment is at, and its `state`: open for a person,
+    stopped, or running, which goes for a decision that the cluster has not
+    recorded yet too. What it waits for is `said` when a claim tells.
+    """
+
+    step: str
+    state: str
+    said: str = ""
+
+
+def waiting(pipeline: Pipeline) -> list[Waiting]:
+    """What an experiment waits for, in the order of the steps (`at_steps`)."""
+    steps = {step.name: step for step in STEPS}
+    found = []
+
+    for name in at_steps(pipeline.states):
+        state = pipeline.states[name]
+        claim = "again" if state == STOPPED else _claim(steps[name])
+        one = pipeline.claimed.get(claim)
+
+        if one is None or state == RUNNING:
+            found.append(Waiting(name, state))
+        elif one.get("failed"):
+            found.append(Waiting(name, state, REFUSED[claim].format(**one)))
+        else:
+            found.append(Waiting(name, RUNNING, CLAIMED[claim].format(**one)))
 
     return found
+
+
+def _claim(step: Step) -> str:
+    """The name of the claims of a decision, blank for a job."""
+    return (step.claim or step.name) if isinstance(step, Decision) else ""
 
 
 def _recorded(added: Mapping[str, Any]) -> dict[str, list[dict]]:
@@ -412,7 +474,7 @@ def step_note(step: Step, pipeline: Pipeline) -> tuple[str, bool]:
     step before it done again.
     """
     name, state, records = step.name, pipeline.states[step.name], pipeline.records
-    claim = (step.claim or name) if isinstance(step, Decision) else ""
+    claim = _claim(step)
     waiting = pipeline.claimed.get(claim)
 
     if waiting is not None and claim in CLAIMED:

@@ -112,6 +112,11 @@ GLYPHS = {
     "step-stopped": ("close", "", "!"),
     "step-closed": ("remove", "", "-"),
     "step-old": ("history", "", "<"),
+    # What can be done at a step
+    "window": ("open_in_new", "", ">"),
+    "download": ("download", "", "v"),
+    "again": ("replay", "", "<"),
+    "folder": ("folder_open", "", "o"),
     "qc": ("fact_check", "", "q"),
     "add-session": ("calendar_today", "add_circle", "+s"),
     "add-experiment": ("science", "add_circle", "+e"),

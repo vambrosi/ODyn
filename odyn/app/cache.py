@@ -46,7 +46,7 @@ DRAFT_DELAY_MS = 500
 # How much a download copies at a time, between two progress reports
 CHUNK_BYTES = 4 * 1024 * 1024
 
-# What `state` says of a test
+# What `compare` says of a test
 NOT_HERE = "no"
 HERE = "yes"
 NEWER = "newer on server"
@@ -92,28 +92,28 @@ def _same_stat(theirs: tuple[int, float], ours: None | tuple[int, float]) -> boo
     )
 
 
-def state(
+def compare(
     main_folder: str | Path,
     folder: str | Path,
     base=None,
     listing: None | Listing = None,
-) -> str:
+) -> tuple[str, int]:
     """
     Whether test `folder` is here: `"no"` (not downloaded, or nothing to
     download yet), `"yes"`, or `"newer on server"` (a file there changed or
-    was added since).
+    was added since). And how many bytes a download would copy.
     """
     files = (listing or Listing()).files(folder)
     here = _scan(local_folder(main_folder, folder, base))  # this disk: cheap
+    missing = [
+        stat[0] for name, stat in files.items() if not _same_stat(stat, here.get(name))
+    ]
 
     # The folder can be there for the runs inside it, without this test's files
-    if not files or not any(name in here for name in files):
-        return NOT_HERE
+    if not any(name in here for name in files):
+        return NOT_HERE, sum(missing)
 
-    if all(_same_stat(stat, here.get(name)) for name, stat in files.items()):
-        return HERE
-
-    return NEWER
+    return NEWER if missing else HERE, sum(missing)
 
 
 def pending(main_folder: str | Path, folder: str | Path, base=None) -> list[Path]:
@@ -158,7 +158,7 @@ def download(
         with atomic_write(target) as partial:
             _copy(path, partial, copied)
 
-            # The time only, which `state` reads. Not `copy2`: it also copies
+            # The time only, which `compare` reads. Not `copy2`: it also copies
             # the file flags, and macOS refuses a user the flags a network
             # share sets ("Operation not permitted")
             times = path.stat()

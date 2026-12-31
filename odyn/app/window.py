@@ -38,6 +38,7 @@ from .bars import button, foot, line, side_bar
 from .cache import cache_folder, cache_size, human_size
 from .context import Context
 from ..drafts.draft import FOLDER_OF, Draft, drafts_folder
+from .downloads import DownloadLine
 from .forms import WheelGuard
 from .guide import Guide
 from .pane_experiments import ExperimentsPane
@@ -162,7 +163,7 @@ class MainWindow(QMainWindow):
 
         self.board = QcBoard(self.context)
         self.users = UsersPane(self.context)
-        self.experiments = ExperimentsPane(self.context)
+        self.experiments = ExperimentsPane(self.context, self.board)
         self.mice = MicePane(self.context)
         self.odors = OdorsPane(self.context)
         self.panels = PanelsPane(self.context)
@@ -269,6 +270,10 @@ class MainWindow(QMainWindow):
         self.selection = QLabel()
         self.selection.setObjectName("selection")
         bar.addPermanentWidget(self.selection)
+        self.download = DownloadLine(self.board.cancel_download)
+        self.board.downloading.connect(self.download.show_progress)
+        self.board.downloaded.connect(self.download.hide)
+        bar.addPermanentWidget(self.download)
         self.cache_label = ClickLabel()
         self.cache_label.setContentsMargins(16, 0, 0, 0)
         self.cache_label.setStatusTip(
@@ -311,10 +316,6 @@ class MainWindow(QMainWindow):
         self.sessions.listed.connect(self._refresh_undo)
         self.sessions.reported.connect(lambda text: self.panel.show_text("Check", text))
         self.board.restored.connect(self._restored)
-        self.board.loaded.connect(
-            lambda: self.experiments.show_view(self.board.pipelines, self.board.summary)
-        )
-        self.experiments.progress_wanted.connect(lambda: self.board.reload(build=False))
         self.experiments.mouse_wanted.connect(self._show_mouse)
         self.experiments.panel_wanted.connect(self._show_panel)
         self.sessions.part_added.connect(

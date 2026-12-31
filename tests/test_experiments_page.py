@@ -36,6 +36,7 @@ from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
 from odyn.app.pane_session import TIMING_KEYS  # noqa: E402
+from odyn.app.qc_board import QcBoard  # noqa: E402
 from odyn.app.style import window_stylesheet  # noqa: E402
 from odyn.app.worker import DatabaseWorker  # noqa: E402
 from odyn.browse import pipelines  # noqa: E402
@@ -77,7 +78,7 @@ def page(app, tmp_path):
     worker.start()
     wait_until(lambda: opened)
     context = Context(worker, tmp_path, tmp_path / "drafts")
-    page = ExperimentsPane(context)
+    page = ExperimentsPane(context, QcBoard(context))
     page.counts = []
     page.counted.connect(page.counts.append)
     page.resize(1400, 900)

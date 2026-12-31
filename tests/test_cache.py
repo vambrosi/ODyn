@@ -13,12 +13,12 @@ from odyn.app.cache import (
     NOT_HERE,
     cache_root,
     cache_size,
+    compare,
     delete,
     download,
     human_size,
     local_folder,
     small_files,
-    state,
 )
 
 
@@ -54,7 +54,7 @@ def test_only_a_tests_own_small_files_are_copied(tmp_path):
     assert len(names) == 6
     assert remote_size(folder) == 410
 
-    assert state(main, folder, base) == NOT_HERE
+    assert compare(main, folder, base) == (NOT_HERE, 410)
     heard = []
     local = download(
         main, folder, base, progress=lambda name, n: n or heard.append(name)
@@ -63,7 +63,7 @@ def test_only_a_tests_own_small_files_are_copied(tmp_path):
     assert local == local_folder(main, folder, base)
     assert sorted(path.name for path in local.iterdir()) == sorted(names)
     assert len(heard) == 6
-    assert state(main, folder, base) == HERE
+    assert compare(main, folder, base) == (HERE, 0)
     assert not (local / "s128_o64_d6").exists()  # the run is its own test
 
     # Again: nothing to copy
@@ -93,13 +93,13 @@ def test_a_reload_lists_each_folder_on_the_share_once(tmp_path, monkeypatch):
     listing = Listing()
     assert len(small_files(folder, listing)) == 6
     assert remote_size(folder, listing) == 410
-    assert state(main, folder, base, listing) == HERE
-    assert state(main, folder, base, listing) == HERE
+    assert compare(main, folder, base, listing)[0] == HERE
+    assert compare(main, folder, base, listing)[0] == HERE
     assert listed.count(folder) == 1  # the copy here is listed for each state
 
     # The same answers as asked one by one
     assert small_files(folder) == small_files(folder, Listing())
-    assert state(main, folder, base) == HERE
+    assert compare(main, folder, base)[0] == HERE
 
 
 def test_a_file_changed_on_the_share_is_copied_again(tmp_path):
@@ -110,12 +110,12 @@ def test_a_file_changed_on_the_share_is_copied_again(tmp_path):
     changed = folder / "summary.csv"
     changed.write_bytes(b"z" * 7)
     os.utime(changed, (changed.stat().st_atime, changed.stat().st_mtime + 60))
-    assert state(main, folder, base) == NEWER
+    assert compare(main, folder, base) == (NEWER, 7)
 
     heard = []
     download(main, folder, base, progress=lambda name, n: n or heard.append(name))
     assert heard == ["summary.csv"]
-    assert state(main, folder, base) == HERE
+    assert compare(main, folder, base)[0] == HERE
 
 
 def test_two_main_folders_with_the_same_paths_stay_apart(tmp_path):
@@ -137,8 +137,8 @@ def test_deleting_a_test_keeps_the_runs_inside_it(tmp_path):
     assert cache_size(base) == 510
 
     assert delete(main, folder, base) == 410
-    assert state(main, folder, base) == NOT_HERE
-    assert state(main, run, base) == HERE
+    assert compare(main, folder, base)[0] == NOT_HERE
+    assert compare(main, run, base)[0] == HERE
     assert cache_size(base) == 100
 
     assert delete(main, run, base) == 100
@@ -172,7 +172,7 @@ def test_a_download_copies_no_file_flags(tmp_path, monkeypatch):
 
     local = cache.download(main, test, tmp_path / "base")
     assert (local / "metrics.json").read_text() == "{}"
-    assert cache.state(main, test, tmp_path / "base") == cache.HERE
+    assert cache.compare(main, test, tmp_path / "base")[0] == cache.HERE
 
 
 def test_a_download_tells_its_bytes_and_can_be_stopped(tmp_path, monkeypatch):

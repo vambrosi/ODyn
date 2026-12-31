@@ -298,7 +298,7 @@ def my_tests(
     `Group.run_again` calls it.
     `folder` is where the report is, `bytes` what downloading it copies,
     `experiment_folder` where the experiment's tests are; `local` is left
-    for the app (`cache.state`). `listing` keeps what was seen of each folder
+    for the app (`cache.compare`). `listing` keeps what was seen of each folder
     (see `Listing`).
     """
     listing = listing or Listing()

@@ -7,8 +7,9 @@ the pipeline.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from html import escape
+from types import MappingProxyType
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -48,7 +49,7 @@ from ..browse import (
     written,
 )
 from ..drafts.fields import TEXT, Field
-from ..steps import CLOSED, DONE, OPEN, RUNNING, STEPS, STOPPED
+from ..steps import CLOSED, DONE, MCOR, OPEN, RUNNING, STEPS, STOPPED
 from ..steps import TITLES as STEP_TITLES
 from ..utils import show_day
 from . import style
@@ -57,6 +58,7 @@ from .context import Context
 from .forms import Form
 from .models import blank, show
 from .notes import SMALL_ICON_PX, NoteRow, dim
+from .offers import FILES, Offer, Offers
 from .pane_session import TIMING_KEYS
 from .style import heading, text_style
 from .symbols import colored_icon
@@ -198,7 +200,8 @@ class ReadOnly(QWidget):
 class ProgressList(QWidget):
     """
     The parts of the pipeline, each with its steps: an icon for how far it is,
-    and what is known of it.
+    what is known of it, and buttons for what can be done. Under the motion
+    correction are its files on this computer.
     """
 
     # The icons of a part and of a step in each state, and their color
@@ -215,6 +218,8 @@ class ProgressList(QWidget):
         super().__init__(parent)
         self.parts: dict[str, tuple[QLabel, QLabel]] = {}  # the icon and the status
         self.rows: dict[str, tuple[QLabel, QLabel]] = {}  # the icon and the note
+        self.offers: dict[str, Offers] = {}  # the buttons of a step
+        self.files = QLabel("Files here")
         self.steps: dict[str, QWidget] = {}  # those of a part
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -241,17 +246,36 @@ class ProgressList(QWidget):
             grid.setColumnMinimumWidth(1, 100)
             grid.setColumnStretch(2, 1)
             layout.addWidget(self.steps[part])
-            first_line = Qt.AlignmentFlag.AlignTop  # of a note that wraps
+            named = {one.name: QLabel(STEP_TITLES[one.name]) for one in STEPS}
+            shown = [step.name for step in STEPS if step.part == part]
 
-            for n, step in enumerate(step for step in STEPS if step.part == part):
-                self.rows[step.name] = QLabel(), dim()
-                mark, note = self.rows[step.name]
+            for n, name in enumerate(shown + [FILES] * (part == MCOR)):
+                self.rows[name] = QLabel(), dim()
+                self.offers[name] = Offers()
+                mark, note = self.rows[name]
                 note.setWordWrap(True)
-                grid.addWidget(mark, n, 0, first_line)
-                grid.addWidget(QLabel(STEP_TITLES[step.name]), n, 1, first_line)
-                grid.addWidget(note, n, 2)
+                title = named.get(name, self.files)
 
-    def show_steps(self, pipeline: Pipeline) -> None:
+                for column, widget in enumerate((mark, title, note)):
+                    grid.addWidget(widget, n, column)
+
+                grid.addWidget(self.offers[name], n, 3, Qt.AlignmentFlag.AlignRight)
+
+    def show_steps(
+        self, pipeline: Pipeline, offers: Mapping[str, Sequence[Offer]], files: str
+    ) -> None:
+        """
+        Show how far each step is, what can be done (`offers`, by step), and its
+        `files` on this computer, if it has any.
+        """
+        for name, buttons in self.offers.items():
+            buttons.show_offers(offers.get(name, ()))
+
+        for label in (self.files, *self.rows[FILES]):
+            label.setVisible(bool(files))
+
+        self.rows[FILES][1].setText(files)
+
         for part, labels in self.parts.items():
             states = {}
 
@@ -540,12 +564,17 @@ class Card(QWidget):
         self.metadata.set_values(files | annotated | given("Programs"))
         self.linked.set_values(given("Pupil videos", "Same day", "Other days"))
 
-    def show_progress(self, pipeline: None | Pipeline) -> None:
+    def show_progress(
+        self,
+        pipeline: None | Pipeline,
+        offers: Mapping[str, Sequence[Offer]] = MappingProxyType({}),
+        files: str = "",
+    ) -> None:
         """How far the pipeline is on the experiment, if it has it."""
         self.progress.setVisible(pipeline is not None)
 
         if pipeline is not None:
-            self.progress.show_steps(pipeline)
+            self.progress.show_steps(pipeline, offers, files)
 
     def _type(self, values: dict[str, dict[str, Any]]) -> None:
         """Fill in the notes and the fields of each target."""
