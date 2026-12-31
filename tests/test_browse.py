@@ -14,6 +14,7 @@ from odyn.browse import (
     Pipeline,
     annotation,
     facts,
+    groups,
     linked,
     flagged,
     mice,
@@ -82,6 +83,22 @@ def test_each_recording_has_its_mouse_its_day_and_what_was_written(tmp_path):
     )
     assert notes("zstack", stack) == "left bulb (mouse)"
     assert flagged(row) and not flagged(stack)
+
+
+def test_an_experiment_can_be_in_several_groups(tmp_path):
+    db = some_recordings(tmp_path)
+    both = db.add_group([1, 2]).group_id
+    annotate(db, "group", 1, mcor_note="alone")
+    annotate(db, "group", both, mcor_note="a lot of drift")
+
+    # With the last one it was put in, or any other
+    row = dict(recordings(db).loc[("experiment", 1)])
+    known = groups(db)
+    assert row["group_id"] == both and list(known) == [1, 2, 3, both]
+    assert notes("experiment", row) == "a lot of drift (motion correction)"
+    assert notes("experiment", row | known[1]) == "alone (motion correction)"
+    assert facts("experiment", row | known[1]).endswith("group 1")
+    assert notes("experiment", row | known[2]) == ""
 
 
 def test_an_acquisition_is_called_by_its_tiff(tmp_path):

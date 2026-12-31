@@ -87,7 +87,7 @@ def recordings(db) -> pd.DataFrame:
     ("experiment" or "zstack") and `id`:
     - `mouse_id`, `day`, `name` ("e1", "z-stack", or "z-stack (e1)" for one that
     goes with e1), its `path` from the main folder and its `start`
-    - `session_id`, `group_id` (the first group of an experiment) and `exp_id`
+    - `session_id`, `group_id` (the last group of an experiment) and `exp_id`
     (of a z-stack, the experiment it goes with)
     - what its files say (`objective`, `height_um`, ...), as in
     `db.experiments` and `db.zstacks`
@@ -104,7 +104,7 @@ def recordings(db) -> pd.DataFrame:
     names = "e" + db.experiments["exp_number"].astype(str)
     experiments = db.experiments.assign(
         name=names,
-        group_id=links.groupby("exp_id")["group_id"].min(),
+        group_id=links.groupby("exp_id")["group_id"].max(),
         exp_id=lambda rows: rows.index,
     ).rename(columns={"exp_path": "path", "exp_start": "start"})
     zstacks = db.zstacks.assign(
@@ -132,6 +132,17 @@ def recordings(db) -> pd.DataFrame:
         found = found.join(written_on, on=on, rsuffix=ANNOTATED)
 
     return found.sort_values("start", ascending=False, kind="stable")
+
+
+def groups(db) -> dict[int, dict[str, Any]]:
+    """
+    What each group gives to a row of `recordings`: its `group_id` and what is
+    annotated on it. An experiment can be in several, and has the last there.
+    """
+    rows = _annotations(db, GROUP).add_prefix("group_")
+    rows = rows.reindex(db.group_experiments.index.unique())
+
+    return rows.assign(group_id=rows.index).to_dict("index")
 
 
 # After the name of an annotation called as another column of `recordings`

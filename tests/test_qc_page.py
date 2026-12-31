@@ -24,8 +24,10 @@ except ImportError as error:  # a missing library, not a missing module
 from generate_data import some_recordings  # noqa: E402
 from test_experiments_page import pick, rows_of, settle, shown, wait_until  # noqa: E402
 
+from odyn import Database  # noqa: E402
 from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import Heading  # noqa: E402
+from odyn.app.notes import read_notes  # noqa: E402
 from odyn.app.pane_qc import QcPane  # noqa: E402
 from odyn.app.qc_board import QcBoard  # noqa: E402
 from odyn.app.worker import DatabaseWorker  # noqa: E402
@@ -305,7 +307,7 @@ def test_the_rows_selected_stay_as_the_list_is_read_again(make, view):
     assert page.card.title.text() == "Pick a row in the table"
 
 
-def test_a_group_of_several_experiments_has_one_row(make, view):
+def test_a_group_of_several_experiments_has_one_row(make, view, tmp_path):
     both = f"{E1}, {E2}"
     view(tests=[job(4, both)], raw_checks={})
     page = make()
@@ -318,6 +320,26 @@ def test_a_group_of_several_experiments_has_one_row(make, view):
     pick(page, (both, "raw"))
     assert page.card.key == ("experiment", 1)
     assert page.card.progress.rows["raw"][1].text() == "to do"
+
+    # But for those on its QC, also when the first went through it alone
+    db = Database(tmp_path, user="ana")
+    group_ids = {E1: 1, both: db.add_group([1, 2]).group_id}
+    view(tests=[job(group_id, path) for path, group_id in group_ids.items()])
+    page.refresh()
+    settle(page)
+
+    for path, group_id in group_ids.items():
+        pick(page, (path, "raw"))
+        assert page.card.facts.text().endswith(f"group {group_id}")
+        note = page.card.notes[3]
+        assert (note.title.text(), note.values()) == ("Motion correction", {})
+        note.box.setPlainText(f"drift in {group_id}")
+        page.card.save()
+        settle(page)
+        assert read_notes(db, group_id)[0].text == f"drift in {group_id}"
+
+    said = [row["Notes"] for row in rows_of(page.table) if row["Notes"]]
+    assert said == ["drift in 1 (motion correction)", "drift in 4 (motion correction)"]
 
 
 def test_other_recordings_are_on_the_experiments_page(make):

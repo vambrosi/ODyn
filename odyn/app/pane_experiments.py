@@ -40,6 +40,7 @@ from ..browse import (
     Pipeline,
     annotation,
     flagged,
+    groups,
     linked,
     notes,
     objective,
@@ -179,6 +180,7 @@ class ExperimentsPane(QWidget):
         super().__init__(parent)
         self.context, self.board = context, board
         self.rows: dict[tuple[str, int], dict] = {}  # by kind and id
+        self.groups: dict[int, dict] = {}  # what a row has of each group
         self.listed: dict[Any, dict] = {}  # those in the table, by their key
         self.fields: dict[str, list[Field]] = {}
         self.progress: dict[str, Pipeline] = {}  # by path
@@ -271,13 +273,14 @@ class ExperimentsPane(QWidget):
     def reload(self) -> None:
         def load(db):
             fields = {kind: registry_fields(db, kind) for kind in (*TITLES, GROUP)}
+            rows = recordings(db).reset_index().to_dict("records")
 
-            return recordings(db).reset_index().to_dict("records"), fields
+            return rows, groups(db), fields
 
         self.context.run(load, self._loaded, "experiments", one_lock=True)
 
     def _loaded(self, loaded) -> None:
-        rows, self.fields = loaded
+        rows, self.groups, self.fields = loaded
         self.rows = {(row["kind"], row["id"]): row for row in rows}
         self._list()
         self._show()
@@ -314,7 +317,18 @@ class ExperimentsPane(QWidget):
 
     def _list(self) -> None:
         """Set the rows that the table can have."""
-        self.listed = self.rows
+        self.listed = {
+            key: self._of_group(row, row["path"]) for key, row in self.rows.items()
+        }
+
+    def _of_group(self, row: dict, path: str) -> dict:
+        """
+        A row of `rows` in the group that the progress of `path` is of, with its
+        notes. An experiment can be in one of its own, and in one with others.
+        """
+        done = self.progress.get(path)
+
+        return row if done is None else row | self.groups.get(done.group_id, {})
 
     def _show_card(self, key: Any) -> None:
         row = self.listed[key]
@@ -324,7 +338,7 @@ class ExperimentsPane(QWidget):
         self.card.show()
 
         if one in self.rows:
-            self.card.show_row(one, self.rows[one])
+            self.card.show_row(one, self._of_group(self.rows[one], row["path"]))
         else:
             day = show_day(row["day"], year=True)
             self.card.show_only(f"m{int(row['mouse_id'])}, {day}, {row['name']}")

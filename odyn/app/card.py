@@ -485,8 +485,16 @@ class Card(QWidget):
     def show_row(self, key: tuple[str, int], row: Mapping[str, Any]) -> None:
         """Show the row `key` of `browse.recordings`."""
         kind, row_id = key
+        targets = {
+            kind: int(row_id),
+            SESSION: int(row["session_id"]),
+            MOUSE: int(row["mouse_id"]),
+        }
 
-        if key != self.key:  # else what is known of it stays until read again
+        if row["group_id"] > 0:  # else it has no QC
+            targets[GROUP] = int(row["group_id"])
+
+        if targets != self.targets:  # else what is known stays until read again
             self.title.setText(_path(row))
             self.facts.setText(facts(kind, row))
             self.facts.show()
@@ -494,16 +502,7 @@ class Card(QWidget):
             for note in self.notes:
                 note.by.setText("")
 
-        self.key, self.row = key, row
-        self.targets = {
-            kind: int(row_id),
-            SESSION: int(row["session_id"]),
-            MOUSE: int(row["mouse_id"]),
-        }
-
-        if row["group_id"] > 0:  # else it has no QC
-            self.targets[GROUP] = int(row["group_id"])
-
+        self.key, self.row, self.targets = key, row, targets
         self.about.show()
 
         for note, (place, name) in zip(self.notes, note_places(kind).items()):
@@ -627,7 +626,7 @@ class Card(QWidget):
             return written(db, targets.items()), acquisition_count(db, *key)
 
         def shown(found):
-            if self.key == key:
+            if self.targets == targets:
                 about, count = found
                 self.facts.setText(facts(key[0], row, count))
                 self._sign(about)

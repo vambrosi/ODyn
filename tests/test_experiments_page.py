@@ -853,6 +853,7 @@ def test_the_empty_fields_wait_behind_a_button(page):
 
 def test_a_recording_added_since_has_its_card_once_it_is_read(page):
     page.rows.pop(OTHER)  # as if it was not there yet
+    page._list()
     page._show()
     page.table.selectAll()
     assert page.count.text() == "4 selected" and not page.several.isHidden()
@@ -976,6 +977,32 @@ def test_the_steps_of_an_experiment_are_in_the_table_and_on_its_card(page):
     assert progress.parts["motion correction"][1].text() == "approved"
     assert progress.parts["segmentation"][1].text() == "out of date"
     assert progress.rows["rois"][1].text() == "3 ROIs, eva"
+
+
+def test_an_experiment_in_two_groups_is_in_that_of_its_progress(page, tmp_path):
+    db = Database(tmp_path, user="ana")
+
+    for exp_ids, text in (([1], "alone"), ([1, 2], "a lot of drift")):
+        group_id, said = db.add_group(exp_ids).group_id, {"mcor_note": text}
+        db.add_annotations(target_type="group", target_id=group_id, values=said)
+
+    def listed() -> list[tuple[str, str]]:
+        """The group of e2, that of e1, and the last of the notes on each."""
+        rows = rows_of(page.table)[-2:]
+
+        return [(row["Group"], row["Notes"].rsplit("; ")[-1]) for row in rows]
+
+    alone, drift = "alone (motion correction)", "a lot of drift (motion correction)"
+    page.reload()
+    settle(page)
+    assert listed() == [("4", drift), ("4", drift)]
+
+    # Only e1 went through it alone too
+    e1, e2 = "20260101/m1/e1", "20260101/m1/e2"
+    both = {"group_id": 4, "path": f"{e1}, {e2}", "step": "sweep", "state": "finished"}
+    summary = {"recordings": [], "tests": [both | {"group_id": 1, "path": e1}, both]}
+    page.show_view(pipelines(summary), {})
+    assert listed() == [("4", drift), ("1", alone)]
 
 
 def test_a_read_only_database_is_only_read(page):
