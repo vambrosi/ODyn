@@ -97,6 +97,8 @@ GLYPHS = {
     "add": ("add", "", "+"),
     "folded": ("chevron_right", "", ">"),
     "unfolded": ("keyboard_arrow_down", "", "v"),
+    "checked": ("check_box", "", "x"),
+    "unchecked": ("check_box_outline_blank", "", "o"),
     # How far a part of the pipeline is, and each of its steps (`card`)
     "done": ("check_circle", "", "+"),
     "open": ("arrow_circle_right", "", ">"),

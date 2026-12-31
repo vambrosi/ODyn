@@ -528,6 +528,23 @@ QToolBar QToolButton:checked:disabled {{
     background: transparent;
     border-color: transparent;
 }}
+QListWidget#offered {{
+    /* in a panel with a frame of its own */
+    border: none;
+    outline: none;
+    padding: 4px;
+}}
+QListWidget#offered::item {{
+    border-radius: 4px;
+    padding: 4px 6px;
+}}
+QListWidget#offered::item:hover:!selected {{
+    background: {c['band']};
+}}
+QListWidget#offered::item:selected {{
+    background: palette(highlight);
+    color: palette(highlighted-text);
+}}
 QToolBar#filters {{
     spacing: 8px;
 }}

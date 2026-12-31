@@ -20,7 +20,6 @@ try:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
-        QMenu,
         QProxyStyle,
         QStyle,
         QStyleOptionViewItem,
@@ -466,11 +465,18 @@ def test_what_goes_with_an_experiment_is_in_the_table(page):
 
 def test_filters_choose_the_rows_too(page):
     page.filter.trigger()
-    menu = next(one for one in page.filters.findChildren(QMenu) if one.isVisible())
-    obj = next(one.menu() for one in menu.actions() if one.text() == "Obj")
-    assert [one.text() for one in obj.actions()] == ["10x (1)", "20x (4)"]
-    obj.actions()[1].trigger()
-    menu.close()
+    panel = page.filters.panel
+    names = [panel.names.item(n).text() for n in range(3)]
+    assert names == ["Mouse", "Exp", "Group"]
+
+    def pick_value(name, text):
+        [column] = panel.names.findItems(name, Qt.MatchFlag.MatchExactly)
+        panel.names.setCurrentItem(column)
+        [value] = panel.values.findItems(text, Qt.MatchFlag.MatchExactly)
+        panel.values.itemClicked.emit(value)
+
+    pick_value("Obj", "20x (4)")
+    panel.hide()
     assert page.counts[-1] == "4 of 5 recordings"
     assert {row["Obj"] for row in rows_of(page.table)} == {"20x"}
 

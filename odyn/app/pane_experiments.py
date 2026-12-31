@@ -384,9 +384,11 @@ class ExperimentsPane(QWidget):
         }
 
     def _offer_filters(self) -> None:
+        """What is in view first."""
         columns = dict(self._columns().values())
-        menu = self.filters.menu(columns, self._cells(), [*self._searched().values()])
-        menu.popup(self.search.mapToGlobal(self.search.rect().bottomRight()))
+        first = dict.fromkeys((*FIRST_COLUMNS, *self._cells()))
+        found = [*self._searched().values()]
+        self.filters.offer(columns, first, found, self.search)
 
     def _show_all(self) -> None:
         self.search.clear()

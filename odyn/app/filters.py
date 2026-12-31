@@ -1,5 +1,5 @@
 """
-Filters on the rows of a table, by the values of its columns: a menu to pick
+Filters on the rows of a table, by the values of its columns: a panel to pick
 them from, and a line of buttons that say what was picked and take it off.
 
 **USAGE**
@@ -7,7 +7,7 @@ them from, and a line of buttons that say what was picked and take it off.
 filters = Filters()
 filters.changed.connect(show)
 columns = {"Goal": lambda row: row["goal"]}  # what each says of a row
-filters.menu(columns, ["Goal"], rows).popup(QCursor.pos())
+filters.offer(columns, ["Goal"], rows, button)
 shown = [row for row in rows if filters.let(row, columns)]
 ```
 """
@@ -19,15 +19,26 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QMenu, QToolBar
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QListWidget,
+    QListWidgetItem,
+    QToolBar,
+    QWidget,
+)
 
 from ..utils import MONTHS
+from .bars import line
 from .models import blank, show, sort_key
+from .symbols import colored_icon
 
-# A column with more values than these only offers whether there is one
-MOST_VALUES = 15
 BLANK, NOT_BLANK = "blank", "not blank"
+
+# The panel: the columns, their values, and how tall both are
+NAMES_PX, VALUES_PX, PANEL_HEIGHT_PX = 210, 270, 400
+CHECK_PX = 18
 
 Columns = Mapping[str, Callable[[Any], Any]]
 
@@ -44,45 +55,40 @@ class Filters(QToolBar):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.picked: dict[str, list[str]] = {}  # the values, by column
+        self.panel = Panel(self)
         self.setObjectName("filters")
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.hide()
 
-    def menu(self, columns: Columns, first: Iterable[str], rows: Sequence) -> QMenu:
+    def offer(
+        self, columns: Columns, first: Iterable[str], rows: Sequence, under: QWidget
+    ) -> None:
         """
-        The `columns` that tell some of the `rows` apart, those not in `first`
-        in a menu of their own. Each has its values, and how many rows have
-        them, of those that the other filters let in.
+        Open the panel `under` something, at its right end if it is as wide. It
+        has the `columns` that tell some of the `rows` apart, `first` ones first.
         """
-        menu, first = QMenu(self), set(first)
-        menu.aboutToHide.connect(menu.deleteLater)
-        others = QMenu("Other fields", menu)
+        self.panel.fill(columns, first, rows)
+        left = max(under.width() - self.panel.width(), 0)
+        self.panel.move(under.mapToGlobal(QPoint(left, under.height())))
+        self.panel.show()
 
-        for name, cell in columns.items():
-            found = [cell(row) for row in rows if self.let(row, columns, but=name)]
-            values = {_text(value): value for value in found}
-            counts = Counter(map(_text, found))
+    def values(self, name: str, columns: Columns, rows: Sequence) -> dict[str, int]:
+        """
+        The values of a column, and how many rows have each, of those that the
+        other filters let in.
+        """
+        cell = columns[name]
+        found = [cell(row) for row in rows if self.let(row, columns, but=name)]
+        values = {_text(value): value for value in found}
+        counts = Counter(map(_text, found))
+        some = {}
 
-            if len(counts) > MOST_VALUES:
-                some = len(found) - counts[BLANK]
-                counts = +Counter({NOT_BLANK: some, BLANK: counts[BLANK]})
+        if counts[BLANK] and len(values) > 2:
+            some[NOT_BLANK] = len(found) - counts[BLANK]
 
-            if len(counts) < 2 and name not in self.picked:
-                continue
+        in_order = sorted(values, key=lambda text: _place(values[text]))
 
-            under = (menu if name in first else others).addMenu(name)
-
-            for text in sorted(counts, key=lambda one: _place(values.get(one, one))):
-                pick = under.addAction(f"{text} ({counts[text]})")
-                pick.setCheckable(True)
-                pick.setChecked(text in self.picked.get(name, ()))
-                pick.triggered.connect(lambda _, a=name, b=text: self.toggle(a, b))
-
-        if not others.isEmpty():
-            menu.addSeparator()
-            menu.addMenu(others)
-
-        return menu
+        return some | {text: counts[text] for text in in_order}
 
     def let(self, row: Any, columns: Columns, but: str = "") -> bool:
         """Whether `row` has a value picked in each column (`but` for one)."""
@@ -121,6 +127,96 @@ class Filters(QToolBar):
         self.changed.emit()
 
 
+class Panel(QFrame):
+    """
+    The columns at the left, and at the right the values of the one selected, to
+    check. What is checked applies at once, and the panel stays until a click
+    out of it. (Menus inside of a menu take a moment to open.)
+    """
+
+    def __init__(self, filters: Filters):
+        super().__init__(filters, Qt.WindowType.Popup)
+        self.filters = filters
+        self.columns: Columns = {}
+        self.rows: Sequence = ()
+        self.names, self.values = QListWidget(), QListWidget()
+        self.names.currentItemChanged.connect(self._show_values)
+        self.values.setIconSize(QSize(CHECK_PX, CHECK_PX))
+        self.values.itemClicked.connect(self._pick)
+        self.setObjectName("card")
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+
+        for part, wide in ((self.names, NAMES_PX), (self.values, VALUES_PX)):
+            part.setObjectName("offered")
+            part.setFixedSize(wide, PANEL_HEIGHT_PX)
+            part.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        layout.addWidget(self.names)
+        layout.addWidget(line(vertical=True))
+        layout.addWidget(self.values)
+        self.adjustSize()
+
+    def fill(self, columns: Columns, first: Iterable[str], rows: Sequence) -> None:
+        """The columns that tell rows apart, with the one seen last selected."""
+        self.columns, self.rows = columns, rows
+        told = [
+            name
+            for name, cell in columns.items()
+            if len({_text(cell(row)) for row in rows}) > 1
+        ]
+        names = [name for name in first if name in told]
+        names += [name for name in told if name not in names]
+        last = self._named()
+        self.names.clear()
+        self.names.addItems(names)
+        self.names.setCurrentRow(names.index(last) if last in names else 0)
+
+    def _named(self) -> str:
+        item = self.names.currentItem()
+
+        return "" if item is None else item.text()
+
+    def _show_values(self, *_) -> None:
+        self.values.clear()
+        name = self._named()
+        found = self.filters.values(name, self.columns, self.rows) if name else {}
+
+        for text, count in found.items():
+            item = QListWidgetItem(f"{text} ({count})", self.values)
+            item.setData(Qt.ItemDataRole.UserRole, text)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setToolTip(text)
+
+        self._mark()
+
+    def _pick(self, item: QListWidgetItem) -> None:
+        self.filters.toggle(self._named(), item.data(Qt.ItemDataRole.UserRole))
+        self._mark()
+
+    def _mark(self) -> None:
+        """Check the values picked, and mark the columns that have any."""
+        picked = self.filters.picked
+        marks = {
+            True: colored_icon("checked", "info"),
+            False: colored_icon("unchecked", "computed", filled=False),
+        }
+
+        for n in range(self.names.count()):
+            item = self.names.item(n)
+            font = item.font()
+            font.setBold(item.text() in picked)
+            item.setFont(font)
+
+        for n in range(self.values.count()):
+            item = self.values.item(n)
+            on = item.data(Qt.ItemDataRole.UserRole) in picked.get(self._named(), ())
+            item.setIcon(marks[on])
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, "picked" * on)
+
+
 def _text(value: Any) -> str:
     """A value as it is offered: a day by its month."""
     if isinstance(value, date) and not blank(value):
@@ -130,7 +226,7 @@ def _text(value: Any) -> str:
 
 
 def _place(value: Any) -> tuple:
-    """Where a value goes in its menu: the last month first, and blanks last."""
+    """Where a value goes in its list: the last month first, and blanks last."""
     if isinstance(value, date) and not blank(value):
         return (0, -value.toordinal())
 
