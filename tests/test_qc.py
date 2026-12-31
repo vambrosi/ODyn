@@ -141,7 +141,7 @@ def test_the_page_reads_the_view_not_the_share(tmp_path, monkeypatch):
     top = db.groups[group_id].mcor_test_folder()
     shutil.rmtree(top)  # what the page shows comes from the view alone
 
-    from odyn.app.pane_qc import qc_view
+    from odyn.app.qc_rows import qc_view
 
     summary = read_qc_summary(db.main_folder)
     name, mine, missing, experiments, segmentation, cluster = qc_view(
@@ -167,7 +167,7 @@ def test_the_segmentation_tab_has_the_approved_experiments_and_their_claims(
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
     from odyn.app import cache
     from odyn.app.curation_window import draft_name
-    from odyn.app.pane_qc import segmentation_rows
+    from odyn.app.qc_rows import segmentation_rows
     from odyn.segmentation import group_files
 
     experiments = pd.DataFrame(
@@ -285,7 +285,7 @@ def test_the_window_of_an_experiment_opens_on_the_step_to_do(tmp_path):
     import pytest
 
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
-    from odyn.app.pane_qc import my_experiments
+    from odyn.app.qc_rows import my_experiments
     from odyn.qc import TEST_COLUMNS, TEST_HIDDEN
 
     def row(prepare, runs=(), final=None, claimed=None, **found):
@@ -343,7 +343,7 @@ def test_an_experiment_with_only_prepare_has_its_row(tmp_path, monkeypatch):
     import pytest
 
     pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
-    from odyn.app.pane_qc import my_experiments
+    from odyn.app.qc_rows import my_experiments
     from odyn.cluster import cluster_folder
     from odyn.qc import my_recordings, my_tests
 

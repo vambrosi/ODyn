@@ -47,6 +47,7 @@ from .pane_registry import MicePane, OdorsPane, PanelsPane, UsersPane
 from .pane_session import Sessions
 from .pane_tables import TablesPane
 from .panel import BottomPanel, PanelLogHandler
+from .qc_board import QcBoard
 from .symbols import icon, label_icon
 from .worker import DatabaseWorker
 
@@ -159,13 +160,14 @@ class MainWindow(QMainWindow):
         self.group = QActionGroup(self)
         self.group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
 
+        self.board = QcBoard(self.context)
         self.users = UsersPane(self.context)
         self.experiments = ExperimentsPane(self.context)
         self.mice = MicePane(self.context)
         self.odors = OdorsPane(self.context)
         self.panels = PanelsPane(self.context)
         self.tables = TablesPane(self.context)
-        self.qc = QcPane(self.context)
+        self.qc = QcPane(self.context, self.board)
         self.recorder = RecorderPane(
             self.context, source=recorder_source, camera=recorder_camera
         )
@@ -308,9 +310,11 @@ class MainWindow(QMainWindow):
         self.sessions.removals_changed.connect(self._refresh_undo)
         self.sessions.listed.connect(self._refresh_undo)
         self.sessions.reported.connect(lambda text: self.panel.show_text("Check", text))
-        self.qc.restored.connect(self._restored)
-        self.qc.viewed.connect(self.experiments.show_view)
-        self.experiments.progress_wanted.connect(lambda: self.qc.reload(build=False))
+        self.board.restored.connect(self._restored)
+        self.board.loaded.connect(
+            lambda: self.experiments.show_view(self.board.pipelines, self.board.summary)
+        )
+        self.experiments.progress_wanted.connect(lambda: self.board.reload(build=False))
         self.experiments.mouse_wanted.connect(self._show_mouse)
         self.experiments.panel_wanted.connect(self._show_panel)
         self.sessions.part_added.connect(
@@ -637,7 +641,8 @@ class MainWindow(QMainWindow):
                 return
 
         self.recorder.close_camera()
-        self.qc.close_down()
+        self.qc.poll.stop()
+        self.board.close_down()
         logger.removeHandler(self.log_handler)
         self.worker.stop()
         event.accept()

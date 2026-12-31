@@ -1016,7 +1016,7 @@ def test_the_saved_files_open_from_the_window(app, tmp_path, monkeypatch):
     from PySide6.QtGui import QDesktopServices
 
     from odyn.app.mcor_window import McorWindow
-    from odyn.app.pane_qc import saved_folder
+    from odyn.app.qc_rows import saved_folder
 
     folder = saved_folder(tmp_path, "20260304/m1/e1, 20260304/m1/e2")
     assert folder == tmp_path / "20260304" / "m1" / "e1" / "processed" / "mcor"

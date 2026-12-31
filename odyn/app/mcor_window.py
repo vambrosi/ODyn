@@ -1022,7 +1022,7 @@ class McorWindow(QcWindow):
         left_out: None | Collection[int] = None,
     ) -> None:
         """
-        Show the experiment status (see `pane_qc.my_experiments`), and when
+        Show the experiment status (see `qc_rows.my_experiments`), and when
         given (both), why each step is not open (`why_closed`) and the step
         the work is at (`at`), shown when it moved on, or when the step shown
         closed. Given `left_out` (other than before), the tests are shown

@@ -948,7 +948,7 @@ def test_frame_correlations_match_the_reports(tmp_path):
 
 
 def test_the_raw_check_records_what_is_left_out(tmp_path):
-    from odyn.app.pane_qc import _window_status
+    from odyn.app.qc_rows import window_status
     from odyn.qc import latest_raw_checks
 
     db, group_id = a_loop(tmp_path)
@@ -974,9 +974,9 @@ def test_the_raw_check_records_what_is_left_out(tmp_path):
 
     # Its window says how many it excluded, once done
     row = {"status": "ready to pick", "checked": True, "excluded": [3, 5]}
-    assert _window_status(row) == "ready to pick; raw check: 2 excluded"
-    assert _window_status(row | {"excluded": []}) == "ready to pick"
-    assert _window_status(row | {"checked": False}) == "ready to pick"
+    assert window_status(row) == "ready to pick; raw check: 2 excluded"
+    assert window_status(row | {"excluded": []}) == "ready to pick"
+    assert window_status(row | {"checked": False}) == "ready to pick"
 
 
 def test_an_approval_is_found_for_the_qc_page(tmp_path, caiman):

@@ -1486,7 +1486,7 @@ def test_qc_lists_the_tests_of_this_users_experiments(tmp_path, monkeypatch):
 
     # One row per experiment, its files counted once, the rigid run first
     # among the runs to compare
-    from odyn.app.pane_qc import my_experiments
+    from odyn.app.qc_rows import my_experiments
 
     experiments = my_experiments(tests, db.main_folder, tmp_path / "base")
     assert len(experiments) == 1
@@ -1624,7 +1624,7 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
     assert not qc.check.isEnabled() and not qc.show_folder.isEnabled()
     assert qc.download.isEnabled() and not qc.delete_local.isEnabled()
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     assert qc.experiments["local copy"].tolist() == ["yes"]
     assert not qc.download_bar.isVisibleTo(qc)  # only while downloading
@@ -1638,8 +1638,8 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
 
     # The window: raw first, then the rigid run, then the other runs
     qc.check.click()
-    assert len(qc.windows) == 1
-    mcor = next(iter(qc.windows.values()))
+    assert len(window.board.windows) == 1
+    mcor = next(iter(window.board.windows.values()))
     grid = mcor.grid
     assert [tile.video.name for tile in grid.tiles] == ["raw", "rigid", "s96_o48_d6"]
     assert grid.tiles[1].video.numbers.startswith("corr 0.900  flow 0.60 / 2.50 px")
@@ -1670,12 +1670,12 @@ def test_qc_opens_an_experiments_files(window, tmp_path, monkeypatch):
 
     # Opened again, the same window comes up
     qc.check.click()
-    assert list(qc.windows.values()) == [mcor]
+    assert list(window.board.windows.values()) == [mcor]
 
     # The local copy goes (its window with it), the share's stays
     qc.delete_local.click()
     settle(window.context)
-    assert qc.windows == {}
+    assert window.board.windows == {}
     assert qc.experiments["local copy"].tolist() == ["no"]
     assert window.cache_label.text() == "Local cache: 0 B"
     assert (top / "rigid" / "metrics.json").is_file()
@@ -1720,7 +1720,7 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     assert qc.curate.isEnabled()
 
     # A draft beside the copy of the candidates, as older versions kept it
-    main, base = qc.main_folder, window.context.cache_base
+    main, base = window.board.main_folder, window.context.cache_base
     mean, candidates = group_files(main, "20260304/m1/e1", group_id)
     old = cache.local_folder(main, candidates.parent, base) / (
         f"rois_group_{group_id}_tester.draft.json"
@@ -1735,7 +1735,7 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
     # On the files of the group on the share, with the draft kept here:
     # moved to the drafts folder, as following no ROIs recorded yet
     qc.curate.click()
-    [rois] = qc.curations.values()
+    [rois] = window.board.curations.values()
     rois.loader.wait()
     QApplication.processEvents()
     assert (rois.mean, rois.candidates) == (mean, candidates)
@@ -1798,15 +1798,15 @@ def test_an_approved_experiment_opens_the_curation_of_its_rois(
 
     # Opened again, the same window comes up; closed, it goes
     qc.curate.click()
-    assert list(qc.curations.values()) == [rois]
+    assert list(window.board.curations.values()) == [rois]
     rois.close()
-    assert qc.curations == {}
+    assert window.board.curations == {}
     settle(window.context)
     assert stored() == ["blurry", typed]
 
     # Refused once the window is closed, it is said, to copy from there
     qc.curate.click()
-    [rois] = qc.curations.values()
+    [rois] = window.board.curations.values()
     settle(window.context)
     assert rois.notes.typed() == typed
 
@@ -1889,20 +1889,20 @@ def test_rois_submitted_from_the_window_are_written_and_claimed(
     settle(window.context)
     qc.segmentation_view.selectRow(0)
     qc.curate.click()
-    [rois] = qc.curations.values()
+    [rois] = window.board.curations.values()
     rois.loader.wait()
     QApplication.processEvents()
     QApplication.processEvents()
 
     rois.submit_action.trigger()
-    wait_until(lambda: not qc.jobs)
+    wait_until(lambda: not window.board.jobs)
     settle(window.context)
 
     # Asked first, with the counts listed; then written beside the candidates
     # and claimed for the cluster, and the window closed
     assert asked[-1][0] == "Submit ROIs"
     assert "<li>2&nbsp;cells&nbsp;kept</li>" in asked[-1][1]
-    assert qc.curations == {}
+    assert window.board.curations == {}
     claimed = pending_claims(main)[(group_id, "rois")]
     assert claimed["user"] == "tester" and claimed["rois"] == 2
     assert claimed["candidates"] == fingerprint(found)
@@ -1964,19 +1964,19 @@ def test_traces_waiting_for_a_check_are_checked_in_their_window(
     assert qc._model(qc.segmentation_view).rowCount() == 1
     qc.segmentation_view.selectRow(0)
     qc.curate.click()
-    [rois] = qc.curations.values()
+    [rois] = window.board.curations.values()
 
     # The window opens on them, with a way to mark them checked
     wait_until(lambda: rois.traces.traces is not None)
     assert rois.pages.currentIndex() == TRACES_STEP
     assert rois.check_action.isVisible() and rois.check_action.isEnabled()
     rois.check_action.trigger()
-    wait_until(lambda: not qc.jobs)
+    wait_until(lambda: not window.board.jobs)
     settle(window.context)
 
     # Asked first; then the file shown claimed, and the window closed
     assert asked[-1][0] == "Check traces"
-    assert qc.curations == {}
+    assert window.board.curations == {}
     claimed = pending_claims(main)[(group_id, "traces")]
     assert claimed["user"] == "tester"
     assert claimed["path"] == newest.relative_to(main).as_posix()
@@ -2015,11 +2015,11 @@ def test_a_test_is_picked_from_the_window(window, tmp_path, monkeypatch):
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.check.click()
-    mcor = next(iter(qc.windows.values()))
+    mcor = next(iter(window.board.windows.values()))
     assert mcor.state.text() == "Status: ready to pick"
 
     # One run picked, never raw; another set aside first
@@ -2112,11 +2112,11 @@ def test_the_tests_leave_out_what_the_recorded_raw_check_excluded(
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.check.click()
-    mcor = next(iter(qc.windows.values()))
+    mcor = next(iter(window.board.windows.values()))
 
     # No raw check: every acquisition, the numbers of the view
     assert mcor.left_out == []
@@ -2340,14 +2340,14 @@ def test_an_experiment_with_only_its_full_run_is_checked(window, tmp_path, monke
     assert qc.experiments.iloc[0]["finished"] == []
     qc.tests_view.selectRow(0)
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
     assert qc.check.isEnabled()
 
     # Opened on the raw check; the tests say none finished
     qc.check.click()
-    mcor = next(iter(qc.windows.values()))
+    mcor = next(iter(window.board.windows.values()))
     assert mcor.raw_action.isChecked()
     assert "No test run finished yet" in mcor.missing.text()
     mcor.close()
@@ -2404,12 +2404,12 @@ def test_the_window_opens_each_step_in_order(window, tmp_path, monkeypatch):
     def download_and_open():
         qc.tests_view.selectRow(0)
         qc.download.click()
-        wait_until(lambda: qc.downloads is None)
+        wait_until(lambda: window.board.downloads is None)
         settle(window.context)
         qc.tests_view.selectRow(0)
         qc.check.click()
 
-        return next(iter(qc.windows.values()))
+        return next(iter(window.board.windows.values()))
 
     # The sweep done, the raw check not: on the raw check, the tests shut
     assert status() == "ready for raw check"
@@ -2494,7 +2494,7 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
 
     def status() -> str:
@@ -2503,13 +2503,13 @@ def test_a_check_keeps_its_draft_until_its_claim_is_recorded(
     def draft(step: str, user: str = "tester"):
         base = window.context.cache_base
 
-        return cache.draft_path(qc.main_folder, group_id, step, user, base)
+        return cache.draft_path(window.board.main_folder, group_id, step, user, base)
 
     def opened():
         qc.tests_view.selectRow(0)
         qc.check.click()
 
-        return next(iter(qc.windows.values()))
+        return next(iter(window.board.windows.values()))
 
     def recorded():
         apply_claims(main, None, TickReport())
@@ -2623,11 +2623,11 @@ def test_an_experiment_with_only_prepare_is_checked_and_run_again(
     qc.tests_view.selectRow(0)
     assert not qc.run_again.isEnabled()
     qc.download.click()
-    wait_until(lambda: qc.downloads is None)
+    wait_until(lambda: window.board.downloads is None)
     settle(window.context)
     qc.tests_view.selectRow(0)
     qc.check.click()
-    mcor = next(iter(qc.windows.values()))
+    mcor = next(iter(window.board.windows.values()))
     assert mcor.raw_action.isChecked() and not mcor.tests_action.isEnabled()
 
     # Claimed, the tests wait for the sweep, and the window stays
@@ -3777,7 +3777,7 @@ def test_a_selection_stays_with_its_rows(app):
 def test_a_qc_list_picks_the_row_selected_sorted_or_reloaded(window):
     import pandas as pd
 
-    from odyn.app.pane_qc import EXPERIMENT_COLUMNS, EXPERIMENT_HIDDEN
+    from odyn.app.qc_rows import EXPERIMENT_COLUMNS, EXPERIMENT_HIDDEN
 
     qc = window.qc
 
@@ -3817,10 +3817,10 @@ def test_a_date_shows_without_its_midnight_time():
 
 
 def test_a_download_says_how_far_it_is():
-    from odyn.app.pane_qc import _download_line, _duration
+    from odyn.app.downloads import _duration, progress_line
 
-    assert _download_line("e1", 0, 560e6, 100) == "Downloading e1: 0 B of 560.0 MB"
-    assert _download_line("e1 (1 of 2)", 120e6, 560e6, 10_000) == (
+    assert progress_line("e1", 0, 560e6, 100) == "Downloading e1: 0 B of 560.0 MB"
+    assert progress_line("e1 (1 of 2)", 120e6, 560e6, 10_000) == (
         "Downloading e1 (1 of 2): 120.0 MB of 560.0 MB, 12.0 MB/s, about 37 s left"
     )
     assert [_duration(s) for s in (0.2, 40, 200, 4900)] == [
@@ -3832,7 +3832,7 @@ def test_a_download_says_how_far_it_is():
 
 
 def test_a_download_can_be_cancelled(tmp_path):
-    from odyn.app.pane_qc import CANCELLED, Downloads
+    from odyn.app.downloads import CANCELLED, Downloads
 
     main = tmp_path / "share"
     folder = main / "cache" / "mcor-tests" / "e1_g1"
