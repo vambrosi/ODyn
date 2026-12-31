@@ -88,12 +88,13 @@ def last_calls(db: Database, method: str, output: None | str = None) -> dict[int
 def latest_picks(db: Database) -> dict[int, dict]:
     """
     The latest `pick_mcor_candidate` call of each group: `call_id`, `user`,
-    `run` and `settings`.
+    `called_at`, `run` and `settings`.
     """
     return {
         group_id: {
             "call_id": call["call_id"],
             "user": call["user"],
+            "called_at": call["called_at"],
             "run": str(call["output"].get("run")),
             "settings": dict(call["inputs"].get("settings") or {}),
         }

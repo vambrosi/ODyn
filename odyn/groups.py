@@ -5095,8 +5095,8 @@ def raw_check_standing(calls: pd.DataFrame) -> None | dict:
     The raw check of a group that stands, from its `calls` (rows of
     `method_calls`): the latest `Group.check_raw` that no
     `Group.prepare_mcor` followed with a raw video of every acquisition of
-    its own (a check is of the video it played), as its `call_id` and the
-    acquisitions `excluded`. `None` without one.
+    its own (a check is of the video it played), as its `call_id`, `user`,
+    `called_at` and the acquisitions `excluded`. `None` without one.
     """
     methods = ["Group.prepare_mcor", "Group.check_raw"]
     standing = None
@@ -5109,8 +5109,12 @@ def raw_check_standing(calls: pd.DataFrame) -> None | dict:
             continue
 
         if call["method_name"] == "Group.check_raw":
-            excluded = list(output.get("excluded", []))
-            standing = {"call_id": int(call_id), "excluded": excluded}
+            standing = {
+                "call_id": int(call_id),
+                "user": str(call["user"]),
+                "called_at": call["called_at"],
+                "excluded": list(output.get("excluded", [])),
+            }
         elif output.get("full_written", True):
             standing = None
 

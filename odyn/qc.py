@@ -427,7 +427,7 @@ def _run_numbers(folder: Path, files: dict[str, tuple[int, float]]) -> dict:
 def latest_raw_checks(db) -> dict[int, dict]:
     """
     The raw check of each group that stands (`groups.raw_check_standing`):
-    its `call_id` and the acquisitions `excluded`.
+    its `call_id`, `user`, `called_at` and the acquisitions `excluded`.
     """
     calls = db.calls
     methods = ["Group.prepare_mcor", "Group.check_raw"]
@@ -649,9 +649,12 @@ def step_records(
     made = made or {}
     ended = made.get("jobs", {})
     claimed = (decided or {}).get("raw", {"failed": "none"})
-    raw = raw if claimed.get("failed") else {**(raw or {}), **claimed}
-    sent = [] if jobs is None else jobs[["step", "state", "pick_call_id"]].to_numpy()
-    states = {name: [s for step, s, _ in sent if step == name] for name in STEPS}
+    raw = raw if claimed.get("failed") else {**(raw or {}), "called_at": "", **claimed}
+    columns = ["step", "state", "pick_call_id", "finished_at"]
+    known = pd.DataFrame() if jobs is None else jobs
+    sent = known.reindex(columns=columns).fillna({"finished_at": ""}).to_numpy()
+    states = {name: [s for step, s, *_ in sent if step == name] for name in STEPS}
+    ends = [str(end) for step, *_, end in sent if step == SWEEP_STEP and end]
 
     # A pick takes one run, so the sweep is done with the first that finished,
     # and stopped only if every run did
@@ -669,12 +672,12 @@ def step_records(
         # With no Prepare job, its video is from before it was one
         PREPARE_STEP: [{"state": (states[PREPARE_STEP] or ["finished"])[-1]}],
         "raw": [raw],
-        SWEEP_STEP: [{"state": sweep}] if runs else [],
+        SWEEP_STEP: [{"state": sweep, "called_at": max(ends, default="")}] * bool(runs),
         # An approval with no pick is of files corrected elsewhere
         "pick": [pick or approval and {"run": ""}],
         FINAL_STEP: [
-            {"state": state, "call_id": call_id}
-            for step, state, call_id in sent
+            {"state": state, "call_id": call_id, "called_at": end}
+            for step, state, call_id, end in sent
             if step == FINAL_STEP
         ],
         "approve": [approval],

@@ -197,14 +197,23 @@ def test_each_experiment_has_the_steps_of_its_pipeline():
         "recordings": [added(1, "succeeded"), added(2, "CLOCK_SKEW, NO_CAMERA")]
         + [added(3, "FAILED, MULTIPLE_SYNC_FILES"), added(4, "not processed")],
         "tests": [
-            *[job(1, step) for step in ("prepare", "sweep")],
-            job(1, "final", pick_call_id=5),
+            job(1, "prepare"),
+            job(1, "sweep", finished_at="2026-12-02 03:00:00"),
+            job(1, "sweep", "running", finished_at=""),
+            job(1, "final", pick_call_id=5, finished_at="2026-12-04 05:00:00"),
             *[job(2, step) for step in ("prepare", "sweep")],
             job(3, "prepare", "running"),
             job(4, "prepare", "running"),
         ],
-        "raw_checks": {"1": {"call_id": 4, "excluded": [81]}},
-        "picks": {"1": {"call_id": 5, "user": "ben", "run": "s128"}},
+        "raw_checks": {
+            "1": {"call_id": 4, "user": "eva", "excluded": [81]}
+            | {"called_at": "2026-12-02 09:00:00"},
+            "2": {"call_id": 3, "excluded": [], "called_at": "2026-12-02 09:00:00"},
+        },
+        "picks": {
+            "1": {"call_id": 5, "user": "ben", "run": "s128"}
+            | {"called_at": "2026-12-03 10:00:00"}
+        },
         "approvals": {
             "1": {"call_id": 9, "user": "ana", "called_at": "2026-12-09 18:18:15"}
         },
@@ -227,12 +236,15 @@ def test_each_experiment_has_the_steps_of_its_pipeline():
 
         return {name: one for name, one in about.items() if one != ("", False)}
 
-    # Who did each, and what came out. The ROIs are older than the approval
+    # Who did each, when, and what came out. The ROIs are older than the
+    # approval, and a raw check claimed again has not the day of the last
     by = f"ana, {show_day('2026-12-01')}", False
     assert said(found[0]) == {
         "added": by,
-        "raw": ("1 excluded", False),
-        "pick": ("s128, ben", False),
+        "raw": (f"1 excluded, eva, {show_day('2026-12-02')}", False),
+        "sweep": (show_day("2026-12-02"), False),
+        "pick": (f"s128, ben, {show_day('2026-12-03')}", False),
+        "final": (show_day("2026-12-04"), False),
         "approve": (f"ana, {show_day('2026-12-09')}", False),
         "rois": (f"316 ROIs, eva, {show_day('2026-11-30')}", True),
     }

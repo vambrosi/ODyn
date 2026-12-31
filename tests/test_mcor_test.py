@@ -968,8 +968,9 @@ def test_the_raw_check_records_what_is_left_out(tmp_path):
         group.check_raw(exclude_acq_ids=[9999])
 
     assert group.raw_exclusions() == []
-    checks = db.calls[db.calls["method_name"] == "Group.check_raw"]
-    standing = {"call_id": int(checks.index[1]), "excluded": []}  # the second
+    second = db.calls[db.calls["method_name"] == "Group.check_raw"].iloc[1]
+    standing = {"call_id": int(second.name), "excluded": []}
+    standing |= {name: second[name] for name in ("user", "called_at")}
     assert latest_raw_checks(db) == {group_id: standing}
 
     # Its window says how many it excluded, once done
