@@ -62,14 +62,15 @@ from .style import (
 )
 from ..drafts.submit import Problem, check, report, running, submit
 
+# In the order of the calculator (`TimingForm`), which draws them
 TIMING_KEYS = (
     "block_baseline_s",
     "block_odor_s",
     "block_post_odor_delay_s",
     "block_iti_s",
-    "block_post_odor_acq_s",
     "block_n_odors",
     "block_n_trials",
+    "block_post_odor_acq_s",
 )
 
 

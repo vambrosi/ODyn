@@ -1,8 +1,8 @@
 """
 The card of one experiment or z-stack, to read and fill in: the notes on it, on
-its session, on its mouse and on its QC, the fields of the first three, as the
-annotation registry has them, what its files say, and how far it is in the
-pipeline.
+its session, on its mouse and on its QC, what was entered about the first three,
+divided as in the forms to add them, what its files say, and how far it is in
+the pipeline.
 """
 
 from __future__ import annotations
@@ -27,15 +27,16 @@ from PySide6.QtWidgets import (
 )
 
 from ..browse import (
+    ENTERED,
     EXPERIMENT,
     FLAG,
     GROUP,
     METADATA,
     MOUSE,
-    MOUSE_DATA,
     NAMES,
     NOTE,
     SESSION,
+    ZSTACK,
     Pipeline,
     Written,
     acquisition_count,
@@ -56,11 +57,16 @@ from .context import Context
 from .forms import Form
 from .models import blank, show
 from .notes import SMALL_ICON_PX, NoteRow, dim
+from .pane_session import TIMING_KEYS
 from .style import heading, text_style
 from .symbols import colored_icon
 
-# The titles of the sections, by what they are about
+# The title of each section, by what it is about
 TITLES = {target: name.capitalize() for target, name in NAMES.items()}
+
+# The timing of the trials of an experiment, apart from its other fields and
+# with its title in the form
+TIMING, TIMING_TITLE = "timing", "Quick maths"
 
 # The fields always shown; the empty ones after them wait behind a button
 FIRST_FIELDS = 6
@@ -81,13 +87,23 @@ def link(target: str, text: str) -> str:
 
 class Section(QWidget):
     """
-    The fields of one kind of thing. The empty ones after the first few wait
-    behind a link, until it is clicked.
+    What was entered about one kind of thing (`target`): its fields, and
+    `above` and `below` them what cannot be changed here. The empty fields
+    after the `first` ones wait behind a link, until it is clicked.
     """
 
-    def __init__(self, title: str, fields: list[Field], parent=None):
+    def __init__(
+        self,
+        target: str,
+        title: str,
+        fields: list[Field],
+        first: int = FIRST_FIELDS,
+        parent=None,
+    ):
         super().__init__(parent)
+        self.target, self.first = target, first
         self.form = Form(fields)
+        self.above, self.below = ReadOnly(), ReadOnly()
         self.folded = True
         self.more = QPushButton()
         self.more.setObjectName("link")
@@ -98,8 +114,10 @@ class Section(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(style.ROW_SPACING_PX)
         layout.addWidget(heading(title))
+        layout.addWidget(self.above)
         layout.addWidget(self.form)
         layout.addWidget(self.more, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.below)
 
     def names(self) -> list[QLabel]:
         """The names of the fields, to give those of every section one width."""
@@ -121,12 +139,12 @@ class Section(QWidget):
 
     def _fold(self) -> None:
         rows = list(self.form.rows.values())
-        rest = [row for row in rows[FIRST_FIELDS:] if not _filled(row.value())]
+        rest = [row for row in rows[self.first :] if not _filled(row.value())]
 
         for row in rows:
             self.form.layout().setRowVisible(row, not self.folded or row not in rest)
 
-        more = f"Show {len(rest)} more fields" if self.folded else "Show fewer fields"
+        more = f"Show {len(rest)} empty fields" if self.folded else "Show fewer fields"
         self.more.setText(more)
         self.more.setVisible(bool(rest))
 
@@ -139,7 +157,7 @@ class ReadOnly(QWidget):
 
     followed = Signal(str)
 
-    def __init__(self, title: str, parent=None):
+    def __init__(self, title: str = "", parent=None):
         super().__init__(parent)
         self.rows: list[tuple[QLabel, QLabel]] = []  # as many as were needed
         self.grid = QGridLayout()
@@ -149,12 +167,17 @@ class ReadOnly(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        layout.addWidget(heading(title))
+
+        if title:
+            layout.addWidget(heading(title))
+
         layout.addLayout(self.grid)
+        self.hide()
 
     def set_values(self, values: Mapping[str, Any]) -> None:
         said = [(name, show(value)) for name, value in values.items()]
         said = [(name, text) for name, text in said if text]
+        self.setHidden(not said)
 
         for n in range(len(self.rows), len(said)):
             self.rows.append((QLabel(), dim()))
@@ -258,8 +281,8 @@ class Card(QWidget):
     """
     One row of `browse.recordings`, by `show_row`: at once, from the row, and
     then who wrote each thing on it, from the database. `buttons` go at the foot
-    of the card, and `followed` fires with the target of a link clicked: "mouse",
-    "day", or one of those given to `show_linked`.
+    of the card, and `followed` fires with the target of a link clicked:
+    "mouse", "day", or one of those given to `show_known`.
 
     Nothing is written before `save`, and then only what changed, as annotations
     of what they are about (`Database.add_annotations`). Another row can be shown
@@ -321,8 +344,8 @@ class Card(QWidget):
 
         for part in (self.metadata, self.linked, self.progress):
             layout.addWidget(part)
-            part.hide()
 
+        self.progress.hide()
         layout.addStretch(1)
 
         self.show_folder = QPushButton("Show folder")
@@ -399,12 +422,17 @@ class Card(QWidget):
                 section.setParent(None)
                 section.deleteLater()
 
-            self.sections = {
-                kind: Section(
-                    title, [f for f in self.fields[kind] if f.key not in (NOTE, FLAG)]
-                )
-                for kind, title in TITLES.items()
-            }
+            self.sections = {}
+
+            for target, title in TITLES.items():
+                known = {field.key: field for field in self.fields[target]}
+                timing = [known.pop(key) for key in TIMING_KEYS if key in known]
+                others = [known[key] for key in known if key not in (NOTE, FLAG)]
+                self.sections[target] = Section(target, title, others)
+
+                if timing:
+                    self.sections[TIMING] = Section(target, TIMING_TITLE, timing, 0)
+
             names = [name for one in self.sections.values() for name in one.names()]
             widest = max((name.sizeHint().width() for name in names), default=0)
 
@@ -412,13 +440,21 @@ class Card(QWidget):
                 name.setMinimumWidth(widest)
 
             for section in self.sections.values():
+                for part in (section.above, section.below):
+                    part.followed.connect(self.followed)
+
                 section.hide()
                 self.below.addWidget(section)
 
-        for kind, section in self.sections.items():
+            for part in self.findChildren(ReadOnly):
+                part.grid.setColumnMinimumWidth(0, widest)
+
+        for section in self.sections.values():
+            given = answers.get(section.target, {})
+
             for key, row in section.form.rows.items():
                 if row.field.value_type == TEXT and isinstance(row.editor, QLineEdit):
-                    row.editor.setCompleter(_offer(answers.get(kind, {}).get(key, [])))
+                    row.editor.setCompleter(_offer(given.get(key, [])))
 
     def show_row(self, key: tuple[str, int], row: Mapping[str, Any]) -> None:
         """Show the row `key` of `browse.recordings`."""
@@ -451,9 +487,6 @@ class Card(QWidget):
             note.flag.setVisible(note.key == NOTE and FLAG in keys)
             note.setVisible(note.key in keys)
 
-        for target, section in self.sections.items():
-            section.setVisible(target in self.targets and bool(section.form.rows))
-
         stored = {
             target: {
                 field.key: value
@@ -464,8 +497,11 @@ class Card(QWidget):
         }
         self._type(stored)
         self.stored = self._typed()  # as the fields read them back
-        self.metadata.set_values(self._read_from_files())
-        self.metadata.show()
+
+        for name, section in self.sections.items():
+            # A grab has no trials
+            none = name == TIMING and row["exp_type"] == "grab"
+            section.setVisible(section.target in self.targets and not none)
 
         if key in self.sent:
             sent = self.sent[key]
@@ -475,8 +511,25 @@ class Card(QWidget):
         self.save_changes.setEnabled(not self.context.worker.read_only)
         self.reading.start()
 
-    def _read_from_files(self) -> dict[str, Any]:
-        """The metadata of the row, and the annotations that come from files."""
+    def show_known(self, values: Mapping[str, str]) -> None:
+        """
+        What is known of the row and cannot be changed here, under what it is
+        about: what was entered with it, what its files say, and what goes with
+        it (`values`, by name, with a `link` in some).
+        """
+
+        def given(*names: str) -> dict[str, str]:
+            return {name: values.get(name, "") for name in names}
+
+        def entered(target: str) -> dict[str, Any]:
+            return {name: said(self.row) for name, said in ENTERED[target].items()}
+
+        sections = self.sections
+        sections[EXPERIMENT].above.set_values(entered(EXPERIMENT))
+        sections[EXPERIMENT].below.set_values(given("Conditions"))
+        sections[ZSTACK].above.set_values(entered(ZSTACK) | given("Experiment"))
+        sections[SESSION].below.set_values(given("Odor panel"))
+        sections[MOUSE].above.set_values(entered(MOUSE))
         files = {name: said(self.row) for name, said in METADATA.items()}
         annotated = {
             field.prompt: annotation(self.row, target, field.key)
@@ -484,14 +537,8 @@ class Card(QWidget):
             for field in self.known[target]
             if not field.editable
         }
-        mouse = {name: said(self.row) for name, said in MOUSE_DATA.items()}
-
-        return files | annotated | mouse
-
-    def show_linked(self, values: Mapping[str, str]) -> None:
-        """What goes with the recording, by name, with a `link` in some."""
-        self.linked.set_values(values)
-        self.linked.setVisible(any(values.values()))
+        self.metadata.set_values(files | annotated | given("Programs"))
+        self.linked.set_values(given("Pupil videos", "Same day", "Other days"))
 
     def show_progress(self, pipeline: None | Pipeline) -> None:
         """How far the pipeline is on the experiment, if it has it."""
@@ -505,22 +552,21 @@ class Card(QWidget):
         for note in self.notes:
             note.set_values(values.get(note.target, {}))
 
-        for target in self._filled_in():
-            self.sections[target].set_values(values[target])
+        for section in self._filled_in():
+            section.set_values(values[section.target])
 
-    def _filled_in(self) -> list[str]:
-        """What the row has fields of: not its group, only notes."""
-        return [target for target in self.targets if target in self.sections]
+    def _filled_in(self) -> list[Section]:
+        """The sections with the fields of the row."""
+        return [one for one in self.sections.values() if one.target in self.targets]
 
     def _typed(self) -> dict[str, dict[str, Any]]:
         """What is filled in for each target."""
         typed: dict[str, dict[str, Any]] = {target: {} for target in self.targets}
 
-        for target in self._filled_in():
-            form = self.sections[target].form
-            form.commit()
-            said = form.values().items()
-            typed[target] = {key: value for key, value in said if _filled(value)}
+        for section in self._filled_in():
+            section.form.commit()
+            said = section.form.values().items()
+            typed[section.target] |= {key: one for key, one in said if _filled(one)}
 
         for note in self.notes:
             if note.target in typed:
@@ -556,9 +602,9 @@ class Card(QWidget):
             flag = signed(note.target, FLAG) if note.key == NOTE else ""
             note.by.setText(signed(note.target, note.key) or flag or "none")
 
-        for target in self._filled_in():
-            for key, row in self.sections[target].form.rows.items():
-                said = (row.field.description, signed(target, key))
+        for section in self._filled_in():
+            for key, row in section.form.rows.items():
+                said = (row.field.description, signed(section.target, key))
                 row.editor.setToolTip("\n".join(filter(None, said)))
 
     def changes(self) -> dict[str, dict[str, Any]]:
@@ -587,7 +633,7 @@ class Card(QWidget):
     def save(self) -> None:
         """Write what changed."""
         changes = self.changes()
-        forms = [self.sections[target].form for target in self._filled_in()]
+        forms = [section.form for section in self._filled_in()]
         problems = [problem for form in forms for problem in form.problems()]
 
         if problems:

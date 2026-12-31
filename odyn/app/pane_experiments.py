@@ -27,20 +27,22 @@ from PySide6.QtWidgets import (
 )
 
 from ..browse import (
+    ENTERED,
     EXPERIMENT,
     FLAG,
     GROUP,
     LINKS,
     METADATA,
     MOUSE,
-    MOUSE_DATA,
     NOTE,
     SESSION,
+    ZSTACK,
     Pipeline,
     annotation,
     flagged,
     linked,
     notes,
+    objective,
     recordings,
     where,
 )
@@ -62,8 +64,8 @@ ALL_FIELDS = "All fields"
 # The columns every view starts with, but for the one the rows are grouped by
 FIRST_COLUMNS = ("Day", "Mouse", "Exp", "Group")
 
-# The columns of each overview, after those and before the notes. A field goes by
-# its column in `recordings`, and what is not a field by its name
+# The columns of each overview, after those and before the notes. A field goes
+# by its column in `recordings`, and what is not a field by its name
 OVERVIEWS = {
     "QC overview": ("Goal", "Obj", "depth_goal", "QC"),
     "Acq overview": (
@@ -87,8 +89,8 @@ OVERVIEWS = {
     ),
 }
 
-# What is in the columns "Exp", "Goal", "Obj" and "Notes" already
-SAID_ALREADY = {"Type", "Objective", "goal"} | {
+# What is in the columns "Goal" and "Notes" already
+SAID_ALREADY = {"goal"} | {
     around + key for around in ("", "session_", "mouse_") for key in (NOTE, FLAG)
 }
 
@@ -279,19 +281,23 @@ class ExperimentsPane(QWidget):
         self._show_known(key)
 
     def _show_known(self, key: tuple[str, int]) -> None:
-        """On the card, what goes with the recording `key`, and its progress."""
+        """What is known of the recording `key`, on the card, and its progress."""
         row = self.rows[key]
         said = linked(self._links(row), row["day"])
 
         for name, target in (("Odor panel", "panel"), ("Pupil videos", "videos")):
             said[name] = link(target, said[name]) if said[name] else ""
 
-        self.card.show_linked(said | self._around(key))
+        self.card.show_known(said | self._around(key))
         self.card.show_progress(self._pipeline(key))
 
     def _around(self, key: tuple[str, int]) -> dict[str, str]:
-        """Links to the other recordings of the mouse of `key`."""
-        row, around = self.rows[key], {"Same day": [], "Other days": []}
+        """
+        Links to the other recordings of the mouse of `key`, and to the
+        experiment a z-stack was taken for.
+        """
+        row = self.rows[key]
+        around = {"Experiment": [], "Same day": [], "Other days": []}
 
         for (kind, row_id), one in self.rows.items():
             if one["mouse_id"] != row["mouse_id"] or (kind, row_id) == key:
@@ -300,8 +306,11 @@ class ExperimentsPane(QWidget):
             today = one["day"] == row["day"]
             text = _name(one) if today else f"{show_day(one['day'])} {_name(one)}"
             text = text.replace(" ", "\N{NO-BREAK SPACE}")
-            near = around["Same day" if today else "Other days"]
-            near.append(link(f"{kind}:{row_id}", text))
+            text = link(f"{kind}:{row_id}", text)
+            around["Same day" if today else "Other days"].append(text)
+
+            if key[0] == ZSTACK and (kind, row_id) == (EXPERIMENT, row["exp_id"]):
+                around["Experiment"].append(text)
 
         return {name: ", ".join(links) for name, links in around.items()}
 
@@ -340,7 +349,7 @@ class ExperimentsPane(QWidget):
             "Exp": _name,
             "Group": lambda row: row["group_id"],
             "Goal": _goal,
-            "Obj": METADATA["Objective"],
+            "Obj": objective,
             "QC": self._qc,
         }
         columns = {name: (name, cell) for name, cell in cells.items()}
@@ -356,7 +365,8 @@ class ExperimentsPane(QWidget):
                 columns[f"{target}_{field.key}" if around else field.key] = title, cell
 
         links = {name: partial(self._linked, of=of) for name, of in LINKS.items()}
-        read = METADATA | links | MOUSE_DATA
+        mouse = {f"Mouse {one.lower()}": cell for one, cell in ENTERED[MOUSE].items()}
+        read = METADATA | links | mouse
         columns |= {name: (name, cell) for name, cell in read.items()}
         columns["Notes"] = "Notes", lambda row: notes(row["kind"], row)
 

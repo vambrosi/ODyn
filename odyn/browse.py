@@ -145,16 +145,33 @@ def annotation(row: Mapping[str, Any], target: str, key: str) -> Any:
     return row.get(name + ANNOTATED, row.get(name))
 
 
-def _rounded(column: str, digits: int) -> Callable[[Mapping[str, Any]], Any]:
+Said = Callable[[Mapping[str, Any]], Any]  # what is said of a row
+
+
+def objective(row: Mapping[str, Any]) -> str:
+    return f"{int(row['objective'])}x"
+
+
+def _rounded(column: str, digits: int) -> Said:
     return lambda row: round(row[column], digits)
 
 
-# What a row of `recordings` has besides its annotations and its group, by name:
-# every column of its tables but the ids that join them. What its files say is
-# `METADATA`, blank for what it has not (the slices of a loop)
-METADATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
-    "Type": lambda row: "z-stack" if pd.isna(row["exp_type"]) else row["exp_type"],
-    "Objective": lambda row: f"{int(row['objective'])}x",
+# What a row of `recordings` has besides its annotations and its group: every
+# column of its tables but the ids that join them. What someone entered, by what
+# it is about and its name in the form for it
+ENTERED: dict[str, dict[str, Said]] = {
+    EXPERIMENT: {"Type": lambda row: row["exp_type"], "Objective": objective},
+    ZSTACK: {"Objective": objective},
+    MOUSE: {
+        "Sex": lambda row: row["mouse_sex"],
+        "Date of birth": lambda row: row["mouse_dob"],
+        "Lines": lambda row: row["lines"],
+        "Viruses": lambda row: row["viruses"],
+    },
+}
+
+# And what its files say, blank for what it has not (the slices of a loop)
+METADATA: dict[str, Said] = {
     "Start": lambda row: f"{row['start']:%H:%M}",
     "Size (px)": lambda row: f"{int(row['width_px'])} x {int(row['height_px'])}",
     "Size (µm)": lambda row: f"{row['width_um']:.0f} x {row['height_um']:.0f}",
@@ -166,12 +183,6 @@ METADATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
     "Z step (µm)": _rounded("z_step_um", 1),
     "Slices": lambda row: row["slice_count"],
     "Path": lambda row: row["path"],
-}
-MOUSE_DATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
-    "Mouse sex": lambda row: row["mouse_sex"],
-    "Mouse DOB": lambda row: row["mouse_dob"],
-    "Mouse lines": lambda row: row["lines"],
-    "Mouse viruses": lambda row: row["viruses"],
 }
 
 
@@ -251,9 +262,9 @@ def where(kind: str, row: Mapping[str, Any]) -> str:
 
 
 def facts(kind: str, row: Mapping[str, Any], acquisitions: None | int = None) -> str:
-    """What matters most of `METADATA`, in a line."""
+    """What matters most of a recording, in a line."""
     size = f"{METADATA['Size (µm)'](row)} µm"
-    said = [METADATA["Objective"](row)]
+    said = [objective(row)]
 
     if kind == ZSTACK:
         said += [

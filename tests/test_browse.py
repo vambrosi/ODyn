@@ -9,8 +9,8 @@ from generate_data import some_recordings
 
 from odyn import Database
 from odyn.browse import (
+    ENTERED,
     METADATA,
-    MOUSE_DATA,
     Pipeline,
     annotation,
     facts,
@@ -97,12 +97,18 @@ def test_every_column_of_the_files_and_the_mouse_has_a_name(tmp_path):
     db = some_recordings(tmp_path)
     table = recordings(db)
     loop, stack = [Reads(table.loc[key]) for key in (("experiment", 1), ("zstack", 1))]
-    said = {name: cell(loop) for name, cell in (METADATA | MOUSE_DATA).items()}
-    assert (said["Type"], said["Start"]) == ("loop", "10:00")
-    assert (said["Size (px)"], said["Size (µm)"]) == ("1024 x 512", "1000 x 500")
-    assert said["Mouse lines"] == "DAT-Cre (het), TIGRE2 (het)"
-    said = {name: cell(stack) for name, cell in METADATA.items()}
-    assert (said["Type"], said["Slices"], said["Z end (µm)"]) == ("z-stack", 61, -120)
+
+    def said(row, cells) -> dict:
+        return {name: cell(row) for name, cell in cells.items()}
+
+    files = said(loop, METADATA)
+    assert (files["Start"], files["Size (px)"]) == ("10:00", "1024 x 512")
+    assert files["Size (µm)"] == "1000 x 500"
+    files = said(stack, METADATA)
+    assert (files["Slices"], files["Z end (µm)"]) == (61, -120)
+    assert said(loop, ENTERED["experiment"]) == {"Type": "loop", "Objective": "20x"}
+    assert said(stack, ENTERED["zstack"]) == {"Objective": "20x"}
+    assert said(loop, ENTERED["mouse"])["Lines"] == "DAT-Cre (het), TIGRE2 (het)"
 
     # Only what joins the tables is left out, and what names a recording
     joins = {"session_id", "exp_id", "mouse_id", "group_id"}

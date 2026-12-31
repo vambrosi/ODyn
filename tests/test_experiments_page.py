@@ -36,6 +36,7 @@ from odyn.app.card import TITLES  # noqa: E402
 from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
+from odyn.app.pane_session import TIMING_KEYS  # noqa: E402
 from odyn.app.style import window_stylesheet  # noqa: E402
 from odyn.app.worker import DatabaseWorker  # noqa: E402
 from odyn.browse import pipelines  # noqa: E402
@@ -142,6 +143,16 @@ def notes_of(card) -> list[tuple[str, str, str, bool]]:
         (one.title.text(), one.by.text(), one.box.toPlainText(), one.flag.isChecked())
         for one in card.notes
     ]
+
+
+def read(part) -> dict[str, str]:
+    """What a part of the card has to read, by name."""
+    shown = [] if part.isHidden() else [r for r in part.rows if not r[0].isHidden()]
+
+    return {
+        name.text(): QTextDocumentFragment.fromHtml(value.text()).toPlainText()
+        for name, value in shown
+    }
 
 
 def annotations(page) -> list[tuple]:
@@ -429,22 +440,44 @@ def test_the_mouse_and_the_day_are_links(page):
     assert page.counts[-1] == "5 recordings of 2 mice"
 
 
+def test_the_card_is_divided_as_the_forms_are(page):
+    page.show_view({}, LINKED)
+    pick(page, E1)
+    card, about = page.card, page.card.sections
+    assert read(about["experiment"].above) == {"Type": "loop", "Objective": "20x"}
+    assert [*about["experiment"].form.rows][:2] == ["goal", "fov_description"]
+    assert [*about["timing"].form.rows] == list(TIMING_KEYS)
+    conditions = "baseline (1-80), ket/xyl (81-160)"
+    assert read(about["experiment"].below) == {"Conditions": conditions}
+    panel = "16 Odors, made 3 days before"
+    assert read(about["session"].below) == {"Odor panel": panel}
+    mouse = read(about["mouse"].above)
+    assert (mouse["Sex"], mouse["Lines"]) == ("F", "DAT-Cre (het), TIGRE2 (het)")
+
+    # Apart, what the files say and nobody entered
+    files = read(card.metadata)
+    assert (files["Size (px)"], files["Size (µm)"]) == ("1024 x 512", "1000 x 500")
+    assert files["Laser power 920 nm (%)"] == "30"  # a field nobody types
+    assert files["Programs"] == "passive (1-80, 81-160)"
+    assert "laser_power_920" not in about["experiment"].form.rows
+    assert not {"Type", "Objective", "Sex", "Conditions"} & set(files)
+
+    # A grab has no trials, and a z-stack may have been taken for an experiment
+    pick(page, E2)
+    assert about["timing"].isHidden() and not about["experiment"].isHidden()
+    assert read(about["experiment"].below) == {}
+    pick(page, STACK)
+    assert read(about["zstack"].above) == {"Objective": "20x", "Experiment": "e1"}
+    assert about["timing"].isHidden() and about["experiment"].isHidden()
+    assert read(card.metadata)["Slices"] == "61" and "Slices" not in files
+    assert "Sex" not in read(about["mouse"].above)  # nobody said
+
+
 def test_the_card_leads_to_what_goes_with_a_recording(page, monkeypatch):
-    def said():
-        rows = [row for row in page.card.linked.rows if not row[0].isHidden()]
-
-        return {
-            name.text(): QTextDocumentFragment.fromHtml(value.text()).toPlainText()
-            for name, value in rows
-        }
-
     page.rows[STACK]["mouse_id"] = 1  # another day of the mouse
     page.show_view({}, LINKED)
     pick(page, E1)
-    assert said() == {
-        "Conditions": "baseline (1-80), ket/xyl (81-160)",
-        "Programs": "passive (1-80, 81-160)",
-        "Odor panel": "16 Odors, made 3 days before",
+    assert read(page.card.linked) == {
         "Pupil videos": "160",
         "Same day": "e2 grab",
         "Other days": f"{show_day('2026-01-02')} z-stack (e1)",
@@ -458,7 +491,7 @@ def test_the_card_leads_to_what_goes_with_a_recording(page, monkeypatch):
         "odyn.app.card.QDesktopServices.openUrl",
         lambda url: opened.append(Path(url.toLocalFile())) or True,
     )
-    page.card.linked.followed.emit("panel")
+    page.card.sections["session"].below.followed.emit("panel")
     page.card.linked.followed.emit("videos")
     assert panels == ["16 Odors"]
     assert opened == [page.context.main_folder / "20260101/m1/camera"]
@@ -478,7 +511,7 @@ def test_the_card_leads_to_what_goes_with_a_recording(page, monkeypatch):
     assert page.card.key == page.table.selected == E2
 
     page.show_view({}, {})
-    assert list(said()) == ["Same day", "Other days"]
+    assert list(read(page.card.linked)) == ["Same day", "Other days"]
 
 
 def test_the_card_writes_what_changed_and_nothing_else(page):
@@ -520,7 +553,7 @@ def test_the_card_writes_what_changed_and_nothing_else(page):
     card.notes[0].flag.setChecked(False)
     assert card.flag.isHidden()
     own["pmt_gain"].editor.clear()
-    own["block_iti_s"].editor.setText("35")
+    card.sections["timing"].form.rows["block_iti_s"].editor.setText("35")
     card.save_changes.click()
     assert not card.save_changes.isEnabled()  # until it is written
     settle(page)
@@ -564,33 +597,13 @@ def test_a_zstack_has_a_card_too(page):
     assert annotations(page) == [("zstack", 2, "z_landmark", "bubble")]
 
 
-def test_what_comes_from_the_files_is_on_the_card_to_read(page):
-    def read():
-        rows = [row for row in page.card.metadata.rows if not row[0].isHidden()]
-
-        return {name.text(): value.text() for name, value in rows}
-
-    pick(page, E1)
-    e1 = read()
-    assert (e1["Size (px)"], e1["Size (µm)"]) == ("1024 x 512", "1000 x 500")
-    assert e1["Laser power 920 nm (%)"] == "30"  # an annotation nobody types
-    assert e1["Mouse lines"] == "DAT-Cre (het), TIGRE2 (het)"
-    typed = page.card.sections["experiment"].form.rows
-    assert "laser_power_920" not in typed and "pmt_gain" in typed
-
-    # Only what a recording has: no slices in a loop, nor a sex for this mouse
-    pick(page, STACK)
-    assert read()["Slices"] == "61" and "Slices" not in e1
-    assert "Mouse sex" not in read()
-
-
 def test_the_empty_fields_wait_behind_a_button(page):
     pick(page, E1)
-    section = page.card.sections["experiment"]
+    section = page.card.sections["session"]
     rows = list(section.form.rows.values())
-    seen = [row for row in rows if not row.isHidden()]
-    assert seen[:6] == rows[:6] and len(seen) < len(rows)
-    assert section.more.text() == f"Show {len(rows) - len(seen)} more fields"
+    assert [row for row in rows if not row.isHidden()] == rows[:6] != rows
+    assert section.more.text() == f"Show {len(rows) - 6} empty fields"
+    assert page.card.sections["timing"].more.text() == "Show 7 empty fields"
 
     section.more.click()
     assert not any(row.isHidden() for row in rows)
