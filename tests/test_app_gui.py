@@ -2395,6 +2395,73 @@ def test_the_card_offers_what_can_be_done_at_each_step(window, tmp_path, monkeyp
     assert len(pending_requests(main)) == 1
 
 
+def test_several_experiments_are_downloaded_and_deleted_at_once(
+    window, tmp_path, monkeypatch
+):
+    import gc
+
+    monkeypatch.setenv("PATH", "")  # off the cluster: the recorded states
+    main = tmp_path / "data"
+    db, _ = a_tested_experiment(main)
+
+    with db._writing() as cur:
+        cur.execute("""
+            INSERT INTO zstacks
+                ( session_id, raw_path, zstack_start, height_px, width_px
+                , height_um, width_um, frame_rate, objective, frames_per_slice
+                , slice_count, z_step_um, z_start_um, z_end_um
+                ) VALUES ( 1, 'z_00001.tif', '2026-03-04 12:00:00', 512, 512
+                         , 500, 500, 30, 20, 10, 61, 2, 0, -120);
+            """)
+
+    del db
+    gc.collect()
+
+    page, board = window.experiments, window.board
+    window.show_page(page)
+    board.reload()
+    settle(window.context)
+    assert page.several.isHidden()
+
+    def buttons() -> list[str]:
+        return [button.text() for button in page.offers.buttons]
+
+    # Two rows, one with files to download
+    page.table.selectAll()
+    settle(window.context)
+    assert page.table.chosen() == [("zstack", 1), ("experiment", 1)]
+    assert page.count.text() == "2 selected" and page.card.isHidden()
+    assert not page.card.save_changes.isEnabled()
+    [text] = buttons()
+    assert text.startswith("Download 1 (")
+    page.offers.buttons[0].click()
+    assert buttons() == [] and window.download.isVisible()
+    wait_until(lambda: board.downloads is None)
+    settle(window.context)
+
+    # The same rows after the reload, now with files to delete
+    assert page.count.text() == "2 selected"
+    [text] = buttons()
+    assert text.startswith("Delete 1 local copy (")
+    page.offers.buttons[0].click()
+    settle(window.context)
+    assert buttons()[0].startswith("Download 1 (")
+
+    # One row again: its card
+    page.table.setCurrentItem(page.table.topLevelItem(0).child(1))
+    settle(window.context)
+    assert page.several.isHidden() and not page.card.isHidden()
+    assert page.card.key == ("experiment", 1)
+
+    # What was typed on it is asked about first
+    page.card.notes[0].box.setPlainText("look again")
+    monkeypatch.setattr(window.context, "confirm", lambda *_, **__: False)
+    page.table.selectAll()
+    assert page.several.isHidden() and page.table.chosen() == [("experiment", 1)]
+    assert page.card.notes[0].box.toPlainText() == "look again"
+    page.card.notes[0].box.clear()  # or it is asked about as the window closes
+
+
 def test_closing_stops_for_what_was_typed(window, monkeypatch):
     monkeypatch.setattr(window.experiments, "let_go", lambda: False)
     assert not window.close() and window.isVisible()

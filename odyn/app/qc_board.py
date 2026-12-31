@@ -385,6 +385,41 @@ class QcBoard(QObject):
 
         return found
 
+    def download_of(self, paths: Iterable[str]) -> None | Offer:
+        """Downloading what these experiments do not have here, if any."""
+        rows = self._rows(paths)
+        rows = rows[rows["local copy"].isin(TO_DOWNLOAD)]
+
+        if rows.empty or self.downloads is not None:  # one at a time
+            return None
+
+        text = f"Download {len(rows)} ({cache.human_size(rows['missing'].sum())})"
+        tip = "Download their files to this computer"
+
+        return Offer("download", tip, partial(self.download, list(rows.index)), text)
+
+    def delete_of(self, paths: Iterable[str]) -> None | Offer:
+        """Deleting what these experiments have here, if anything."""
+        rows = self._rows(paths)
+        rows = rows[~rows["local copy"].isin((cache.NOT_HERE, ""))]
+
+        if rows.empty or self.downloads is not None:
+            return None
+
+        copies = "local copy" if len(rows) == 1 else "local copies"
+        size = cache.human_size(rows["bytes"].sum())
+        text = f"Delete {len(rows)} {copies} ({size})"
+        tip = "Delete their files from this computer, not the server"
+
+        return Offer("remove", tip, partial(self.delete_local, list(rows.index)), text)
+
+    def _rows(self, paths: Iterable[str]) -> pd.DataFrame:
+        """The rows of some experiments, each group once."""
+        known = [self.pipelines[path] for path in paths if path in self.pipelines]
+        groups = {one.group_id for one in known}
+
+        return self.experiments[self.experiments.index.isin(groups)]
+
     # ----------------------------------------------------------------------- #
     # The copies on this computer
     # ----------------------------------------------------------------------- #

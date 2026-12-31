@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from ..utils import show_day
 from .models import HEADER_PADDING_PX, blank, show, sort_key
+from .offers import Offer
 from .style import CELL_PADDING_PX, TABLE_ROW_PX, text_color, window_colors
 from .symbols import colored_icon
 
@@ -45,13 +46,20 @@ LAST_COLUMN_PX = 120
 HEADING_SIZE, ROW_SIZE = QSize(0, 37), QSize(0, TABLE_ROW_PX)
 ARROW_PX = 20
 
+# How far past the end of a name a click is still on it
+LINK_PX = 8
+
 
 class Heading(NamedTuple):
-    """The `name` of a group of rows, what it is `about`, and their `count`."""
+    """
+    The `name` of a group of rows, what it is `about`, their `count`, and an
+    `offer` of something to do with all of them.
+    """
 
     name: str
     about: str = ""
     count: str = ""
+    offer: None | Offer = None
 
 
 class Mark(NamedTuple):
@@ -75,19 +83,23 @@ class Row(NamedTuple):
 class GroupedTable(QTreeWidget):
     """
     Rows of values under headings, which a click folds. `picked` fires with the
-    key of the row selected, and `named` with the name of a heading clicked, if
-    the names are `links`. While `searching`, what was folded shows too.
+    key of the row selected, or `several` with those of a few (Shift and Ctrl
+    select more), and `opened` with the key of one after a double click or
+    Return. `named` fires with the name of a heading clicked, if the names are
+    `links`. While `searching`, what was folded shows too.
 
     A click on the name of a column sorts the rows under each heading by it, then
     the other way, then not at all; the headings stay in order, and blanks go
     last. A double click between two names fits the first to its longest text,
     and a name can be dragged to another place, but for the `frozen` ones: these
-    stay first, and in view when the others scroll. The row selected, what is
+    stay first, and in view when the others scroll. The rows selected, what is
     folded, the sorting, the scroll, and how wide and where each column was left
     stay when the table is filled again, with the same columns or with others.
     """
 
     picked = Signal(object)
+    several = Signal(list)
+    opened = Signal(object)
     named = Signal(str)
 
     def __init__(self, parent=None):
@@ -106,6 +118,7 @@ class GroupedTable(QTreeWidget):
         self.setObjectName("registryTable")  # no frame: it meets the bars' lines
         self.setIndentation(0)
         self.setExpandsOnDoubleClick(False)
+        self.setSelectionMode(self.SelectionMode.ExtendedSelection)
         self.setHorizontalScrollMode(self.ScrollMode.ScrollPerPixel)
         self.setMouseTracking(True)
         header = self.header()
@@ -114,7 +127,8 @@ class GroupedTable(QTreeWidget):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.sectionClicked.connect(self._sort)
         header.sectionMoved.connect(self._moved)
-        self.currentItemChanged.connect(self._picked)
+        self.itemSelectionChanged.connect(self._picked)
+        self.itemDoubleClicked.connect(lambda item, _: self._open(item))
 
         # The names of the frozen columns, over the others while they scroll
         names = self.names = QHeaderView(Qt.Orientation.Horizontal, self)
@@ -135,6 +149,7 @@ class GroupedTable(QTreeWidget):
         again = sorted(columns) == sorted(self.columns)
         bars = self.verticalScrollBar(), self.horizontalScrollBar()
         scrolled = [bar.value() for bar in bars]
+        chosen = self.chosen()
         self._keep_widths()
         self.columns, self.groups = columns, groups
         self._shown = []
@@ -169,6 +184,10 @@ class GroupedTable(QTreeWidget):
             if row.key == self.selected:
                 self.setCurrentItem(item)
 
+        for item, row in zip(lines, self._shown):
+            if len(chosen) > 1:
+                item.setSelected(row.key in chosen)
+
         self.blockSignals(False)
         name, down = self.sorted_by or (None, False)
         order = Qt.SortOrder.DescendingOrder if down else Qt.SortOrder.AscendingOrder
@@ -190,7 +209,7 @@ class GroupedTable(QTreeWidget):
 
     def _heading(self, heading: Heading) -> QTreeWidgetItem:
         """A line for `heading`, which `drawRow` draws."""
-        item = QTreeWidgetItem(["  ".join(filter(None, heading))])
+        item = QTreeWidgetItem(["  ".join(filter(None, heading[:3]))])
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)
 
         for column in range(len(self.columns)):  # else Qt works out each cell's
@@ -246,19 +265,42 @@ class GroupedTable(QTreeWidget):
 
         return self.groups[self.indexOfTopLevelItem(item)][0]
 
-    def _picked(self, item: None | QTreeWidgetItem) -> None:
-        if item is None or self.heading_of(item) is not None:
-            return
+    def chosen(self) -> list[Any]:
+        """The keys of the rows selected, from the top."""
+        role = Qt.ItemDataRole.UserRole
 
-        row = self._shown[item.data(0, Qt.ItemDataRole.UserRole)]
+        return [
+            self._shown[place].key
+            for place in sorted(item.data(0, role) for item in self.selectedItems())
+        ]
 
-        if row.key != self.selected:
-            self.selected = row.key
-            self.picked.emit(row.key)
+    def _picked(self) -> None:
+        keys = self.chosen()
+
+        if len(keys) > 1:
+            self.selected = None  # not one, which is said again if it is next
+            self.several.emit(keys)
+        elif keys and keys[0] != self.selected:
+            self.selected = keys[0]
+            self.picked.emit(keys[0])
+
+    def _open(self, item: None | QTreeWidgetItem) -> None:
+        if item is not None and self.heading_of(item) is None:
+            row = self._shown[item.data(0, Qt.ItemDataRole.UserRole)]
+            self.opened.emit(row.key)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._open(self.currentItem())
+        else:
+            super().keyPressEvent(event)
 
     def select(self, key: Any) -> None:
         """Select the row of `key`, if it is shown, without saying so."""
         self.selected = key
+        self.blockSignals(True)
+        self.clearSelection()
+        self.blockSignals(False)
         self.fill(self.columns, self.groups)
         self.scrollTo(self.currentIndex())
 
@@ -276,42 +318,61 @@ class GroupedTable(QTreeWidget):
 
         return index if index.isValid() else self.currentIndex()
 
-    def _named_at(self, position) -> tuple[None | QTreeWidgetItem, bool]:
-        """The heading at a place of the view, and whether its name is there."""
+    def _heading_at(self, position) -> tuple[None | QTreeWidgetItem, str]:
+        """
+        The heading at a place of the view, and which of its links is there: its
+        "name", its "offer", or neither.
+        """
         item = self.itemAt(position)
         heading = self.heading_of(item)
 
         if heading is None:
-            return None, False
+            return None, ""
 
-        start = CELL_PADDING_PX + ARROW_PX + CELL_PADDING_PX
-        long = self.fontMetrics().horizontalAdvance(heading.name) + CELL_PADDING_PX
+        long = self.fontMetrics().horizontalAdvance
+        name = CELL_PADDING_PX + ARROW_PX + CELL_PADDING_PX
 
-        return item, self.links and start <= position.x() < start + long
+        if self.links and 0 <= position.x() - name < long(heading.name) + LINK_PX:
+            return item, "name"
+
+        if heading.offer is not None:
+            left = self.viewport().width() - position.x() - self._count_px(heading)
+
+            if 0 <= left < long(heading.offer.text):
+                return item, "offer"
+
+        return item, ""
+
+    def _count_px(self, heading: Heading) -> int:
+        """How far from the right end of a heading its offer ends."""
+        long = self.fontMetrics().horizontalAdvance(heading.count)
+
+        return CELL_PADDING_PX + long + 2 * CELL_PADDING_PX
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         super().mouseReleaseEvent(event)
-        item, named = self._named_at(event.position().toPoint())
+        item, there = self._heading_at(event.position().toPoint())
 
         if item is None or event.button() != Qt.MouseButton.LeftButton:
             return
 
-        name = self.heading_of(item).name
+        heading = self.heading_of(item)
 
-        if named:
-            self.named.emit(name)
-            return
-
-        item.setExpanded(not item.isExpanded())
-        keep = self.folded.discard if item.isExpanded() else self.folded.add
-        keep(name)
+        if there == "name":
+            self.named.emit(heading.name)
+        elif there == "offer":
+            heading.offer.do()
+        else:
+            item.setExpanded(not item.isExpanded())
+            keep = self.folded.discard if item.isExpanded() else self.folded.add
+            keep(heading.name)
 
     def viewportEvent(self, event) -> bool:  # noqa: N802 (Qt's name)
         if event.type() == QEvent.Type.MouseMove:
-            _, named = self._named_at(event.position().toPoint())
+            _, there = self._heading_at(event.position().toPoint())
             shape = Qt.CursorShape
             self.viewport().setCursor(
-                shape.PointingHandCursor if named else shape.ArrowCursor
+                shape.PointingHandCursor if there else shape.ArrowCursor
             )
 
         return super().viewportEvent(event)
@@ -340,8 +401,8 @@ class GroupedTable(QTreeWidget):
             row.adjusted(0, row.height() - 1, 0, 0), QColor(colors["rule"])
         )
 
-        # From the left: the arrow, the name, and what it is about. The count is
-        # at the right
+        # From the left: the arrow, the name, what it is about. At the right,
+        # the count, and before it what can be done
         room = row.adjusted(CELL_PADDING_PX, 0, -CELL_PADDING_PX, -1)
         top = room.y() + (room.height() - ARROW_PX) // 2
         arrow = colored_icon("unfolded" if item.isExpanded() else "folded", "computed")
@@ -349,6 +410,12 @@ class GroupedTable(QTreeWidget):
         room.setLeft(room.left() + ARROW_PX + CELL_PADDING_PX)
         painter.setPen(dim)
         painter.drawText(room, sides.AlignVCenter | sides.AlignRight, heading.count)
+
+        if heading.offer is not None:
+            before = room.adjusted(0, 0, CELL_PADDING_PX - self._count_px(heading), 0)
+            right = sides.AlignVCenter | sides.AlignRight
+            painter.setPen(text_color("info"))
+            painter.drawText(before, right, heading.offer.text)
 
         for text, font, color in (
             (heading.name, bold, name),

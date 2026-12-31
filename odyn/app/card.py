@@ -535,6 +535,22 @@ class Card(QWidget):
         self.save_changes.setEnabled(not self.context.worker.read_only)
         self.reading.start()
 
+    def show_only(self, title: str, facts: str = "") -> None:
+        """Show what something is called (`title`), and no row of the table."""
+        self.key, self.row, self.targets, self.stored = None, {}, {}, {}
+        self.reading.stop()
+        self.title.setText(title)
+        self.facts.setText(facts)
+
+        for part in (self.about, self.flag, self.metadata, self.linked, self.progress):
+            part.hide()
+
+        for section in self.sections.values():
+            section.hide()
+
+        for button in (self.show_folder, self.save_changes):
+            button.setEnabled(False)
+
     def show_known(self, values: Mapping[str, str]) -> None:
         """
         What is known of the row and cannot be changed here, under what it is

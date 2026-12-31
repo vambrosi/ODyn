@@ -54,9 +54,10 @@ from .context import Context
 from .filters import Filters
 from .grouped import GroupedTable, Heading, Mark, Row
 from .models import blank, show
+from .offers import Offers
 from .pane_registry import TableAndForm
 from .qc_board import QcBoard
-from .style import COMBO_EXTRA_PX, text_color
+from .style import COMBO_EXTRA_PX, SECTIONS_PX, SIDE_MARGINS, heading, text_color
 from .symbols import colored_icon
 
 BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
@@ -154,7 +155,8 @@ class ListAndCard(TableAndForm):
 
 class ExperimentsPane(QWidget):
     """
-    The table of `browse.recordings`, and the card of the row selected.
+    The table of `browse.recordings`, and the card of the row selected, or what
+    can be done with several.
 
     The table is read again each time the page is shown, and when something is
     written here. What was typed on the card and not saved stays through both,
@@ -209,6 +211,7 @@ class ExperimentsPane(QWidget):
 
         self.table = GroupedTable()
         self.table.picked.connect(self._pick)
+        self.table.several.connect(lambda _: self._pick_several())
         self.table.named.connect(lambda name: self.mouse_wanted.emit(int(name[1:])))
         left = QWidget()
         side = QVBoxLayout(left)
@@ -221,9 +224,23 @@ class ExperimentsPane(QWidget):
 
         self.card = Card(context)
         self.card.followed.connect(self._follow)
+        self.count, self.offers = heading(name="path"), Offers()
+        self.several = QWidget()  # in place of the card
+        column = QVBoxLayout(self.several)
+        column.setContentsMargins(*SIDE_MARGINS)
+        column.setSpacing(SECTIONS_PX)
+        column.addWidget(self.count)
+        column.addWidget(self.offers, 0, Qt.AlignmentFlag.AlignLeft)
+        column.addStretch(1)
+        self.several.hide()
+        side = QWidget()
+        both = QVBoxLayout(side)
+        both.setContentsMargins(0, 0, 0, 0)
+        both.addWidget(self.several)
+        both.addWidget(self.card)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(ListAndCard(left, self.card, self.card.buttons))
+        layout.addWidget(ListAndCard(left, side, self.card.buttons))
         context.changed.connect(lambda: self.isVisible() and self.reload())
         board.loaded.connect(lambda: self.show_view(board.pipelines, board.summary))
 
@@ -278,6 +295,9 @@ class ExperimentsPane(QWidget):
             if self.card.key in self.rows:
                 self._show_known(self.card.key)
 
+            if not self.several.isHidden():
+                self._show_several()
+
     def _pipeline(self, key: None | tuple[str, int]) -> None | Pipeline:
         """How far the experiment `key` is (`None` for a z-stack, or before any job)."""
         if key not in self.rows or key[0] != EXPERIMENT:
@@ -286,8 +306,20 @@ class ExperimentsPane(QWidget):
         return self.progress.get(self.rows[key]["path"])
 
     def _show_card(self, key: tuple[str, int]) -> None:
+        self.several.hide()
+        self.card.show()
         self.card.show_row(key, self.rows[key])
         self._show_known(key)
+
+    def _show_several(self) -> None:
+        """What can be done with the rows selected, in place of the card."""
+        paths = {self.rows[key]["path"] for key in self.table.chosen()}
+        self.count.setText(f"{len(paths)} selected")
+        offers = self.board.download_of(paths), self.board.delete_of(paths)
+        self.offers.show_offers([one for one in offers if one is not None])
+        self.card.show_only("")
+        self.card.hide()
+        self.several.show()
 
     def _show_known(self, key: tuple[str, int]) -> None:
         """What is known of the recording `key`, on the card, and its progress."""
@@ -502,6 +534,12 @@ class ExperimentsPane(QWidget):
     def _pick(self, key: tuple[str, int]) -> None:
         if self.let_go():
             self._show_card(key)
+        else:
+            self.table.select(self.card.key)
+
+    def _pick_several(self) -> None:
+        if self.let_go():
+            self._show_several()
         else:
             self.table.select(self.card.key)
 

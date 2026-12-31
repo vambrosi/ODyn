@@ -34,6 +34,7 @@ from odyn import Database  # noqa: E402
 from odyn.app.card import TITLES  # noqa: E402
 from odyn.app.context import Context  # noqa: E402
 from odyn.app.grouped import GroupedTable, Heading, Row  # noqa: E402
+from odyn.app.offers import Offer  # noqa: E402
 from odyn.app.pane_experiments import ExperimentsPane  # noqa: E402
 from odyn.app.pane_session import TIMING_KEYS  # noqa: E402
 from odyn.app.qc_board import QcBoard  # noqa: E402
@@ -236,6 +237,63 @@ def test_a_table_with_headings_sorts_folds_and_keeps_its_place(app):
     assert [row["Depth"] for row in rows_of(table)] == ["10", "9"]
 
 
+def test_several_rows_are_selected_and_a_heading_acts_on_all_of_its_own(app):
+    table, said, done = GroupedTable(), [], []
+    table.picked.connect(said.append)
+    table.several.connect(said.append)
+    table.opened.connect(lambda key: done.append(f"open {key}"))
+    fetch = Offer("download", "", lambda: done.append("download"), "Download 2")
+    rows = {key: Row(key, {"Exp": key}) for key in ("e1", "e2", "e3")}
+    m2 = Heading("m2", count="2", offer=fetch), [rows["e1"], rows["e2"]]
+    groups = [m2, (Heading("m1", count="1"), [rows["e3"]])]
+    table.resize(500, 300)
+    table.fill(["Exp"], groups)
+    table.show()
+    table.grab()  # draws the headings
+    top, e1, e2, _, e3 = lines(table)
+
+    def select(item, key=Qt.KeyboardModifier.NoModifier) -> None:
+        middle = table.visualItemRect(item).center()
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, key, middle)
+
+    # Those between two clicks, but for the heading, and one more or less
+    select(e1)
+    select(e3, Qt.KeyboardModifier.ShiftModifier)
+    select(e2, Qt.KeyboardModifier.ControlModifier)
+    assert said == ["e1", ["e1", "e2", "e3"], ["e1", "e3"]]
+
+    # They stay when it is filled again, those that are still there
+    table.fill(["Exp"], groups[:1])
+    assert table.chosen() == ["e1"]
+    table.fill(["Exp"], groups)
+    said.clear()
+    _, e1, e2, _, e3 = lines(table)
+    select(e2)
+    select(e1, Qt.KeyboardModifier.ShiftModifier)
+    table.fill(["Exp"], groups)
+    assert table.chosen() == ["e1", "e2"] and said == ["e2", ["e1", "e2"]]
+    table.select("e3")
+    assert table.chosen() == ["e3"] and len(said) == 2
+
+    # Return opens the row the keys are at, and a double click its own
+    QTest.keyClick(table, Qt.Key.Key_Return)
+    e2 = lines(table)[2]
+    select(e2)
+    middle = table.visualItemRect(e2).center()
+    QTest.mouseDClick(table.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+    assert done == ["open e3", "open e2"]
+
+    # What a heading offers is before its count, and does not fold it
+    done.clear()
+    top = lines(table)[0]
+    end = table.viewport().width()
+    count = table.fontMetrics().horizontalAdvance("2")
+    click(table, top, end - count - 40)
+    assert done == ["download"] and top.isExpanded()
+    click(table, top, end - 10)
+    assert done == ["download"] and not top.isExpanded()
+
+
 class MacMargins(QProxyStyle):
     """Leaves as much around the text of a cell as macOS does."""
 
@@ -387,11 +445,11 @@ def test_the_first_columns_stay_in_view(app):
 def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     first, second = show_day("2026-01-01"), show_day("2026-01-02")
     assert [row[:4] for row in shown(page.table)] == [
-        ("m2", "", "3 recordings"),
+        Heading("m2", "", "3 recordings"),
         [second, "z-stack (e1)", "", ""],
         [second, "e1", "3", ""],
         [second, "z-stack", "", ""],
-        ("m1", "DAT-Cre (het), TIGRE2 (het), F", "2 recordings"),
+        Heading("m1", "DAT-Cre (het), TIGRE2 (het), F", "2 recordings"),
         [first, "e2 grab", "2", "before and after ket"],
         [first, "e1", "1", "deep cells"],
     ]
@@ -402,7 +460,7 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     ]
 
     page.grouping.setCurrentText("Day")
-    assert shown(page.table)[0] == ("Jan 2, 2026", "", "3 recordings")
+    assert shown(page.table)[0] == Heading("Jan 2, 2026", "", "3 recordings")
     assert shown(page.table)[1][:2] == ["m2", "z-stack (e1)"]
 
     # Rows with every word, wherever it is
