@@ -312,9 +312,6 @@ class ExperimentsPane(QWidget):
         if self.at in self.listed:
             self._show_known(self.listed[self.at])
 
-        if not self.several.isHidden():
-            self._show_several()
-
     def _list(self) -> None:
         """Set the rows that the table can have."""
         self.listed = self.rows
@@ -335,15 +332,15 @@ class ExperimentsPane(QWidget):
         self._show_known(row)
 
     def _show_several(self) -> None:
-        """What can be done with the rows selected, in place of the card."""
+        """What can be done with the rows selected, if any, and not the card."""
         paths = {self.listed[key]["path"] for key in self.table.chosen()}
         self.at = None
         self.count.setText(f"{len(paths)} selected")
         offers = self.board.download_of(paths), self.board.delete_of(paths)
         self.offers.show_offers([one for one in offers if one is not None])
-        self.card.show_only("")
-        self.card.hide()
-        self.several.show()
+        self.card.show_only("Pick a row in the table")
+        self.card.setHidden(bool(paths))
+        self.several.setHidden(not paths)
 
     def _show_known(self, row: dict) -> None:
         """What goes with a row of the table, on the card, and its progress."""
@@ -488,6 +485,9 @@ class ExperimentsPane(QWidget):
             list(cells),
             [(self._titled(name, rows), rows) for name, rows in groups.items()],
         )
+
+        if self.at is None and not self.several.isHidden():  # fewer may be left
+            self._show_several()
 
         if self.isVisible():  # else it would be said of another page
             self.counted.emit(self._summed(found, some))

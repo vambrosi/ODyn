@@ -14,6 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
 except ImportError as error:  # a missing library, not a missing module
@@ -272,6 +274,35 @@ def test_the_card_stays_with_an_experiment_as_it_moves_on(make, view):
     done = page.table.topLevelItem(page.table.topLevelItemCount() - 1)
     assert not done.isExpanded()
     page.card.notes[0].box.clear()
+
+
+def test_the_rows_selected_stay_as_the_list_is_read_again(make, view):
+    page = make()
+    settle(page)
+    table, shift = page.table, Qt.KeyboardModifier.ShiftModifier
+
+    def select(n: int, held=Qt.KeyboardModifier.NoModifier) -> list[str]:
+        """Click on the row under a heading: the steps of those selected."""
+        place = table.visualItemRect(table.topLevelItem(n).child(0)).center()
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, held, place)
+
+        return [step for _, step in table.chosen()]
+
+    assert select(0) == ["fill in"]
+    assert select(3, shift) == ["fill in", "sync", "raw", "pick"]
+    view()
+    page.refresh()
+    settle(page)
+    assert page.count.text() == "3 selected"  # as two rows are of the same one
+    assert select(1, shift) == ["fill in", "sync"]
+    assert page.count.text() == "2 selected"
+
+    # The side panel is for those the search leaves, if any
+    page.search.setText("m1")
+    assert table.chosen() == [(E2, "sync")] and page.count.text() == "1 selected"
+    page.search.setText("nothing like it")
+    assert page.several.isHidden() and not page.card.isHidden()
+    assert page.card.title.text() == "Pick a row in the table"
 
 
 def test_a_group_of_several_experiments_has_one_row(make, view):

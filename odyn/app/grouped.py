@@ -14,9 +14,18 @@ from __future__ import annotations
 
 import datetime as dt
 
+from collections.abc import Iterable
 from typing import Any, NamedTuple
 
-from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QRect,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QHeaderView,
@@ -48,6 +57,9 @@ ARROW_PX = 20
 
 # How far past the end of a name a click is still on it
 LINK_PX = 8
+
+# What a click does to the rows selected. `Current` is for Shift
+Flag = QItemSelectionModel.SelectionFlag
 
 
 class Heading(NamedTuple):
@@ -114,6 +126,10 @@ class GroupedTable(QTreeWidget):
         self.widths: dict[str, int] = {}  # of the columns shown so far, by name
         self.places: list[str] = []  # the columns, as last dragged
         self._shown: list[Row] = []  # an item has the place of its row in it
+        self._items: dict[Any, QTreeWidgetItem] = {}  # by the key of its row
+        self._anchor: Any = None  # the key of the row that Shift starts from
+        self._before: set[Any] = set()  # those selected when it was picked
+        self._on_row = False  # whether the mouse last went down on one
 
         self.setObjectName("registryTable")  # no frame: it meets the bars' lines
         self.setIndentation(0)
@@ -149,7 +165,7 @@ class GroupedTable(QTreeWidget):
         again = sorted(columns) == sorted(self.columns)
         bars = self.verticalScrollBar(), self.horizontalScrollBar()
         scrolled = [bar.value() for bar in bars]
-        chosen = self.chosen()
+        chosen, now = self.chosen(), self._key(self.currentItem())
         self._keep_widths()
         self.columns, self.groups = columns, groups
         self._shown = []
@@ -180,13 +196,13 @@ class GroupedTable(QTreeWidget):
                 item.setFirstColumnSpanned(True)
                 item.setExpanded(self.searching or heading.name not in self.folded)
 
-        for item, row in zip(lines, self._shown):
-            if row.key == self.selected:
-                self.setCurrentItem(item)
+        self._items = {row.key: item for item, row in zip(lines, self._shown)}
 
-        for item, row in zip(lines, self._shown):
-            if len(chosen) > 1:
-                item.setSelected(row.key in chosen)
+        if self.selected is not None:
+            self.setCurrentItem(self._items.get(self.selected))
+        else:
+            self._mark(chosen)
+            self.setCurrentItem(self._items.get(now), 0, Flag.NoUpdate)
 
         self.blockSignals(False)
         name, down = self.sorted_by or (None, False)
@@ -265,14 +281,68 @@ class GroupedTable(QTreeWidget):
 
         return self.groups[self.indexOfTopLevelItem(item)][0]
 
+    def _key(self, item: None | QTreeWidgetItem) -> Any:
+        """The key of the row an item shows, `None` for a heading."""
+        place = None if item is None else item.data(0, Qt.ItemDataRole.UserRole)
+
+        return None if place is None else self._shown[place].key
+
+    def _mark(self, keys: Iterable[Any]) -> None:
+        """Select the rows of `keys`, and no others."""
+        rows = QItemSelection()
+
+        for key in self._items.keys() & keys:
+            index = self.indexFromItem(self._items[key])
+            rows.select(index, index)
+
+        self.selectionModel().select(rows, Flag.ClearAndSelect | Flag.Rows)
+
+    def selectionCommand(self, index, event=None):  # noqa: N802 (Qt's name)
+        """What a click or a key does to the selection, if it is on a row."""
+        if self._key(self.itemFromIndex(index)) is None:
+            return Flag.NoUpdate
+
+        return super().selectionCommand(index, event)
+
+    def setSelection(self, rect, command) -> None:  # noqa: N802 (Qt's name)
+        """
+        Select the rows that a click, a key or a drag asks for, up to the one at
+        the end of `rect`. Shift starts from the last row picked. Qt forgets it
+        when the table is filled again, so its key is kept here.
+        """
+        key = self._key(self.itemAt(rect.bottomRight()))
+
+        if self.state() != self.State.DragSelectingState:
+            self._on_row = key is not None
+
+            if key is not None and not command & Flag.Current:
+                more = command and not command & Flag.Clear  # with Ctrl
+                self._anchor, self._before = key, set(self.chosen() if more else ())
+            elif self.selected is not None:
+                self._anchor, self._before = self.selected, set()
+
+        if key is None or not self._on_row:
+            return
+
+        unfolded = [
+            one
+            for one, item in self._items.items()
+            if item.parent() is None or item.parent().isExpanded()
+        ]
+        self._anchor = self._anchor if self._anchor in unfolded else key
+        first, last = sorted(map(unfolded.index, (self._anchor, key)))
+        taken = set(unfolded[first : last + 1])
+
+        if command & Flag.Select:
+            self._mark(self._before | taken)
+        elif command & Flag.Deselect and self._before - taken:  # one stays
+            self._mark(self._before - taken)
+
     def chosen(self) -> list[Any]:
         """The keys of the rows selected, from the top."""
-        role = Qt.ItemDataRole.UserRole
+        selected = set(map(self._key, self.selectedItems()))
 
-        return [
-            self._shown[place].key
-            for place in sorted(item.data(0, role) for item in self.selectedItems())
-        ]
+        return [key for key in self._items if key in selected]
 
     def _picked(self) -> None:
         keys = self.chosen()
@@ -285,9 +355,8 @@ class GroupedTable(QTreeWidget):
             self.picked.emit(keys[0])
 
     def _open(self, item: None | QTreeWidgetItem) -> None:
-        if item is not None and self.heading_of(item) is None:
-            row = self._shown[item.data(0, Qt.ItemDataRole.UserRole)]
-            self.opened.emit(row.key)
+        if (key := self._key(item)) is not None:
+            self.opened.emit(key)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -355,10 +424,15 @@ class GroupedTable(QTreeWidget):
         return CELL_PADDING_PX + long + 2 * CELL_PADDING_PX
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt's name)
+        dragged = self.state() == self.State.DragSelectingState  # over some row
         super().mouseReleaseEvent(event)
+
+        if len(self.chosen()) == 1:  # it may be what is left of several
+            self._picked()
+
         item, there = self._heading_at(event.position().toPoint())
 
-        if item is None or event.button() != Qt.MouseButton.LeftButton:
+        if item is None or dragged or event.button() != Qt.MouseButton.LeftButton:
             return
 
         heading = self.heading_of(item)
@@ -490,7 +564,7 @@ class GroupedTable(QTreeWidget):
         """The cell at a place of the view, the frozen ones over the others."""
         index, scrolled = super().indexAt(position), self.header().offset()
 
-        if index.isValid() and scrolled and position.x() < self._frozen_px():
+        if index.isValid() and scrolled and 0 <= position.x() < self._frozen_px():
             at_rest = self.header().logicalIndexAt(position.x() - scrolled)
             index = index.siblingAtColumn(at_rest)
 

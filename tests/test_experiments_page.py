@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Needs Qt and the system libraries it loads: skipped where either is missing
 try:
     from PySide6.QtCore import QEventLoop, QPoint, QRect, QSize, Qt
-    from PySide6.QtGui import QTextDocumentFragment
+    from PySide6.QtGui import QMouseEvent, QTextDocumentFragment
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
@@ -305,6 +305,93 @@ def test_several_rows_are_selected_and_a_heading_acts_on_all_of_its_own(app):
     assert done == ["download"] and top.isExpanded()
     click(table, top, end - 10)
     assert done == ["download"] and not top.isExpanded()
+
+
+def test_shift_starts_from_the_last_row_picked_whatever_came_since(app):
+    table, picked, columns = GroupedTable(), [], [f"Field {n}" for n in range(14)]
+    table.picked.connect(picked.append)
+    table.frozen = 1
+    table.resize(400, 300)
+    table.show()
+    view, keys, left = table.viewport(), Qt.KeyboardModifier, Qt.MouseButton.LeftButton
+    shift, ctrl = keys.ShiftModifier, keys.ControlModifier
+
+    def fill(names: str) -> None:
+        """With four rows under each heading."""
+        rows = {name: [f"{name}{n}" for n in range(4)] for name in names}
+        groups = [
+            (Heading(name), [Row(key, dict.fromkeys(columns, key)) for key in some])
+            for name, some in rows.items()
+        ]
+        table.fill(columns, groups)
+
+    def at(text: str) -> QPoint:
+        item = next(one for one in lines(table) if one.text(0) == text)
+        table.scrollToItem(item)
+
+        return QPoint(60, table.visualItemRect(item).center().y())
+
+    def drag(*places: QPoint, held=keys.NoModifier) -> str:
+        """Press at the first of `places`, and let go at the last."""
+        QTest.mousePress(view, left, held, places[0])
+
+        for to in places[1:]:
+            move = QMouseEvent.Type.MouseMove, to, view.mapToGlobal(to)
+            app.sendEvent(view, QMouseEvent(*move, left, left, held))
+
+        QTest.mouseRelease(view, left, held, places[-1])
+
+        return " ".join(table.chosen())
+
+    def select(key: str, held=keys.NoModifier) -> str:
+        """Click on a row, with a hand that moves a little."""
+        return drag(at(key), at(key) + QPoint(2, 1), held=held)
+
+    # Filled again, with others above, and scrolled
+    fill("abc")
+    assert select("a1") == "a1"
+    assert select("b1", shift) == "a1 a2 a3 b0 b1"
+    fill("zabc")
+    assert select("a3", shift) == "a1 a2 a3"
+    table.verticalScrollBar().setValue(table.verticalScrollBar().maximum())
+    fill("zabc")
+    assert select("b0", shift) == "a1 a2 a3 b0"
+
+    # By the keys too, even scrolled sideways
+    fill("abc")
+    QTest.keyClick(table, Qt.Key.Key_Down, shift)
+    assert table.chosen() == ["a1", "a2", "a3", "b0", "b1"]
+    wait_until(lambda: table.horizontalScrollBar().maximum() > 200)
+    table.horizontalScrollBar().setValue(200)
+    QTest.keyClick(table, Qt.Key.Key_Down)
+    QTest.keyClick(table, Qt.Key.Key_Down, shift)
+    assert table.chosen() == ["b2", "b3"]
+    assert select("c1", shift) == "b2 b3 c0 c1"
+    table.select("c1")
+    assert select("c3", shift) == "c1 c2 c3"
+
+    # A heading folds, and they stay. A drag to or from one is no click on it
+    assert select("a2") == select("b") == "a2"
+    assert not table.topLevelItem(1).isExpanded()
+    assert select("c1", shift) == "a2 a3 c0 c1"
+    drag(at("b"))
+    assert drag(at("a2"), at("a3"), at("b")) == "a2 a3"
+    assert table.topLevelItem(1).isExpanded()
+    assert drag(at("b"), at("b0"), at("b1")) == "a2 a3"
+
+    # One more, and one less, but for the last. The one left is picked
+    picked.clear()
+    assert select("a1") == "a1"
+    assert select("a3", ctrl) == "a1 a3"
+    assert select("a1", ctrl) == select("a3", ctrl) == "a3"
+    assert select("b0", shift) == "a3 b0"
+    assert picked == ["a1", "a3"]
+    fill("b")
+    assert table.chosen() == ["b0"] and picked == ["a1", "a3"]
+    assert select("b0") == "b0" and picked == ["a1", "a3", "b0"]
+
+    # A click below the rows is on none
+    assert drag(QPoint(60, view.height() - 5)) == "b0"
 
 
 class MacMargins(QProxyStyle):
@@ -762,6 +849,17 @@ def test_the_empty_fields_wait_behind_a_button(page):
     assert not any(row.isHidden() for row in rows)
     section.more.click()
     assert sum(not row.isHidden() for row in rows) == 6
+
+
+def test_a_recording_added_since_has_its_card_once_it_is_read(page):
+    page.rows.pop(OTHER)  # as if it was not there yet
+    page._show()
+    page.table.selectAll()
+    assert page.count.text() == "4 selected" and not page.several.isHidden()
+    page.show_recording(OTHER)  # from the QC page
+    page.reload()
+    settle(page)
+    assert page.at == page.card.key == OTHER and page.several.isHidden()
 
 
 def test_what_was_typed_is_not_lost_without_asking(page, monkeypatch):
