@@ -316,14 +316,14 @@ def test_columns_fit_their_texts_and_stay_as_they_were_left(app, mac_margins):
 
 def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
     first, second = show_day("2026-01-01"), show_day("2026-01-02")
-    assert [row[:3] for row in shown(page.table)] == [
+    assert [row[:4] for row in shown(page.table)] == [
         ("m2", "", "3 recordings"),
-        [second, "z-stack (e1)", ""],
-        [second, "e1", ""],
-        [second, "z-stack", ""],
+        [second, "z-stack (e1)", "", ""],
+        [second, "e1", "3", ""],
+        [second, "z-stack", "", ""],
         ("m1", "DAT-Cre (het), TIGRE2 (het), F", "2 recordings"),
-        [first, "e2 grab", "before and after ket"],
-        [first, "e1", "deep cells"],
+        [first, "e2 grab", "2", "before and after ket"],
+        [first, "e1", "1", "deep cells"],
     ]
     assert page.counts[-1] == "5 recordings of 2 mice"
     assert [row["Notes"] for row in rows_of(page.table)][-2:] == [
@@ -341,9 +341,17 @@ def test_recordings_are_listed_by_mouse_by_day_and_by_words(page):
         assert [row["Exp"] for row in rows_of(page.table)] == ["e1"]
         assert page.counts[-1] == "1 of 5 recordings"
 
-    # What matters to someone recording, then everything there is
+    # Which one it is, in every view
     page.search.clear()
-    page.grouping.setCurrentText("Mouse")
+
+    for view in ("QC overview", "Acq overview", "All fields"):
+        page.columns.setCurrentText(view)
+        page.grouping.setCurrentText("Day")
+        assert page.table.columns[:3] == ["Mouse", "Exp", "Group"]
+        page.grouping.setCurrentText("Mouse")
+        assert page.table.columns[:3] == ["Day", "Exp", "Group"]
+
+    # What matters to someone recording, then everything there is
     page.columns.setCurrentText("Acq overview")
     first, *others, last = page.table.columns
     assert (first, last) == ("Day", "Notes") and "QC" not in others
@@ -570,10 +578,10 @@ def test_what_comes_from_the_files_is_on_the_card_to_read(page):
     typed = page.card.sections["experiment"].form.rows
     assert "laser_power_920" not in typed and "pmt_gain" in typed
 
-    # Only what a recording has: no slices in a loop, nor a group for a z-stack
+    # Only what a recording has: no slices in a loop, nor a sex for this mouse
     pick(page, STACK)
     assert read()["Slices"] == "61" and "Slices" not in e1
-    assert "Group" not in read() and "Mouse sex" not in read()
+    assert "Mouse sex" not in read()
 
 
 def test_the_empty_fields_wait_behind_a_button(page):

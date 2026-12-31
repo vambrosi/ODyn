@@ -149,9 +149,9 @@ def _rounded(column: str, digits: int) -> Callable[[Mapping[str, Any]], Any]:
     return lambda row: round(row[column], digits)
 
 
-# What a row of `recordings` has besides its annotations, by name: every column
-# of its tables but the ids that join them. What its files say is `METADATA`,
-# blank for what it has not (the slices of a loop)
+# What a row of `recordings` has besides its annotations and its group, by name:
+# every column of its tables but the ids that join them. What its files say is
+# `METADATA`, blank for what it has not (the slices of a loop)
 METADATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
     "Type": lambda row: "z-stack" if pd.isna(row["exp_type"]) else row["exp_type"],
     "Objective": lambda row: f"{int(row['objective'])}x",
@@ -165,7 +165,6 @@ METADATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {
     "Z end (µm)": _rounded("z_end_um", 1),
     "Z step (µm)": _rounded("z_step_um", 1),
     "Slices": lambda row: row["slice_count"],
-    "Group": lambda row: row["group_id"],
     "Path": lambda row: row["path"],
 }
 MOUSE_DATA: dict[str, Callable[[Mapping[str, Any]], Any]] = {

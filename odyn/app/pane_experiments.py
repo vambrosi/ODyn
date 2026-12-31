@@ -59,9 +59,11 @@ from .symbols import colored_icon
 BY_MOUSE, BY_DAY, NOT_GROUPED = "Mouse", "Day", "None"
 ALL_FIELDS = "All fields"
 
-# The columns of each overview, after the day, the mouse and the name of a
-# recording and before its notes. A field goes by its column in `recordings`,
-# and what is not a field by its name
+# The columns every view starts with, but for the one the rows are grouped by
+FIRST_COLUMNS = ("Day", "Mouse", "Exp", "Group")
+
+# The columns of each overview, after those and before the notes. A field goes by
+# its column in `recordings`, and what is not a field by its name
 OVERVIEWS = {
     "QC overview": ("Goal", "Obj", "depth_goal", "QC"),
     "Acq overview": (
@@ -323,7 +325,7 @@ class ExperimentsPane(QWidget):
         picked = OVERVIEWS.get(self.columns.currentText())
 
         if picked is not None:
-            wanted = ("Day", "Mouse", "Exp", *picked, "Notes")
+            wanted = (*FIRST_COLUMNS, *picked, "Notes")
             columns = {one: columns[one] for one in wanted if one in columns}
 
         columns.pop(self.grouping.currentText(), None)
@@ -336,6 +338,7 @@ class ExperimentsPane(QWidget):
             "Day": lambda row: date.fromisoformat(row["day"]),
             "Mouse": lambda row: f"m{int(row['mouse_id'])}",
             "Exp": _name,
+            "Group": lambda row: row["group_id"],
             "Goal": _goal,
             "Obj": METADATA["Objective"],
             "QC": self._qc,
