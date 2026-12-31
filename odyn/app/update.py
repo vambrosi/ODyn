@@ -11,8 +11,8 @@ It only updates when that is safe, and otherwise says why in the log:
 
 Git never asks for a password here (`GIT_TERMINAL_PROMPT=0`) and is stopped
 after `TIMEOUT_S`, so no network, or a slow one, never keeps the app from
-opening. When an update changes the packages this installation needs (in
-`pyproject.toml`: those of ODyn, and of the extras installed here, see
+opening. When an update needs a package this installation lacks (in
+`pyproject.toml`: one of ODyn, or of an extra installed here, see
 `needs_install`), the app says to run `pip install` rather than installing
 anything itself.
 
@@ -51,7 +51,7 @@ class Update:
     reason: str = ""
     commit: str = ""  # the short commit now checked out, once updated
     date: str = ""  # and its date
-    dependencies: bool = False  # what this installation needs changed
+    dependencies: bool = False  # a package this installation needs is missing
     extras: tuple[str, ...] = ()  # the extras installed here (`gui`, say)
 
 
@@ -132,22 +132,22 @@ def update(root: Path, branch: str = BRANCH, timeout: float = TIMEOUT_S) -> Upda
 
 def needs_install(old: str, new: str) -> tuple[bool, tuple[str, ...]]:
     """
-    Whether going from the `pyproject.toml` text `old` to `new` changes what
-    this installation needs, and the extras it has. An extra counts as
-    installed when every package `old` lists for it is; a change to one
-    that is not (the `rig` extra off the rig, say) needs nothing here.
+    Whether going from the `pyproject.toml` text `old` to `new` leaves this
+    installation without a package it needs, and the extras it has. It needs
+    the packages `new` lists for ODyn, and for each extra installed here (one
+    whose packages in `old` are all installed). So a package taken off, one
+    already installed, or a change to an extra not installed here (the `rig`
+    extra off the rig, say) needs nothing.
     """
     before, after = requirements(old), requirements(new)
     extras = tuple(
         name
         for name, packages in before.items()
-        if name and all(_installed(package) for package in packages)
+        if name and name in after and all(map(_installed, packages))
     )
-    needs = before.get("", ()) != after.get("", ()) or any(
-        before[name] != after.get(name, ()) for name in extras
-    )
+    needed = [*after.get("", ()), *(p for name in extras for p in after[name])]
 
-    return needs, tuple(name for name in extras if name in after)
+    return not all(map(_installed, needed)), extras
 
 
 def requirements(text: str) -> dict[str, tuple[str, ...]]:

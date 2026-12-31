@@ -61,19 +61,26 @@ def test_a_new_main_is_pulled(clones):
     assert (user / "odyn.py").read_text() == "2"
     assert result.commit == git(dev, "log", "-1", "--format=%h")
 
-    # New packages: said, not installed
+    # A package missing here: said, not installed
+    missing = PYPROJECT.format(core='"no-such-package"', extra="")
+    commit(dev, "pyproject.toml", missing)
+    git(dev, "push", "-q", "origin", "main")
+    assert update(user).dependencies
+
+    # One taken off, and one already installed, need nothing
     commit(dev, "pyproject.toml", PYPROJECT.format(core='"pytest"', extra=""))
     git(dev, "push", "-q", "origin", "main")
-    assert update(user).dependencies  # none were listed before
+    assert not update(user).dependencies
 
-    # An extra not installed here changes nothing here
+    # Nor does an extra not installed here
     rig = PYPROJECT.format(core='"pytest"', extra='rig = ["no-such-package"]')
     commit(dev, "pyproject.toml", rig)
     git(dev, "push", "-q", "origin", "main")
     assert not update(user).dependencies
 
     # One that is installed does
-    commit(dev, "pyproject.toml", rig.replace('["pytest"]', '["pytest", "h5py"]'))
+    test = rig.replace('["pytest"]', '["pytest", "no-such-package"]')
+    commit(dev, "pyproject.toml", test)
     git(dev, "push", "-q", "origin", "main")
     result = update(user)
     assert result.dependencies and result.extras == ("test",)
