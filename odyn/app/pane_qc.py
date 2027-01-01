@@ -129,7 +129,7 @@ class QcPane(ExperimentsPane):
             if row and (one.what or one.step == FINISHED):
                 names = [row["name"], *(path.rsplit("/", 1)[-1] for path in others)]
                 own = {"path": one.path, "name": ", ".join(names), "to do": one}
-                self.listed[one.path, one.step] = row | own
+                self.listed[one.path, one.step] = self._of_group(row, one.path) | own
 
         if self.at is not None and self.at not in self.listed:
             left = (key for key in self.listed if key[0] == self.at[0])
