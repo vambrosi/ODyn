@@ -401,12 +401,15 @@ def run_prepare(
 ) -> Path:
     """
     What the job of `submit_prepare` runs: `Group.prepare_mcor`, with
-    `by_condition`, recorded as `user`. Returns the path of `prepare.json`.
+    `by_condition` and `line_phase_limit`, recorded as `user`. Returns the
+    path of `prepare.json`.
     """
     db = Database(main_folder, project=project, user=user)
     config = ClusterConfig.read(main_folder)
 
-    return db.groups[group_id].prepare_mcor(by_condition=config.by_condition)
+    return db.groups[group_id].prepare_mcor(
+        by_condition=config.by_condition, line_phase_limit=config.line_phase_limit
+    )
 
 
 def submit_cellpose(

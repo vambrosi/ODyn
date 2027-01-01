@@ -94,6 +94,10 @@ class ClusterConfig:
     # before and after anesthesia): a share of each, spread over it.
     # Experiments with one condition, or none, are not affected
     by_condition: bool = True
+    # Prepare fixes the line phase of bidirectional scanning (the lines
+    # scanned one way sitting across from the others) from this many pixels
+    # of offset, measured on the raw frames (see `odyn.line_phase`)
+    line_phase_limit: float = 1.0
     # Days after an approval its tests are kept on the share, before the tick
     # keeps their numbers in `processed/mcor/report/` and deletes the rest
     keep_tests_days: float = 7.0

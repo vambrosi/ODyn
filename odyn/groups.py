@@ -53,6 +53,7 @@ from .utils import (
     um_to_pixels,
 )
 from .utils import _method_calls_dataframe, _read_table
+from .line_phase import GAIN_MIN, LIMIT_PX, fix_lines, write_fixed
 from .shared import atomic_write, read_json, write_json
 from .sync import ENCODER_CHANNEL, WHEEL_SPEED, frame_means
 
@@ -568,6 +569,10 @@ class Group(CallRecorder):
 
         # The .mmap files of the last test this object ran, if any
         self.test_mmap_paths: list[Path] = []
+
+        # The line phase offset the raw frames are fixed by, once
+        # `prepare_mcor` decided it here (see `_line_offset`)
+        self.line_offset: None | float = None
 
     def __repr__(self):
         msg = f"Group {self.group_id}"
@@ -1415,6 +1420,14 @@ class Group(CallRecorder):
 
         paths_by_type = self._movie_paths(movie_types, raw_of_test, parts)
 
+        # The raw files are fixed as they are read (see `odyn.line_phase`); a
+        # copy a test made of one was fixed as it was written
+        offset = self._line_offset() if MovieType.RAW in movie_types else 0.0
+        raw_files = {
+            int(cast(int, acq_id)): self.db.main_folder / cast(str, path)
+            for acq_id, path in self.acquisitions["raw_path"].items()
+        }
+
         for movie_type in movie_types:
             movie_paths = paths_by_type[movie_type]
 
@@ -1436,6 +1449,11 @@ class Group(CallRecorder):
                 # Some frames of the file (a part of a long acquisition), from
                 # the first of them
                 start = 0 if count is None else int(cast(int, first))
+                fix = (
+                    offset
+                    if movie_type == MovieType.RAW and path == raw_files.get(acq_id)
+                    else 0.0
+                )
 
                 if frame_map is not None or downsample_type == "skip":
                     # This should be equal for all acquisitions in the movie.
@@ -1454,16 +1472,23 @@ class Group(CallRecorder):
                         frames_to_keep = _spread_frames(count, downsample_ratio)
                         total = count
 
-                    movie = _read_frames(path, start + frames_to_keep)
+                    movie = fix_lines(_read_frames(path, start + frames_to_keep), fix)
                     frame_in_acq.append((first or 0) + np.asarray(frames_to_keep, int))
 
                 else:
                     import caiman as cm
 
                     movie = cm.movie(
-                        _read_frames(
-                            path,
-                            None if count is None else np.arange(start, start + count),
+                        fix_lines(
+                            _read_frames(
+                                path,
+                                (
+                                    None
+                                    if count is None
+                                    else np.arange(start, start + count)
+                                ),
+                            ),
+                            fix,
                         )
                     )
                     total = len(movie)
@@ -1664,9 +1689,19 @@ class Group(CallRecorder):
 
         # A test reads the raw file of a segment that is a whole acquisition,
         # and a copy of the frames of any other, beside the caiman temporary
-        # files
+        # files (a copy of every one when the lines are fixed, see
+        # `_segment_files`)
         if is_test:
             raw_paths = self._segment_files(chosen, raw_paths)
+
+        # With the lines fixed (see `odyn.line_phase`), a test reads the
+        # copies `_segment_files` fixed, and a final correction a fixed copy
+        # of each raw file, written as its batch comes
+        offset = self._line_offset()
+
+        if offset:
+            logger.info(f"Fixing the line phase of the raw frames: {offset:+.2f} px.")
+            self.update_parameters_used({"line_offset": offset})
 
         # CaImAn only uses pixels as units, so we make the conversion
         factor = self._um_per_px()
@@ -1797,8 +1832,13 @@ class Group(CallRecorder):
                     )
 
                 paths = [raw_paths[i] for i in positions_in]
-                offset = {} if min_mov is None else {"min_mov": min_mov}
-                self.mc = MotionCorrect(paths, dview=dview, **settings, **offset)
+                read = (
+                    paths
+                    if is_test or not offset
+                    else [self._fixed_copy(path, offset) for path in paths]
+                )
+                given = {} if min_mov is None else {"min_mov": min_mov}
+                self.mc = MotionCorrect(read, dview=dview, **settings, **given)
                 self.mc.motion_correct(
                     template=_filtered(template, settings.get("gSig_filt")),
                     save_movie=True,
@@ -1817,21 +1857,26 @@ class Group(CallRecorder):
                         [acquisitions_slice.index[i] for i in positions_in],
                         list(self.mc.mmap_file),
                         paths,
+                        read,
                     )
 
                     if template is not None:
                         self._batch_saved(number, positions_in, marks, min_mov)
 
+                    for copy in read:
+                        if copy not in paths:
+                            Path(copy).unlink(missing_ok=True)
+
             # Every batch saved before: what the steps after them read of
             # the correction (its settings as caiman sets them, the
             # reference), without correcting anything
             if done == len(batches):
-                offset = {} if min_mov is None else {"min_mov": min_mov}
+                given = {} if min_mov is None else {"min_mov": min_mov}
                 self.mc = MotionCorrect(
                     [raw_paths[i] for i in batches[-1]],
                     dview=dview,
                     **settings,
-                    **offset,
+                    **given,
                 )
                 self.mc_reference = template
                 self.mc_reference_file = None if template is None else saved
@@ -2296,6 +2341,7 @@ class Group(CallRecorder):
         acq_ids: Sequence,
         mmap_paths: Sequence[str],
         raw_paths: Sequence[Path],
+        read_paths: None | Sequence[Path] = None,
     ) -> None:
         """
         Save a final correction's movies as TIFFs in `processed/mcor` beside
@@ -2304,7 +2350,9 @@ class Group(CallRecorder):
 
         Saved as the raw files are, int16, each frame clipped to its raw
         frame's range first, as NoRMCorre does (`as_raw`). How many values
-        were clipped is logged and added to the call's output.
+        were clipped is logged and added to the call's output. The raw frames
+        are read from `read_paths` when caiman read those (copies with their
+        lines fixed, see `_fixed_copy`), and the files named for `raw_paths`.
         """
         import caiman as cm
 
@@ -2317,8 +2365,8 @@ class Group(CallRecorder):
                 ) VALUES (?, ?, ?, ?);
         """
 
-        for acq_id, mmap_path, raw_path in tqdm(
-            zip(acq_ids, mmap_paths, raw_paths),
+        for acq_id, mmap_path, raw_path, read_path in tqdm(
+            zip(acq_ids, mmap_paths, raw_paths, read_paths or raw_paths),
             desc="Saving mcor files",
             total=len(mmap_paths),
         ):
@@ -2326,7 +2374,7 @@ class Group(CallRecorder):
             mcor_path = _mcor_path(raw_path)
             mcor_path.parent.mkdir(parents=True, exist_ok=True)
 
-            raw = tifffile.imread(raw_path)
+            raw = tifffile.imread(read_path)
             movie, clipped = as_raw(np.asarray(cm.load(mmap_path)), raw)
             self.clipped_values += clipped
             self.saved_values += movie.size
@@ -2408,6 +2456,7 @@ class Group(CallRecorder):
         max_shift_um: list[float] = DEFAULT_MAX_SHIFT_UM,
         movie_size: float = TEST_MOVIE_SIZE,
         by_condition: bool = True,
+        line_phase_limit: float = LIMIT_PX,
     ) -> Path:
         """
         What every motion correction of the experiment starts from
@@ -2420,6 +2469,9 @@ class Group(CallRecorder):
 
         Writes, for the tests (`test_motion_correction`) and the final
         correction to share:
+        - the line phase of bidirectional scanning, measured on the raw
+        frames, and the offset they are fixed by before anything reads them
+        (see `odyn.line_phase` and `_measure_line_phase`);
         - the test acquisitions, spread over the experiment (segments of long
         ones, see `run_motion_correction`);
         - the reference every acquisition is aligned to, in `processed/mcor/`
@@ -2429,16 +2481,20 @@ class Group(CallRecorder):
         shows, with its black and white (`raw/levels.json`);
         - `full/`, beside it: the raw video of every acquisition, a few
         frames each, at half size, with its frame map;
-        - `prepare.json`, beside them: the test acquisitions (and segments),
-        the reference (path from the main folder, SHA-1), and each video with
-        its black and white (and for `full/`, its frame map and size).
+        - `prepare.json`, beside them: the line phase, the test acquisitions
+        (and segments), the reference (path from the main folder, SHA-1), and
+        each video with its black and white (and for `full/`, its frame map
+        and size).
 
         It writes only what is missing, and keeps what is there and matches.
         So a stopped run goes on where it stopped, and an experiment tested
-        before keeps its reference and videos. The test acquisitions stay as
-        first chosen (in `prepare.json`, or in `raw/levels.json` of earlier
-        tests). To choose or build anything again, delete it first. It reads
-        the raw TIFFs only. Returns the path of `prepare.json`.
+        before keeps its reference and videos. The line phase stays as first
+        measured, and the test acquisitions as first chosen (in
+        `prepare.json`, or in `raw/levels.json` of earlier tests). The
+        reference and the videos are built again when the offset their frames
+        were fixed by is not the one now (none, before the line phase was
+        measured). To choose or build anything else again, delete it first.
+        It reads the raw TIFFs only. Returns the path of `prepare.json`.
 
         **PARAMETERS**
         - `test_acqs`: how many test acquisitions (segments, for long ones)
@@ -2450,10 +2506,33 @@ class Group(CallRecorder):
         from that of the movies (half by default)
         - `by_condition`: the test acquisitions and the reference from every
         condition alike (see `run_motion_correction`)
+        - `line_phase_limit`: the smallest line phase offset fixed (pixels)
         """
         folder = self.mcor_test_folder()
         path = folder / PREPARE_FILE
         known = _json_or_empty(path)
+
+        # The line phase, measured once; what is fixed follows the limit
+        before = known.get("line_phase")
+
+        if before is None:
+            line_phase = self._measure_line_phase(line_phase_limit)
+        else:
+            measured = float(before["measured"])
+            fixed = abs(measured) >= line_phase_limit and before["gain"] >= GAIN_MIN
+            line_phase = before | {
+                "offset": round(measured, 2) if fixed else 0.0,
+                "limit": line_phase_limit,
+            }
+
+        self.line_offset = offset = float(line_phase["offset"])
+        again = offset != float((before or {}).get("offset", 0.0))
+
+        if again:
+            logger.info(
+                f"The line phase offset is now {offset:+.2f} px: building the "
+                "reference and the raw videos again."
+            )
 
         # The test acquisitions of every test of the experiment, once chosen
         chosen = known or _json_or_empty(folder / RAW_PREVIEW_FOLDER / RAW_LEVELS_FILE)
@@ -2470,13 +2549,13 @@ class Group(CallRecorder):
 
         reference = self._reference_path()
 
-        if reference.is_file():
+        if reference.is_file() and not again:
             logger.info(f"Keeping the reference in {reference}")
         else:
             limit = um_to_pixels(self._max_shift_um(max_shift_um), self._um_per_px())
             self._reference_template(reference_acqs, limit, by_condition)
 
-        raw_levels = self._raw_preview(acq_ids, movie_size, segments)
+        raw_levels = self._raw_preview(acq_ids, movie_size, segments, offset)
 
         # The raw video of every acquisition, with its black and white (for
         # one written before `prepare.json`, from the recorded call of
@@ -2491,7 +2570,8 @@ class Group(CallRecorder):
             levels = earlier.get("levels")
 
         if (
-            levels is None
+            again
+            or levels is None
             or not video.is_file()
             or frames is None
             or list(dict.fromkeys(frames["acq_id"].tolist()))
@@ -2507,6 +2587,7 @@ class Group(CallRecorder):
 
         content = {
             "group_id": self.group_id,
+            "line_phase": line_phase,
             "acq_ids": acq_ids,
             **({} if segments is None else {"segments": segments}),
             "reference": {
@@ -2534,6 +2615,7 @@ class Group(CallRecorder):
                 "acq_ids": acq_ids,
                 **({} if segments is None else {"segments": segments}),
                 "full_written": wrote_full,
+                "line_offset": offset,
             }
         )
 
@@ -2833,12 +2915,14 @@ class Group(CallRecorder):
         acq_ids: list[int],
         size: float,
         segments: None | list[list[int]] = None,
+        offset: float = 0.0,
     ) -> list[float]:
         """
         The raw video of the acquisitions of a test (`acq_ids`, the frames
         every test video shows; `segments`, the parts of long ones, as
         `[acq_id, first frame, frames]`) in `raw/` of the experiment test
-        folder, written from the raw files unless there for the same frames,
+        folder, written from the raw files unless there for the same frames
+        with their lines fixed by the same `offset` (see `odyn.line_phase`),
         and its black and white, which every test video uses.
         """
         folder = self.mcor_test_folder() / RAW_PREVIEW_FOLDER
@@ -2850,6 +2934,7 @@ class Group(CallRecorder):
             if (
                 known.get("acq_ids") == acq_ids
                 and known.get("segments") == segments
+                and float(known.get("line_offset", 0.0)) == offset
                 and list(folder.glob("*_raw.*"))
             ):
                 return [float(v) for v in known["movie_levels"]]
@@ -2873,6 +2958,7 @@ class Group(CallRecorder):
                 "movie_levels": levels,
                 "acq_ids": acq_ids,
                 **({} if segments is None else {"segments": segments}),
+                **({"line_offset": offset} if offset else {}),
             },
         )
         self.add_output_file(saved)
@@ -2919,7 +3005,8 @@ class Group(CallRecorder):
         With `by_condition`, `wanted` of each condition, and as many frames
         from each condition. A long acquisition counts as its segments (see
         `_segments`), so for a condition that is one grab, the frames come
-        from `wanted` segments over the middle third of it.
+        from `wanted` segments over the middle third of it. The frames have
+        their lines fixed first (`_line_offset`).
         """
         from .registration import reference_by_condition, reference_image, sample_frames
 
@@ -2951,7 +3038,7 @@ class Group(CallRecorder):
                 for (_, first, count), all_of in zip(picks, whole)
             ],
         )
-        template = reference_image(frames, max_shifts)
+        template = reference_image(fix_lines(frames, self._line_offset()), max_shifts)
 
         path = self._reference_path()
 
@@ -3107,12 +3194,14 @@ class Group(CallRecorder):
         the raw files in `raw_paths`. That is the raw file for a segment that
         is a whole acquisition, and for any other a copy of its frames in the
         caiman temporary folder, named for them (see `segment_file_name`).
-        Each raw file is opened once, as finding a frame means reading every
-        frame header before it.
+        When the lines are fixed (`_line_offset`), every segment is a copy,
+        with its lines fixed. Each raw file is opened once, as finding a frame
+        means reading every frame header before it.
         """
         whole = self._whole_segments(chosen)
+        offset = self._line_offset()
 
-        if all(whole):
+        if all(whole) and not offset:
             return list(raw_paths)
 
         from caiman.paths import get_tempdir
@@ -3122,7 +3211,7 @@ class Group(CallRecorder):
         wanted: dict[Path, list[int]] = {}
 
         for k, (path, all_of) in enumerate(zip(raw_paths, whole)):
-            if not all_of:
+            if offset or not all_of:
                 wanted.setdefault(Path(path), []).append(k)
 
         for path, ks in wanted.items():
@@ -3141,16 +3230,82 @@ class Group(CallRecorder):
                         )
 
                     files[k] = folder / segment_file_name(path.stem, first, frames)
-                    tifffile.imwrite(
-                        files[k], tif.asarray(key=range(first, first + frames))
-                    )
+                    write_fixed(tif, files[k], offset, first, frames)
 
-        logger.info(
-            f"Copied {len(chosen) - sum(whole)} segments of long acquisitions to "
-            f"{folder}"
-        )
+        copied = sum(len(ks) for ks in wanted.values())
+        fixed = f", their lines fixed by {offset:+.2f} px" if offset else ""
+        logger.info(f"Copied {copied} segments to {folder}{fixed}")
 
         return files
+
+    def _fixed_copy(self, path: Path, offset: float) -> Path:
+        """
+        A copy of the raw file `path` with its lines fixed by `offset` (see
+        `odyn.line_phase`), in the caiman temporary folder, for a final
+        correction to read.
+        """
+        from caiman.paths import get_tempdir
+
+        copy = Path(get_tempdir()) / f"{Path(path).stem}_fixed.tif"
+        logger.info(f"Fixing the lines of {Path(path).name} into {copy}")
+
+        return write_fixed(Path(path), copy, offset)
+
+    def _line_offset(self) -> float:
+        """
+        The line phase offset the raw frames are fixed by (pixels, see
+        `odyn.line_phase`): the one `prepare_mcor` decided, or 0 before it
+        ran, or when it found none to fix.
+        """
+        if self.line_offset is not None:
+            return self.line_offset
+
+        known = _json_or_empty(self.mcor_test_folder() / PREPARE_FILE)
+
+        return float((known.get("line_phase") or {}).get("offset", 0.0))
+
+    def _measure_line_phase(self, limit: float) -> dict:
+        """
+        The line phase of the group (see `odyn.line_phase`), measured on the
+        mean of `line_phase.FRAMES` frames of each of `line_phase.ACQS`
+        acquisitions spread over it, for `prepare.json`: the `offset` the raw
+        frames are fixed by (the median, or 0 when under `limit` pixels or
+        `line_phase.GAIN_MIN`), what was `measured` and its `gain`, the
+        `limit`, and the offset and gain of each acquisition measured.
+        """
+        from .line_phase import ACQS, FRAMES, line_offset
+        from .registration import spread_acquisitions
+
+        acquisitions = self.acquisitions
+        count = len(acquisitions)
+        positions = range(count) if count <= ACQS else spread_acquisitions(count, ACQS)
+        found: dict[str, list[float]] = {}
+
+        for position in positions:
+            acq_id = int(acquisitions.index[position])
+            row = acquisitions.iloc[position]
+            path = self.db.main_folder / str(row["raw_path"])
+            frames = _tiff_shape(path, int(row["frame_count"]))[1]
+            keys = np.unique(np.linspace(0, frames - 1, min(frames, FRAMES)).round())
+            image = _read_frames(path, keys.astype(int)).mean(axis=0)
+            offset, gain = line_offset(image)
+            found[str(acq_id)] = [round(offset, 2), round(gain, 4)]
+
+        measured = float(np.median([offset for offset, _ in found.values()]))
+        gain = float(np.median([gain for _, gain in found.values()]))
+        fixed = abs(measured) >= limit and gain >= GAIN_MIN
+        logger.info(
+            f"Line phase: {measured:+.2f} px (gain {gain:.3f}), "
+            + ("fixed." if fixed else "not fixed.")
+        )
+
+        return {
+            "offset": round(measured, 2) if fixed else 0.0,
+            "measured": round(measured, 2),
+            "gain": round(gain, 4),
+            "limit": limit,
+            "acquisitions": found,
+        }
 
     def _reference_path(self) -> Path:
         """

@@ -399,4 +399,6 @@ def test_the_prepare_job_runs_it_for_the_user_given(tmp_path, monkeypatch):
 
     command = [str(tmp_path), "run-prepare", "--group", str(group_id)]
     assert main([*command, "--user", "alice"]) == 0
-    assert seen == [(group_id, "alice", {"by_condition": False})]
+    assert seen == [
+        (group_id, "alice", {"by_condition": False, "line_phase_limit": 1.0})
+    ]
